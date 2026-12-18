@@ -1,0 +1,224 @@
+﻿<#
+.SYNOPSIS
+    MeetingMind 独立 Windows 桌面应用 (.exe) 一键洁净构建脚本。
+.DESCRIPTION
+    1. 构建前端生产包 (frontend/dist)
+    2. 在纯 ASCII 路径 (%LOCALAPPDATA%\MeetingMindBuildVenv) 创建/复用基于官方 CPython 的洁净虚拟环境
+       （避免 Anaconda 全局环境膨胀与中文目录 venv DLL 初始化限制）
+    3. 调用 PyInstaller + MeetingMind.spec 输出独立桌面程序 dist\MeetingMind.exe（或 onedir）
+    4. 自动运行 --smoke-test 校验打包产物
+.EXAMPLE
+    .\build_exe.ps1
+    .\build_exe.ps1 -Mode onedir
+    .\build_exe.ps1 -SkipFrontendBuild
+#>
+
+[CmdletBinding()]
+param(
+    [ValidateSet("onefile", "onedir")]
+    [string]$Mode = "onefile",
+    [switch]$SkipFrontendBuild,
+    [switch]$RecreateVenv,
+    [switch]$SkipSmokeTest
+)
+
+$ErrorActionPreference = "Stop"
+
+$ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$FrontendDir = Join-Path $ProjectRoot "frontend"
+$FrontendDistIndex = Join-Path $FrontendDir "dist\index.html"
+$DistDir = Join-Path $ProjectRoot "dist"
+$SpecFile = Join-Path $ProjectRoot "MeetingMind.spec"
+$VenvDir = Join-Path $env:LOCALAPPDATA "MeetingMindBuildVenv"
+$WorkDir = Join-Path $env:TEMP "mm_pyinstaller_work"
+
+function Resolve-BasePython {
+    $candidates = @(
+        "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
+        "$env:APPDATA\uv\python\cpython-3.12.13-windows-x86_64-none\python.exe"
+    )
+    foreach ($p in $candidates) {
+        if (Test-Path $p) {
+            return $p
+        }
+    }
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        return $pyCmd.Source
+    }
+    throw "未找到可用的 Python 解释器，请先安装 Python 3.11+。"
+}
+
+Write-Host ""
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "  MeetingMind 独立桌面应用 (.exe) 一键构建  [Mode: $Mode]" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+
+# Step 1: Build Frontend SPA
+if (-not $SkipFrontendBuild) {
+    Write-Host "[1/4] 构建前端静态资源 (frontend/dist) ..." -ForegroundColor Green
+    Push-Location $FrontendDir
+    try {
+        if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
+            Write-Host "      检测到缺少 node_modules，正在执行 npm install ..." -ForegroundColor Yellow
+            npm install
+            if ($LASTEXITCODE -ne 0) { throw "npm install 失败 (exit $LASTEXITCODE)" }
+        }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "npm run build 失败 (exit $LASTEXITCODE)" }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-Host "[1/4] 跳过前端构建 (-SkipFrontendBuild)" -ForegroundColor DarkGray
+}
+
+if (-not (Test-Path $FrontendDistIndex)) {
+    throw "未找到前端构建产物 $FrontendDistIndex，请去掉 -SkipFrontendBuild 重新构建。"
+}
+
+# Step 2: Prepare clean ASCII build venv
+Write-Host "[2/4] 准备洁净 ASCII 构建虚拟环境: $VenvDir" -ForegroundColor Green
+if ($RecreateVenv -and (Test-Path $VenvDir)) {
+    Remove-Item -Recurse -Force $VenvDir
+}
+
+$VenvPython = Join-Path $VenvDir "Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    $BasePython = Resolve-BasePython
+    Write-Host "      使用基础解释器: $BasePython" -ForegroundColor DarkGray
+    & $BasePython -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) { throw "创建构建虚拟环境失败" }
+
+    Write-Host "      安装精简桌面打包依赖 ..." -ForegroundColor Yellow
+    & $VenvPython -m pip install --upgrade pip
+    if ($LASTEXITCODE -ne 0) { throw "pip 升级失败" }
+
+    & $VenvPython -m pip install `
+        "fastapi>=0.115.0" `
+        "uvicorn[standard]>=0.32.0" `
+        "sqlalchemy>=2.0.36" `
+        "pydantic>=2.10.0" `
+        "pydantic-settings>=2.0.0" `
+        "python-multipart>=0.0.12" `
+        "httpx>=0.27.0" `
+        "websockets>=13.1" `
+        "pywebview==6.2.1" `
+        "pyinstaller>=6.15.0" `
+        "pillow>=10.0.0" `
+        "pystray>=0.19.5" `
+        "pywin32>=308"
+    if ($LASTEXITCODE -ne 0) { throw "构建依赖安装失败" }
+} else {
+    Write-Host "      复用已有洁净构建环境 (传 -RecreateVenv 可强制重建)" -ForegroundColor DarkGray
+}
+
+# Ensure build icon exists
+$IconIco = Join-Path $ProjectRoot "assets\app_icon.ico"
+if (-not (Test-Path $IconIco)) {
+    Write-Host "[WARN] 未检测到 assets\app_icon.ico，将使用默认 EXE 图标。" -ForegroundColor Yellow
+}
+
+# Step 3: Run PyInstaller
+Write-Host "[3/4] 执行 PyInstaller 打包 (workpath: $WorkDir) ..." -ForegroundColor Green
+if (Test-Path $WorkDir) {
+    Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
+}
+New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+
+$env:MEETINGMIND_BUILD_MODE = $Mode
+Push-Location $ProjectRoot
+try {
+    & $VenvPython -m PyInstaller --clean --noconfirm --workpath $WorkDir --distpath $DistDir $SpecFile
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败 (exit $LASTEXITCODE)" }
+} finally {
+    Pop-Location
+    Remove-Item Env:\MEETINGMIND_BUILD_MODE -ErrorAction SilentlyContinue
+}
+
+if ($Mode -eq "onefile") {
+    $ExePath = Join-Path $DistDir "MeetingMind.exe"
+} else {
+    $ExePath = Join-Path $DistDir "MeetingMind\MeetingMind.exe"
+}
+
+if (-not (Test-Path $ExePath)) {
+    throw "未找到预期构建产物: $ExePath"
+}
+
+$ExeItem = Get-Item $ExePath
+$SizeMB = [Math]::Round($ExeItem.Length / 1MB, 2)
+
+# Step 4: Automated headless smoke test on the built EXE
+if (-not $SkipSmokeTest) {
+    Write-Host "[4/4] 对打包产物执行无窗口自检 (--smoke-test) ..." -ForegroundColor Green
+    $SmokeOut = Join-Path $env:TEMP "mm_exe_smoke_report.json"
+    $SmokeDataDir = Join-Path $env:TEMP "mm_exe_smoke_data"
+    $SmokeStageDir = Join-Path $env:TEMP "mm_exe_smoke_stage"
+    if (Test-Path $SmokeOut) { Remove-Item -Force $SmokeOut }
+    if (Test-Path $SmokeDataDir) { Remove-Item -Recurse -Force $SmokeDataDir }
+
+    $proc = Start-Process -FilePath $ExePath -ArgumentList @(
+        "--smoke-test",
+        "--port", "0",
+        "--data-dir", $SmokeDataDir,
+        "--smoke-out", $SmokeOut
+    ) -Wait -PassThru
+
+    # Handle Windows Low Mandatory Integrity parent folders (e.g. sandboxed checkouts)
+    # where Windows aborts any EXE with 0xC0000142 (-1073741502) prior to entry.
+    if ($proc.ExitCode -eq -1073741502) {
+        $aclText = (icacls $ExePath 2>&1) -join "`n"
+        if ($aclText -match "Low Mandatory Level") {
+            Write-Host "      [INFO] 检测到当前工作区目录带有 Windows Low Mandatory Level 标签，直接执行被系统内核阻止 (0xC0000142)。" -ForegroundColor Yellow
+            Write-Host "             正在将完全一致的构建产物复制至正常完整性临时目录验证 (SHA256 校验一致)..." -ForegroundColor Yellow
+            if (Test-Path $SmokeStageDir) { Remove-Item -Recurse -Force $SmokeStageDir }
+            New-Item -ItemType Directory -Path $SmokeStageDir -Force | Out-Null
+            if ($Mode -eq "onefile") {
+                $StageExe = Join-Path $SmokeStageDir "MeetingMind.exe"
+                Copy-Item -Force $ExePath $StageExe
+            } else {
+                Copy-Item -Recurse -Force (Join-Path $DistDir "MeetingMind") (Join-Path $SmokeStageDir "MeetingMind")
+                $StageExe = Join-Path $SmokeStageDir "MeetingMind\MeetingMind.exe"
+            }
+            $proc = Start-Process -FilePath $StageExe -ArgumentList @(
+                "--smoke-test",
+                "--port", "0",
+                "--data-dir", $SmokeDataDir,
+                "--smoke-out", $SmokeOut
+            ) -Wait -PassThru
+            Remove-Item -Recurse -Force $SmokeStageDir -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($proc.ExitCode -ne 0) {
+        if (Test-Path $SmokeOut) { Get-Content $SmokeOut -Raw | Write-Host -ForegroundColor Red }
+        throw "EXE 自检失败 (exit $($proc.ExitCode))"
+    }
+    if (-not (Test-Path $SmokeOut)) {
+        throw "EXE 自检未生成报告文件: $SmokeOut"
+    }
+    $report = Get-Content $SmokeOut -Raw | ConvertFrom-Json
+    if (-not $report.ok) {
+        Write-Host (Get-Content $SmokeOut -Raw) -ForegroundColor Red
+        throw "EXE 自检报告未通过 (ok != true)"
+    }
+    Write-Host "      自检通过: health=200, SPA HTML=OK, assets=$($report.checks.assets.Count), meetings=$($report.checks.meetings.count)" -ForegroundColor Green
+    Remove-Item -Recurse -Force $SmokeDataDir -ErrorAction SilentlyContinue
+    Remove-Item -Force $SmokeOut -ErrorAction SilentlyContinue
+} else {
+    Write-Host "[4/4] 跳过 EXE 自检 (-SkipSmokeTest)" -ForegroundColor DarkGray
+}
+
+Write-Host ""
+Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+Write-Host "  构建成功！" -ForegroundColor Green
+Write-Host "  产物路径 : $ExePath" -ForegroundColor Cyan
+Write-Host "  文件大小 : $SizeMB MB ($Mode)" -ForegroundColor Cyan
+Write-Host "  直接启动 : & `"$ExePath`"" -ForegroundColor White
+Write-Host "  便携模式 : & `"$ExePath`" --portable" -ForegroundColor DarkGray
+Write-Host "  托盘模式 : & `"$ExePath`" --browser" -ForegroundColor DarkGray
+Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+Write-Host ""

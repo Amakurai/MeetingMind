@@ -1,0 +1,39 @@
+"""Prompt engineering library for MeetingMind AI agents."""
+
+from .templates import (
+    ACTION_ITEMS_PROMPT,
+    DATABASE_SCHEMA_DESCRIPTION,
+    DECISIONS_PROMPT,
+    EMAIL_DRAFT_PROMPT,
+    MEETING_QA_PROMPT,
+    PROMPT_REGISTRY,
+    RISKS_PROMPT,
+    SECTIONS_PROMPT,
+    SQL_AGENT_PROMPT,
+    SUMMARY_PROMPT,
+    TERMINOLOGY_CORRECTION_PROMPT,
+    TRANSCRIPT_ORGANIZE_PROMPT,
+    TRANSLATION_POLISH_PROMPT,
+    get_prompt,
+    list_prompts,
+    render_prompt,
+)
+
+__all__ = [
+    "DATABASE_SCHEMA_DESCRIPTION",
+    "SUMMARY_PROMPT",
+    "SECTIONS_PROMPT",
+    "DECISIONS_PROMPT",
+    "ACTION_ITEMS_PROMPT",
+    "RISKS_PROMPT",
+    "TRANSLATION_POLISH_PROMPT",
+    "SQL_AGENT_PROMPT",
+    "MEETING_QA_PROMPT",
+    "EMAIL_DRAFT_PROMPT",
+    "TRANSCRIPT_ORGANIZE_PROMPT",
+    "TERMINOLOGY_CORRECTION_PROMPT",
+    "PROMPT_REGISTRY",
+    "get_prompt",
+    "list_prompts",
+    "render_prompt",
+]

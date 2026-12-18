@@ -1,0 +1,326 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  X,
+  Radio,
+  Sparkles,
+  Send,
+  Languages,
+  Loader2,
+  Clock,
+  Type,
+  ArrowDownCircle,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type { Meeting, TranscriptSegment } from '../types';
+import { formatSeconds, getSpeakerColor, LANG_LABELS } from '../utils/format';
+import { useToast } from './Toast';
+
+interface LiveCaptionModalProps {
+  open: boolean;
+  onClose: () => void;
+  meeting: Meeting;
+  segments: TranscriptSegment[];
+  speakers: string[];
+  onRefresh: () => Promise<void>;
+}
+
+type FontScale = 'standard' | 'large' | 'xlarge';
+
+const FONT_CLASSES: Record<FontScale, { src: string; tgt: string; label: string }> = {
+  standard: { src: 'text-lg leading-relaxed', tgt: 'text-base leading-relaxed', label: '标准' },
+  large: { src: 'text-2xl leading-snug', tgt: 'text-xl leading-snug', label: '大号' },
+  xlarge: { src: 'text-3xl leading-snug', tgt: 'text-2xl leading-snug', label: '超大' },
+};
+
+export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
+  open,
+  onClose,
+  meeting,
+  segments,
+  speakers,
+  onRefresh,
+}) => {
+  const { notify } = useToast();
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [fontScale, setFontScale] = useState<FontScale>('large');
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [autoTranslate, setAutoTranslate] = useState(true);
+  const [speaker, setSpeaker] = useState(speakers[0] || '主持人');
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [simulating, setSimulating] = useState(false);
+  const [translatingAll, setTranslatingAll] = useState(false);
+
+  useEffect(() => {
+    if (speakers.length > 0 && !speakers.includes(speaker) && speaker === '主持人') {
+      setSpeaker(speakers[0]);
+    }
+  }, [speakers, speaker]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (open && autoScroll && stageRef.current) {
+      stageRef.current.scrollTo({
+        top: stageRef.current.scrollHeight,
+        behavior: 'smooth',
+      });
+    }
+  }, [open, segments.length, autoScroll]);
+
+  if (!open) return null;
+
+  const fontCfg = FONT_CLASSES[fontScale];
+  const speakerOptions = Array.from(new Set([...speakers, '主持人', '演讲嘉宾', '产品经理']));
+
+  const handleSend = async () => {
+    if (!text.trim() || sending) return;
+    setSending(true);
+    try {
+      await api.pushRealtimeTranscript(meeting.id, {
+        speaker_name: speaker,
+        text: text.trim(),
+        language: meeting.language || 'zh',
+        source: 'realtime',
+        auto_translate: autoTranslate,
+      });
+      setText('');
+      await onRefresh();
+    } catch (err) {
+      notify(`发送实时发言失败：${(err as Error).message}`, 'error');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSimulate = async () => {
+    setSimulating(true);
+    try {
+      const added = await api.simulateRealtimeStream(meeting.id, autoTranslate);
+      await onRefresh();
+      notify(`同传大屏已推送 ${added.length} 条实时双语字幕`, 'success');
+    } catch (err) {
+      notify(`模拟同传流失败：${(err as Error).message}`, 'error');
+    } finally {
+      setSimulating(false);
+    }
+  };
+
+  const handleTranslateAll = async () => {
+    setTranslatingAll(true);
+    try {
+      await api.translateMeeting(meeting.id, {
+        source_language: meeting.language || 'zh',
+        target_language: meeting.target_language || 'en',
+        include_minutes: false,
+        polish: true,
+      });
+      await onRefresh();
+      notify('已补全全部双语同传译文', 'success');
+    } catch (err) {
+      notify(`翻译失败：${(err as Error).message}`, 'error');
+    } finally {
+      setTranslatingAll(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[100] bg-slate-950 text-white flex flex-col">
+      {/* Subtle ambient glow */}
+      <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(99,102,241,0.18),_transparent_55%),radial-gradient(ellipse_at_bottom_right,_rgba(139,92,246,0.14),_transparent_50%)]" />
+
+      {/* Top Theater Bar */}
+      <header className="relative z-10 px-6 py-4 border-b border-white/10 bg-slate-950/80 backdrop-blur-md flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-xs font-medium shrink-0">
+            <Radio className="w-3.5 h-3.5 animate-pulse" />
+            同传大屏 LIVE
+          </div>
+          <h2 className="text-base font-bold text-white truncate max-w-xl">{meeting.title}</h2>
+          <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 text-xs font-mono shrink-0">
+            {LANG_LABELS[meeting.language] || meeting.language} → {LANG_LABELS[meeting.target_language] || meeting.target_language}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Font Scale Switcher */}
+          <div className="inline-flex items-center rounded-xl bg-white/5 border border-white/10 p-1 text-xs">
+            <Type className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
+            {(['standard', 'large', 'xlarge'] as FontScale[]).map((sc) => (
+              <button
+                key={sc}
+                onClick={() => setFontScale(sc)}
+                className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
+                  fontScale === sc
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {FONT_CLASSES[sc].label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            onClick={() => setAutoScroll((v) => !v)}
+            className={`h-8 px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+              autoScroll
+                ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200'
+                : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
+            }`}
+          >
+            <ArrowDownCircle className="w-3.5 h-3.5" />
+            自动滚屏
+          </button>
+
+          <button
+            onClick={handleTranslateAll}
+            disabled={translatingAll || segments.length === 0}
+            className="h-8 px-3 rounded-xl bg-violet-600/80 hover:bg-violet-600 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            {translatingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Languages className="w-3.5 h-3.5" />}
+            补全双语译文
+          </button>
+
+          <button
+            onClick={onClose}
+            className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1"
+          >
+            <X className="w-4 h-4" /> 退出大屏
+          </button>
+        </div>
+      </header>
+
+      {/* Theater Subtitle Stage */}
+      <div
+        ref={stageRef}
+        className="relative z-10 flex-1 overflow-y-auto px-6 sm:px-12 py-8 max-w-6xl w-full mx-auto space-y-5"
+      >
+        {segments.length === 0 ? (
+          <div className="h-full flex flex-col items-center justify-center text-center py-20 text-slate-400 space-y-3">
+            <Languages className="w-12 h-12 text-indigo-400/60" />
+            <p className="text-lg font-semibold text-slate-200">等待实时双语字幕推流...</p>
+            <p className="text-xs text-slate-400">
+              在下方输入实时发言或点击「一键模拟同传流」，现场体验剧场级实时双语同传字幕
+            </p>
+          </div>
+        ) : (
+          segments.map((seg, idx) => {
+            const isLatest = idx === segments.length - 1;
+            const spColor = getSpeakerColor(seg.speaker_name || '未知');
+            return (
+              <div
+                key={seg.id}
+                className={`rounded-2xl p-6 border transition-all ${
+                  isLatest
+                    ? 'bg-white/[0.08] border-indigo-400/50 shadow-[0_0_40px_-12px_rgba(99,102,241,0.45)]'
+                    : 'bg-white/[0.03] border-white/10 opacity-85 hover:opacity-100'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3 mb-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className={`w-2.5 h-2.5 rounded-full ${spColor.dot}`} />
+                    <span className="text-sm font-bold text-indigo-200 tracking-wide">
+                      {seg.speaker_name}
+                    </span>
+                    {isLatest && (
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-500/30 text-indigo-200 text-[10px] font-medium">
+                        最新字幕
+                      </span>
+                    )}
+                  </div>
+                  <span className="inline-flex items-center gap-1 font-mono text-xs text-slate-400">
+                    <Clock className="w-3 h-3" />
+                    {formatSeconds(seg.start_time)} - {formatSeconds(seg.end_time)}
+                  </span>
+                </div>
+
+                <p className={`font-semibold text-white tracking-wide ${fontCfg.src}`}>
+                  {seg.cleaned_text || seg.text}
+                </p>
+
+                <div className="mt-3 pt-3 border-t border-white/10">
+                  {seg.translated_text ? (
+                    <p className={`text-indigo-200/95 font-normal ${fontCfg.tgt}`}>
+                      {seg.translated_text}
+                    </p>
+                  ) : (
+                    <p className="text-sm text-slate-500 italic">
+                      译文待生成（可开启下方“自动同步翻译”或点击顶部“补全双语译文”）
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Bottom Interactive Live Control Dock */}
+      <footer className="relative z-10 px-6 py-4 border-t border-white/10 bg-slate-900/90 backdrop-blur-md">
+        <div className="max-w-6xl mx-auto flex flex-wrap items-center gap-2.5">
+          <select
+            value={speaker}
+            onChange={(e) => setSpeaker(e.target.value)}
+            className="h-10 px-3 rounded-xl bg-white/10 border border-white/15 text-xs font-medium text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+          >
+            {speakerOptions.map((sp) => (
+              <option key={sp} value={sp} className="bg-slate-900 text-white">
+                {sp}
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="text"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            placeholder="输入现场实时发言内容，按 Enter 立即在大屏双语滚动上屏..."
+            className="flex-1 min-w-[240px] h-10 px-4 rounded-xl bg-white/10 border border-white/15 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+          />
+
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none px-2">
+            <input
+              type="checkbox"
+              checked={autoTranslate}
+              onChange={(e) => setAutoTranslate(e.target.checked)}
+              className="rounded border-slate-500 bg-slate-800 text-indigo-500 focus:ring-indigo-400"
+            />
+            自动双语翻译
+          </label>
+
+          <button
+            onClick={handleSend}
+            disabled={sending || !text.trim()}
+            className="h-10 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            {sending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+            发送上屏
+          </button>
+
+          <button
+            onClick={handleSimulate}
+            disabled={simulating}
+            className="h-10 px-4 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            {simulating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+            模拟同传流
+          </button>
+        </div>
+      </footer>
+    </div>
+  );
+};

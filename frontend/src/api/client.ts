@@ -1,0 +1,811 @@
+import type {
+  ActionItem,
+  AdminAnalytics,
+  AgentRunLog,
+  DashboardStats,
+  EmailDraft,
+  GlossarySuggestResponse,
+  GlossaryTerm,
+  HealthInfo,
+  KnowledgeDocument,
+  KnowledgeStats,
+  Meeting,
+  MeetingRoom,
+  MeetingTemplate,
+  MinutesDocument,
+  MinutesVersion,
+  MinutesVersionDiff,
+  Organization,
+  Participant,
+  QACitation,
+  RagSearchResponse,
+  SqlExample,
+  SqlResultData,
+  SystemSettings,
+  TerminologyDiff,
+  TestConnectionResult,
+  ToolTrace,
+  TranscriptSegment,
+  TranscriptStats,
+} from '../types';
+
+const API_BASE = '/api';
+
+export class ApiError extends Error {
+  status: number;
+  detail?: unknown;
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const isFormData = options.body instanceof FormData;
+  const headers: Record<string, string> = {
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...((options.headers as Record<string, string>) || {}),
+  };
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (!res.ok) {
+    let msg = `请求失败 (${res.status})`;
+    let detail: unknown = undefined;
+    try {
+      const data = await res.json();
+      detail = data;
+      if (typeof data?.detail === 'string') msg = data.detail;
+      else if (Array.isArray(data?.detail)) {
+        msg = data.detail
+          .map((d: { msg?: string; loc?: string[] }) => `${d.loc?.slice(-1)[0] || ''}: ${d.msg || ''}`)
+          .join('; ');
+      } else if (data?.message) msg = data.message;
+    } catch {
+      const txt = await res.text().catch(() => '');
+      if (txt) msg = txt.slice(0, 200);
+    }
+    throw new ApiError(res.status, msg, detail);
+  }
+
+  if (res.status === 204) return undefined as T;
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) {
+    return (await res.json()) as T;
+  }
+  return (await res.text()) as unknown as T;
+}
+
+function unwrapList<T>(res: unknown): T[] {
+  if (Array.isArray(res)) return res as T[];
+  if (res && typeof res === 'object') {
+    const obj = res as Record<string, unknown>;
+    for (const key of [
+      'items',
+      'data',
+      'results',
+      'segments',
+      'versions',
+      'meetings',
+      'drafts',
+      'runs',
+      'documents',
+      'terms',
+      'templates',
+      'examples',
+      'suggestions',
+    ]) {
+      if (Array.isArray(obj[key])) return obj[key] as T[];
+    }
+  }
+  return [];
+}
+
+function qs(params: Record<string, string | number | boolean | undefined | null>): string {
+  const sp = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '') {
+      sp.set(k, String(v));
+    }
+  });
+  const s = sp.toString();
+  return s ? `?${s}` : '';
+}
+
+export const api = {
+  // Health, Dashboard & Analytics
+  async health(): Promise<HealthInfo> {
+    return request('/health');
+  },
+
+  async getDashboard(): Promise<DashboardStats> {
+    const raw = await request<Record<string, unknown>>('/admin/dashboard');
+    const counts = (raw.counts as Record<string, unknown>) || raw;
+    const actionByStatus = (raw.action_items_by_status as Record<string, number>) || {};
+    const pendingRaw = counts.pending_action_items;
+    const pendingCount =
+      typeof actionByStatus.pending_confirm === 'number'
+        ? actionByStatus.pending_confirm
+        : Array.isArray(pendingRaw)
+          ? pendingRaw.length
+          : Number(pendingRaw ?? 0);
+    return {
+      organizations: Number(counts.organizations_count ?? counts.organizations ?? counts.organization_count ?? 0),
+      rooms: Number(counts.rooms_count ?? counts.rooms ?? counts.meeting_rooms ?? counts.room_count ?? 0),
+      participants: Number(counts.participants_count ?? counts.participants ?? counts.participant_count ?? 0),
+      meetings: Number(counts.meetings_count ?? counts.meetings ?? counts.meeting_count ?? 0),
+      minutes: Number(counts.minutes_count ?? counts.minutes ?? counts.minutes_documents ?? 0),
+      action_items: Number(counts.action_items_count ?? counts.action_items ?? counts.action_item_count ?? 0),
+      pending_action_items: pendingCount,
+      knowledge_documents: Number(counts.knowledge_documents_count ?? counts.knowledge_documents ?? counts.documents ?? 0),
+      glossary_terms: Number(counts.glossary_terms_count ?? counts.glossary_terms ?? 0),
+      templates: Number(counts.templates_count ?? counts.templates ?? counts.meeting_templates ?? 0),
+      meetings_by_scene: (raw.meetings_by_scene as Record<string, number>) || undefined,
+      meetings_by_status: (raw.meetings_by_status as Record<string, number>) || undefined,
+      action_items_by_status: actionByStatus,
+    };
+  },
+
+  async getAdminAnalytics(): Promise<AdminAnalytics> {
+    return request('/admin/analytics');
+  },
+
+  async resetDemoData(): Promise<Record<string, unknown>> {
+    return request('/admin/demo/reset', { method: 'POST' });
+  },
+
+  // Organizations
+  async listOrganizations(q?: string): Promise<Organization[]> {
+    return unwrapList<Organization>(await request(`/admin/organizations${qs({ q })}`));
+  },
+  async createOrganization(data: Partial<Organization>): Promise<Organization> {
+    return request('/admin/organizations', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async updateOrganization(id: number, data: Partial<Organization>): Promise<Organization> {
+    return request(`/admin/organizations/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteOrganization(id: number): Promise<void> {
+    await request(`/admin/organizations/${id}`, { method: 'DELETE' });
+  },
+
+  // Meeting Rooms
+  async listRooms(params?: { organization_id?: number; status?: string; q?: string }): Promise<MeetingRoom[]> {
+    return unwrapList<MeetingRoom>(await request(`/admin/rooms${qs(params || {})}`));
+  },
+  async createRoom(data: Partial<MeetingRoom>): Promise<MeetingRoom> {
+    return request('/admin/rooms', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async updateRoom(id: number, data: Partial<MeetingRoom>): Promise<MeetingRoom> {
+    return request(`/admin/rooms/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteRoom(id: number): Promise<void> {
+    await request(`/admin/rooms/${id}`, { method: 'DELETE' });
+  },
+
+  // Participants
+  async listParticipants(params?: { organization_id?: number; q?: string }): Promise<Participant[]> {
+    return unwrapList<Participant>(await request(`/admin/participants${qs(params || {})}`));
+  },
+  async createParticipant(data: Partial<Participant>): Promise<Participant> {
+    return request('/admin/participants', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async updateParticipant(id: number, data: Partial<Participant>): Promise<Participant> {
+    return request(`/admin/participants/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteParticipant(id: number): Promise<void> {
+    await request(`/admin/participants/${id}`, { method: 'DELETE' });
+  },
+
+  // Meetings
+  async listMeetings(params?: {
+    scene_type?: string;
+    status?: string;
+    organization_id?: number;
+    q?: string;
+  }): Promise<Meeting[]> {
+    return unwrapList<Meeting>(await request(`/meetings${qs(params || {})}`));
+  },
+  async getMeeting(id: number): Promise<Meeting> {
+    return request(`/meetings/${id}`);
+  },
+  async createMeeting(data: Partial<Meeting> & { participant_ids?: number[] }): Promise<Meeting> {
+    return request('/meetings', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async updateMeeting(id: number, data: Partial<Meeting> & { participant_ids?: number[] }): Promise<Meeting> {
+    return request(`/meetings/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteMeeting(id: number): Promise<void> {
+    await request(`/meetings/${id}`, { method: 'DELETE' });
+  },
+
+  // Admin Minutes & Action Items & Settings
+  async listAdminMinutes(params?: { status?: string; q?: string }): Promise<MinutesDocument[]> {
+    return unwrapList<MinutesDocument>(await request(`/admin/minutes${qs(params || {})}`));
+  },
+  async updateAdminMinutes(id: number, data: Partial<MinutesDocument>): Promise<MinutesDocument> {
+    return request(`/admin/minutes/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteAdminMinutes(id: number): Promise<void> {
+    await request(`/admin/minutes/${id}`, { method: 'DELETE' });
+  },
+
+  async listActionItems(params?: {
+    meeting_id?: number;
+    status?: string;
+    priority?: string;
+    q?: string;
+  }): Promise<ActionItem[]> {
+    return unwrapList<ActionItem>(await request(`/action-items${qs(params || {})}`));
+  },
+  async createActionItem(data: Partial<ActionItem>): Promise<ActionItem> {
+    return request('/action-items', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async updateActionItem(id: number, data: Partial<ActionItem>): Promise<ActionItem> {
+    return request(`/action-items/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteActionItem(id: number): Promise<void> {
+    await request(`/action-items/${id}`, { method: 'DELETE' });
+  },
+  async batchConfirmActionItems(ids: number[], status = 'confirmed'): Promise<{ updated_count: number }> {
+    return request('/action-items/batch-confirm', {
+      method: 'POST',
+      body: JSON.stringify({ ids, status }),
+    });
+  },
+
+  async getSettings(): Promise<SystemSettings> {
+    const raw = await request<Record<string, unknown>>('/admin/settings');
+    const settingsObj = (raw.settings as Record<string, string>) || (raw as Record<string, string>);
+    return {
+      llm_base_url: settingsObj.llm_base_url || '',
+      llm_api_key: settingsObj.llm_api_key || '',
+      llm_model: settingsObj.llm_model || 'gpt-4o-mini',
+      asr_mode: settingsObj.asr_mode || 'local',
+      embedding_api_key: settingsObj.embedding_api_key || '',
+      embedding_model: settingsObj.embedding_model || '',
+    };
+  },
+  async updateSettings(data: Partial<SystemSettings>): Promise<SystemSettings> {
+    const raw = await request<Record<string, unknown>>('/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+    const settingsObj = (raw.settings as Record<string, string>) || (raw as Record<string, string>);
+    return {
+      llm_base_url: settingsObj.llm_base_url || data.llm_base_url || '',
+      llm_api_key: settingsObj.llm_api_key || data.llm_api_key || '',
+      llm_model: settingsObj.llm_model || data.llm_model || 'gpt-4o-mini',
+      asr_mode: settingsObj.asr_mode || data.asr_mode || 'local',
+      embedding_api_key: settingsObj.embedding_api_key || '',
+      embedding_model: settingsObj.embedding_model || '',
+    };
+  },
+
+  // Transcription, Stats, Import & Audio
+  async listTranscripts(
+    meetingId: number,
+    params?: { speaker?: string; q?: string }
+  ): Promise<TranscriptSegment[]> {
+    return unwrapList<TranscriptSegment>(
+      await request(`/meetings/${meetingId}/transcripts${qs(params || {})}`)
+    );
+  },
+  async getTranscriptStats(meetingId: number): Promise<TranscriptStats> {
+    return request(`/meetings/${meetingId}/transcripts/stats`);
+  },
+  async importTranscriptText(
+    meetingId: number,
+    payload: {
+      raw_text: string;
+      default_speaker?: string;
+      language?: string;
+      replace_existing?: boolean;
+    }
+  ): Promise<TranscriptSegment[]> {
+    const raw = await request<unknown>(`/meetings/${meetingId}/transcripts/import-text`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return unwrapList<TranscriptSegment>(raw);
+  },
+  getSampleAudioUrl(meetingId: number): string {
+    return `${API_BASE}/meetings/${meetingId}/transcripts/sample-audio`;
+  },
+  async uploadAudio(
+    meetingId: number,
+    file: File,
+    opts?: { language?: string; speaker_hints?: string; replace_existing?: boolean }
+  ): Promise<{ segments: TranscriptSegment[]; audio_duration_sec?: number; engine?: string; message?: string }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (opts?.language) fd.append('language', opts.language);
+    if (opts?.speaker_hints) fd.append('speaker_hints', opts.speaker_hints);
+    if (opts?.replace_existing !== undefined) fd.append('replace_existing', String(opts.replace_existing));
+    const raw = await request<Record<string, unknown>>(
+      `/meetings/${meetingId}/transcripts/upload-audio`,
+      { method: 'POST', body: fd }
+    );
+    return {
+      segments: unwrapList<TranscriptSegment>(raw),
+      audio_duration_sec: raw.audio_duration_sec as number | undefined,
+      engine: raw.engine as string | undefined,
+      message: raw.message as string | undefined,
+    };
+  },
+  async pushRealtimeTranscript(
+    meetingId: number,
+    payload: {
+      speaker_name: string;
+      text: string;
+      start_time?: number;
+      end_time?: number;
+      language?: string;
+      source?: string;
+      auto_translate?: boolean;
+    }
+  ): Promise<TranscriptSegment[]> {
+    const raw = await request<unknown>(`/meetings/${meetingId}/transcripts/realtime`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (Array.isArray(raw)) return raw as TranscriptSegment[];
+    const list = unwrapList<TranscriptSegment>(raw);
+    if (list.length > 0) return list;
+    return [raw as TranscriptSegment];
+  },
+  async simulateRealtimeStream(meetingId: number, autoTranslate = false): Promise<TranscriptSegment[]> {
+    const raw = await request<unknown>(
+      `/meetings/${meetingId}/transcripts/simulate-stream${qs({ auto_translate: autoTranslate || undefined })}`,
+      {
+        method: 'POST',
+      }
+    );
+    return unwrapList<TranscriptSegment>(raw);
+  },
+  async updateTranscript(
+    meetingId: number,
+    segId: number,
+    data: Partial<TranscriptSegment>
+  ): Promise<TranscriptSegment> {
+    return request(`/meetings/${meetingId}/transcripts/${segId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+  async deleteTranscript(meetingId: number, segId: number): Promise<void> {
+    await request(`/meetings/${meetingId}/transcripts/${segId}`, { method: 'DELETE' });
+  },
+  getAudioUrl(meetingId: number): string {
+    return `${API_BASE}/meetings/${meetingId}/audio`;
+  },
+  getTranscriptExportUrl(meetingId: number, format: 'srt' | 'txt' | 'json'): string {
+    return `${API_BASE}/meetings/${meetingId}/transcripts/export?format=${format}`;
+  },
+  getTranscriptWsUrl(meetingId: number): string {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws/meetings/${meetingId}/transcript`;
+  },
+
+  // Knowledge Base, Glossary Mining & RAG
+  async listKnowledgeDocs(params?: { category?: string; organization_id?: number; q?: string }): Promise<KnowledgeDocument[]> {
+    return unwrapList<KnowledgeDocument>(await request(`/knowledge/documents${qs(params || {})}`));
+  },
+  async createKnowledgeDoc(data: Partial<KnowledgeDocument>): Promise<KnowledgeDocument> {
+    return request('/knowledge/documents', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async uploadKnowledgeDoc(
+    file: File,
+    opts?: { title?: string; category?: string; organization_id?: number; tags?: string }
+  ): Promise<KnowledgeDocument> {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (opts?.title) fd.append('title', opts.title);
+    if (opts?.category) fd.append('category', opts.category);
+    if (opts?.organization_id) fd.append('organization_id', String(opts.organization_id));
+    if (opts?.tags) fd.append('tags', opts.tags);
+    return request('/knowledge/documents/upload', { method: 'POST', body: fd });
+  },
+  async updateKnowledgeDoc(id: number, data: Partial<KnowledgeDocument>): Promise<KnowledgeDocument> {
+    return request(`/knowledge/documents/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteKnowledgeDoc(id: number): Promise<void> {
+    await request(`/knowledge/documents/${id}`, { method: 'DELETE' });
+  },
+
+  async listGlossary(params?: { category?: string; organization_id?: number; q?: string }): Promise<GlossaryTerm[]> {
+    return unwrapList<GlossaryTerm>(await request(`/knowledge/glossary${qs(params || {})}`));
+  },
+  async createGlossary(data: Partial<GlossaryTerm>): Promise<GlossaryTerm> {
+    return request('/knowledge/glossary', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async updateGlossary(id: number, data: Partial<GlossaryTerm>): Promise<GlossaryTerm> {
+    return request(`/knowledge/glossary/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteGlossary(id: number): Promise<void> {
+    await request(`/knowledge/glossary/${id}`, { method: 'DELETE' });
+  },
+  async suggestGlossary(payload: { meeting_id?: number; text?: string; limit?: number }): Promise<GlossarySuggestResponse> {
+    return request('/knowledge/glossary/suggest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listTemplates(params?: { scene_type?: string; q?: string }): Promise<MeetingTemplate[]> {
+    return unwrapList<MeetingTemplate>(await request(`/knowledge/templates${qs(params || {})}`));
+  },
+  async createTemplate(data: Partial<MeetingTemplate>): Promise<MeetingTemplate> {
+    return request('/knowledge/templates', { method: 'POST', body: JSON.stringify(data) });
+  },
+  async updateTemplate(id: number, data: Partial<MeetingTemplate>): Promise<MeetingTemplate> {
+    return request(`/knowledge/templates/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+  },
+  async deleteTemplate(id: number): Promise<void> {
+    await request(`/knowledge/templates/${id}`, { method: 'DELETE' });
+  },
+
+  async searchKnowledge(payload: {
+    query: string;
+    categories?: string[];
+    organization_id?: number;
+    top_k?: number;
+  }): Promise<RagSearchResponse> {
+    const raw = await request<Record<string, unknown>>('/knowledge/search', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const hitsRaw = (raw.hits ?? raw.results ?? []) as RagSearchResponse['results'];
+    return {
+      query: String(raw.query ?? payload.query),
+      results: Array.isArray(hitsRaw) ? hitsRaw : [],
+      total: Number(raw.total ?? (Array.isArray(hitsRaw) ? hitsRaw.length : 0)),
+      category_counts: (raw.category_counts as Record<string, number>) || undefined,
+      scoring_mode: raw.scoring_mode ? String(raw.scoring_mode) : undefined,
+    };
+  },
+  async reindexKnowledge(): Promise<KnowledgeStats> {
+    return request('/knowledge/reindex', { method: 'POST' });
+  },
+  async getKnowledgeStats(): Promise<KnowledgeStats> {
+    return request('/knowledge/stats');
+  },
+
+  // Agent Workflows, Export, Connectivity & SQL Examples
+  async testConnection(payload?: {
+    llm_base_url?: string;
+    llm_api_key?: string;
+    llm_model?: string;
+  }): Promise<TestConnectionResult> {
+    return request('/agent/test-connection', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
+  async getSqlExamples(): Promise<SqlExample[]> {
+    const raw = await request<unknown>('/agent/sql-examples');
+    return unwrapList<SqlExample>(raw);
+  },
+
+  getMinutesExportUrl(meetingId: number, format: 'md' | 'html', inline = false): string {
+    return `${API_BASE}/agent/meetings/${meetingId}/minutes/export${qs({
+      format,
+      inline: inline ? true : undefined,
+    })}`;
+  },
+
+  async fetchMinutesHtmlReport(meetingId: number): Promise<string> {
+    return request<string>(`/agent/meetings/${meetingId}/minutes/export?format=html&inline=true`);
+  },
+
+  async organizeTranscript(meetingId: number): Promise<{
+    segments?: TranscriptSegment[];
+    updated_count?: number;
+    summary?: string;
+    tool_traces?: ToolTrace[];
+  }> {
+    return request(`/agent/meetings/${meetingId}/organize-transcript`, { method: 'POST' });
+  },
+
+  async correctTerminology(meetingId: number): Promise<{
+    corrections?: TerminologyDiff[];
+    diffs?: TerminologyDiff[];
+    corrected_count?: number;
+    summary?: string;
+    tool_traces?: ToolTrace[];
+  }> {
+    return request(`/agent/meetings/${meetingId}/correct-terminology`, { method: 'POST' });
+  },
+
+  async translateMeeting(
+    meetingId: number,
+    payload?: { source_language?: string; target_language?: string; include_minutes?: boolean; polish?: boolean }
+  ): Promise<{
+    segments?: TranscriptSegment[];
+    translated_count?: number;
+    translated_markdown?: string;
+    summary?: string;
+  }> {
+    return request(`/agent/meetings/${meetingId}/translate`, {
+      method: 'POST',
+      body: JSON.stringify(payload || { include_minutes: true, polish: true }),
+    });
+  },
+
+  async generateMinutes(
+    meetingId: number,
+    payload?: { template_id?: number | null; language?: string; custom_instructions?: string }
+  ): Promise<{
+    minutes: MinutesDocument;
+    action_items?: ActionItem[];
+    tool_traces?: ToolTrace[];
+    rag_citations?: QACitation[];
+    terminology_diffs?: TerminologyDiff[];
+    run_log?: AgentRunLog;
+  }> {
+    const raw = await request<Record<string, unknown>>(
+      `/agent/meetings/${meetingId}/generate-minutes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+    if (raw.minutes) {
+      return raw as unknown as {
+        minutes: MinutesDocument;
+        action_items?: ActionItem[];
+        tool_traces?: ToolTrace[];
+        rag_citations?: QACitation[];
+        terminology_diffs?: TerminologyDiff[];
+        run_log?: AgentRunLog;
+      };
+    }
+    return {
+      minutes: raw as unknown as MinutesDocument,
+      tool_traces: raw.tool_traces as ToolTrace[] | undefined,
+    };
+  },
+
+  async getMeetingMinutes(meetingId: number): Promise<MinutesDocument | null> {
+    try {
+      return await request<MinutesDocument>(`/agent/meetings/${meetingId}/minutes`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
+  },
+
+  async updateMeetingMinutes(
+    meetingId: number,
+    payload: {
+      title?: string;
+      summary?: string;
+      sections_json?: unknown;
+      decisions_json?: unknown;
+      risks_json?: unknown;
+      markdown_content?: string;
+      status?: string;
+      change_note?: string;
+      created_by?: string;
+    }
+  ): Promise<MinutesDocument> {
+    return request(`/agent/meetings/${meetingId}/minutes`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listMinutesVersions(meetingId: number): Promise<MinutesVersion[]> {
+    try {
+      return unwrapList<MinutesVersion>(
+        await request(`/agent/meetings/${meetingId}/minutes/versions`)
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return [];
+      throw err;
+    }
+  },
+
+  async diffMinutesVersions(meetingId: number, v1: number, v2: number): Promise<MinutesVersionDiff> {
+    return request(`/agent/meetings/${meetingId}/minutes/versions/diff${qs({ v1, v2 })}`);
+  },
+
+  async rollbackMinutesVersion(
+    meetingId: number,
+    versionNumber: number,
+    changeNote?: string
+  ): Promise<MinutesDocument> {
+    return request(`/agent/meetings/${meetingId}/minutes/versions/${versionNumber}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ change_note: changeNote || `回滚至版本 v${versionNumber}` }),
+    });
+  },
+
+  async extractActionItems(meetingId: number): Promise<{ action_items: ActionItem[]; count?: number }> {
+    const raw = await request<unknown>(`/agent/meetings/${meetingId}/extract-action-items`, {
+      method: 'POST',
+    });
+    if (Array.isArray(raw)) return { action_items: raw as ActionItem[] };
+    const obj = raw as Record<string, unknown>;
+    return {
+      action_items: unwrapList<ActionItem>(obj.action_items ?? obj),
+      count: obj.count as number | undefined,
+    };
+  },
+
+  async runSqlQuery(question: string, meetingId?: number): Promise<SqlResultData> {
+    return request('/agent/sql-query', {
+      method: 'POST',
+      body: JSON.stringify({ question, meeting_id: meetingId }),
+    });
+  },
+
+  async generateEmailDraft(
+    meetingId: number,
+    payload?: { language?: string; extra_note?: string }
+  ): Promise<EmailDraft> {
+    return request(`/agent/meetings/${meetingId}/email-draft`, {
+      method: 'POST',
+      body: JSON.stringify(payload || { language: 'zh' }),
+    });
+  },
+
+  async listEmailDrafts(meetingId: number): Promise<EmailDraft[]> {
+    return unwrapList<EmailDraft>(await request(`/agent/meetings/${meetingId}/email-drafts`));
+  },
+
+  async listAgentRuns(meetingId: number): Promise<AgentRunLog[]> {
+    try {
+      return unwrapList<AgentRunLog>(await request(`/agent/meetings/${meetingId}/runs`));
+    } catch {
+      return [];
+    }
+  },
+
+  // SSE Streaming Voice QA
+  async streamMeetingQA(
+    meetingId: number,
+    question: string,
+    handlers: {
+      onTrace?: (trace: ToolTrace) => void;
+      onToken?: (token: string) => void;
+      onCitations?: (citations: QACitation[]) => void;
+      onSqlResult?: (sqlResult: SqlResultData) => void;
+      onDone?: (payload?: unknown) => void;
+      onError?: (err: Error) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<void> {
+    const res = await fetch(`${API_BASE}/agent/meetings/${meetingId}/qa/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ question }),
+      signal,
+    });
+
+    if (!res.ok) {
+      const msg = await res.text().catch(() => `HTTP ${res.status}`);
+      throw new ApiError(res.status, msg || `流式问答请求失败 (${res.status})`);
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      throw new Error('当前浏览器不支持 ReadableStream');
+    }
+
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let currentEvent = 'message';
+    let doneCalled = false;
+
+    const triggerDone = (payload?: unknown) => {
+      if (doneCalled) return;
+      doneCalled = true;
+      handlers.onDone?.(payload);
+    };
+
+    const dispatchEvent = (eventType: string, dataStr: string) => {
+      if (!dataStr) return;
+      let parsed: unknown = dataStr;
+      try {
+        parsed = JSON.parse(dataStr);
+      } catch {
+        // plain text token
+      }
+
+      const obj = (parsed && typeof parsed === 'object' ? parsed : null) as Record<string, unknown> | null;
+      const effectiveType =
+        eventType !== 'message'
+          ? eventType
+          : obj && typeof obj.type === 'string'
+            ? obj.type
+            : obj && typeof obj.event === 'string'
+              ? obj.event
+              : 'token';
+
+      if (effectiveType === 'trace' || effectiveType === 'tool_trace') {
+        const traceData = (obj?.data ?? obj) as ToolTrace;
+        handlers.onTrace?.({
+          tool: traceData?.tool || 'agent',
+          label: traceData?.label,
+          status: traceData?.status || 'completed',
+          duration_ms: traceData?.duration_ms,
+          summary: traceData?.summary || (typeof parsed === 'string' ? parsed : ''),
+        });
+      } else if (effectiveType === 'token' || effectiveType === 'delta' || effectiveType === 'chunk') {
+        const text =
+          typeof parsed === 'string'
+            ? parsed
+            : String(obj?.token ?? obj?.text ?? obj?.content ?? obj?.delta ?? '');
+        if (text) handlers.onToken?.(text);
+      } else if (effectiveType === 'citations' || effectiveType === 'citation') {
+        const list = Array.isArray(parsed)
+          ? (parsed as QACitation[])
+          : Array.isArray(obj?.citations)
+            ? (obj.citations as QACitation[])
+            : Array.isArray(obj?.items)
+              ? (obj.items as QACitation[])
+              : obj
+                ? [obj as unknown as QACitation]
+                : [];
+        handlers.onCitations?.(list);
+      } else if (effectiveType === 'sql_result' || effectiveType === 'sql') {
+        const sqlObj = (obj?.sql_result ?? obj?.data ?? obj) as SqlResultData;
+        if (sqlObj && sqlObj.sql) handlers.onSqlResult?.(sqlObj);
+      } else if (effectiveType === 'done' || effectiveType === 'end') {
+        triggerDone(parsed);
+      } else if (effectiveType === 'error') {
+        handlers.onError?.(new Error(String(obj?.message ?? obj?.error ?? dataStr)));
+      } else if (typeof parsed === 'string') {
+        handlers.onToken?.(parsed);
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() || '';
+
+        for (const block of blocks) {
+          if (!block.trim()) continue;
+          const lines = block.split(/\r?\n/);
+          currentEvent = 'message';
+          const dataLines: string[] = [];
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            dispatchEvent(currentEvent, dataLines.join('\n'));
+          }
+        }
+      }
+      if (buffer.trim()) {
+        const lines = buffer.split(/\r?\n/);
+        let evt = 'message';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) evt = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (dataLines.length > 0) dispatchEvent(evt, dataLines.join('\n'));
+      }
+      triggerDone();
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        handlers.onError?.(err as Error);
+      }
+    }
+  },
+};

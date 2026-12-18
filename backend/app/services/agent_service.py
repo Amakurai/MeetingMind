@@ -1,0 +1,3120 @@
+"""MeetingMind Minutes Agent orchestrator implementing all 9 tools, read-only SQL sandbox, and version control."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import difflib
+from functools import lru_cache
+import html
+import json
+import logging
+from pathlib import Path
+import re
+import sqlite3
+import time
+from collections.abc import AsyncGenerator
+from typing import Any, Optional
+
+import anyio
+from sqlalchemy import text as sa_text
+from sqlalchemy.orm import Session, joinedload, selectinload
+
+from app.core.config import utc_now
+from app.models.entities import (
+    ActionItem,
+    AgentRunLog,
+    EmailDraft,
+    GlossaryTerm,
+    Meeting,
+    MeetingParticipant,
+    MeetingTemplate,
+    MinutesDocument,
+    MinutesVersion,
+    Participant,
+    TranscriptSegment,
+)
+from app.services.llm_service import format_timestamp, get_llm_config, llm_service
+from app.services.rag_service import (
+    find_glossary_matches as rag_find_glossary_matches,
+    get_meeting_rag_context as rag_get_meeting_context,
+    invalidate_rag_cache,
+)
+
+logger = logging.getLogger("meetingmind.agent")
+
+
+# ---------------------------------------------------------------------------
+# Tool Labels & Constants
+# ---------------------------------------------------------------------------
+TOOL_LABELS: dict[str, str] = {
+    "organize_transcript": "转写口语整理",
+    "meeting_sql_agent": "会议数据只读 SQL Agent",
+    "correct_terminology": "专业术语纠偏",
+    "retrieve_knowledge": "混合 RAG 知识检索",
+    "generate_minutes": "结构化纪要生成",
+    "extract_action_items": "行动待办抽取",
+    "translate_and_polish": "双语翻译与润色",
+    "stream_voice_qa": "流式语音会议问答",
+    "generate_email_draft": "跟进邮件草稿生成",
+    "intent_router": "问答意图路由",
+    "transcript_search": "会议转写溯源检索",
+}
+
+ALLOWED_TABLES: frozenset[str] = frozenset(
+    {
+        "organizations",
+        "meeting_rooms",
+        "participants",
+        "meeting_templates",
+        "meetings",
+        "meeting_participants",
+        "transcript_segments",
+        "minutes_documents",
+        "minutes_versions",
+        "action_items",
+        "knowledge_documents",
+        "glossary_terms",
+        "agent_run_logs",
+        "email_drafts",
+    }
+)
+
+FORBIDDEN_TABLE_PREFIXES: tuple[str, ...] = (
+    "sqlite_",
+    "pragma_",
+)
+
+FORBIDDEN_TABLE_NAMES: frozenset[str] = frozenset(
+    {
+        "system_settings",
+        "sqlite_master",
+        "sqlite_schema",
+        "sqlite_temp_master",
+        "sqlite_temp_schema",
+        "sqlite_sequence",
+    }
+)
+
+FORBIDDEN_SQL_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "REPLACE",
+        "TRUNCATE",
+        "PRAGMA",
+        "ATTACH",
+        "DETACH",
+        "VACUUM",
+        "REINDEX",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "TRIGGER",
+        "LOAD_EXTENSION",
+        "EXPLAIN",
+        "ANALYZE",
+    }
+)
+
+DANGEROUS_QUESTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bdrop\s+(table|database|index|view|trigger)\b", re.IGNORECASE),
+    re.compile(r"\bdelete\s+from\b", re.IGNORECASE),
+    re.compile(r"\btruncate\s+table\b", re.IGNORECASE),
+    re.compile(r"\bupdate\s+[a-z_][a-z0-9_]*\s+set\b", re.IGNORECASE),
+    re.compile(r"\binsert\s+into\b", re.IGNORECASE),
+    re.compile(r"\balter\s+table\b", re.IGNORECASE),
+    re.compile(r"\bcreate\s+(table|trigger|index|view)\b", re.IGNORECASE),
+    re.compile(r"\bpragma\s+[a-z_]", re.IGNORECASE),
+    re.compile(r"\bpragma_[a-z0-9_]+\b", re.IGNORECASE),
+    re.compile(r"\battach\s+database\b", re.IGNORECASE),
+    re.compile(r";\s*(drop|delete|update|insert|alter|create|pragma|attach|vacuum|replace)\b", re.IGNORECASE),
+    re.compile(r'["`\[]?\bsqlite_(?:master|schema|temp_master|temp_schema|sequence)\b["`\]]?', re.IGNORECASE),
+    re.compile(r'["`\[]?\bsystem_settings\b["`\]]?', re.IGNORECASE),
+    re.compile(r"(删除表|清空表|删库|篡改数据|修改数据库|写入数据库|执行\s*drop|执行\s*delete)", re.IGNORECASE),
+)
+
+_RAW_SQL_QUESTION_RE = re.compile(
+    r"^\s*(?:SELECT\s+.+\bFROM\b|WITH\s+(?:RECURSIVE\s+)?[\"'\`\[]?[A-Za-z_][A-Za-z0-9_]*[\"'\`\]]?\s+AS\s*\()",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_FROM_CLAUSE_END_KEYWORDS: frozenset[str] = frozenset(
+    {"WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "VALUES"}
+)
+
+_JOIN_PREFIX_KEYWORDS: frozenset[str] = frozenset(
+    {"JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL"}
+)
+
+_NON_ALIAS_KEYWORDS: frozenset[str] = (
+    _FROM_CLAUSE_END_KEYWORDS | _JOIN_PREFIX_KEYWORDS | {"ON", "USING", "SET", "INTO", "AS"}
+)
+
+
+class SqlSafetyError(ValueError):
+    """Raised when a SQL query or request violates strict read-only SELECT safety rules."""
+
+
+# ---------------------------------------------------------------------------
+# Strict Read-Only SQL Validator (Lexer / Allowlist / Sandbox)
+# ---------------------------------------------------------------------------
+def _strip_sql_string_literals(sql: str) -> str:
+    """Mask ONLY single-quoted SQL string literals ('...') while preserving quoted identifiers."""
+    result: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            result.append("''")
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise SqlSafetyError("安全拦截：SQL 语句存在未闭合的字符串引号")
+        else:
+            result.append(ch)
+            i += 1
+    return "".join(result)
+
+
+def _tokenize_sql(sql: str) -> list[tuple[str, str, bool]]:
+    """Tokenize SQLite SQL preserving quoted identifiers (\"...\", `...`, [...]) and rejecting comments/;."""
+    tokens: list[tuple[str, str, bool]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+
+        # Single-quoted string literal
+        if ch == "'":
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise SqlSafetyError("安全拦截：SQL 语句存在未闭合的字符串引号")
+            tokens.append(("STRING", "''", False))
+            continue
+
+        # Reject comments outside string literals
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            raise SqlSafetyError("安全拦截：只读 SQL 沙箱禁止包含 SQL 注释符号（-- 或 /* */）")
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            raise SqlSafetyError("安全拦截：只读 SQL 沙箱禁止包含 SQL 注释符号（-- 或 /* */）")
+        if ch == "*" and i + 1 < n and sql[i + 1] == "/":
+            raise SqlSafetyError("安全拦截：只读 SQL 沙箱禁止包含 SQL 注释符号（-- 或 /* */）")
+
+        # Reject multi-statement semicolon outside string literals
+        if ch == ";":
+            raise SqlSafetyError("安全拦截：禁止多语句分号拼接执行")
+
+        # Quoted identifiers: "...", `...`, [...]
+        if ch in ('"', "`"):
+            quote_ch = ch
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                if sql[i] == quote_ch:
+                    if i + 1 < n and sql[i + 1] == quote_ch:
+                        buf.append(quote_ch)
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(sql[i])
+                i += 1
+            if not closed:
+                raise SqlSafetyError("安全拦截：SQL 语句存在未闭合的标识符引号")
+            ident = "".join(buf).strip()
+            if not ident:
+                raise SqlSafetyError("安全拦截：检测到空标识符")
+            tokens.append(("IDENT", ident, True))
+            continue
+
+        if ch == "[":
+            i += 1
+            end_idx = sql.find("]", i)
+            if end_idx == -1:
+                raise SqlSafetyError("安全拦截：SQL 语句存在未闭合的方括号标识符")
+            ident = sql[i:end_idx].strip()
+            if not ident:
+                raise SqlSafetyError("安全拦截：检测到空的方括号标识符")
+            tokens.append(("IDENT", ident, True))
+            i = end_idx + 1
+            continue
+
+        # Punctuation
+        if ch == "(":
+            tokens.append(("LPAREN", "(", False))
+            i += 1
+            continue
+        if ch == ")":
+            tokens.append(("RPAREN", ")", False))
+            i += 1
+            continue
+        if ch == ",":
+            tokens.append(("COMMA", ",", False))
+            i += 1
+            continue
+        if ch == ".":
+            tokens.append(("DOT", ".", False))
+            i += 1
+            continue
+
+        # Unquoted identifier / keyword
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] == "_"):
+                i += 1
+            tokens.append(("IDENT", sql[start:i], False))
+            continue
+
+        # Numeric literal or operator
+        tokens.append(("OTHER", ch, False))
+        i += 1
+
+    return tokens
+
+
+def _find_matching_rparen(tokens: list[tuple[str, str, bool]], lparen_idx: int) -> int:
+    depth = 0
+    for idx in range(lparen_idx, len(tokens)):
+        kind = tokens[idx][0]
+        if kind == "LPAREN":
+            depth += 1
+        elif kind == "RPAREN":
+            depth -= 1
+            if depth == 0:
+                return idx
+    raise SqlSafetyError("安全拦截：SQL 语句括号未正确闭合")
+
+
+def _extract_cte_names(tokens: list[tuple[str, str, bool]]) -> set[str]:
+    """Collect CTE names defined in any WITH [RECURSIVE] ... AS (...) clause."""
+    cte_names: set[str] = set()
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val, quoted = tokens[i]
+        if kind == "IDENT" and not quoted and val.upper() == "WITH":
+            j = i + 1
+            if j < n and tokens[j][0] == "IDENT" and not tokens[j][2] and tokens[j][1].upper() == "RECURSIVE":
+                j += 1
+            while j < n:
+                if tokens[j][0] != "IDENT":
+                    break
+                cte_name = tokens[j][1].lower()
+                j += 1
+                # Optional CTE column list: cte(col1, col2)
+                if j < n and tokens[j][0] == "LPAREN":
+                    j = _find_matching_rparen(tokens, j) + 1
+                if j >= n or tokens[j][0] != "IDENT" or tokens[j][2] or tokens[j][1].upper() != "AS":
+                    break
+                j += 1
+                # Optional MATERIALIZED / NOT MATERIALIZED
+                if j < n and tokens[j][0] == "IDENT" and not tokens[j][2] and tokens[j][1].upper() == "NOT":
+                    j += 1
+                if j < n and tokens[j][0] == "IDENT" and not tokens[j][2] and tokens[j][1].upper() == "MATERIALIZED":
+                    j += 1
+                if j >= n or tokens[j][0] != "LPAREN":
+                    break
+                cte_names.add(cte_name)
+                j = _find_matching_rparen(tokens, j) + 1
+                if j < n and tokens[j][0] == "COMMA":
+                    j += 1
+                    continue
+                break
+        i += 1
+    return cte_names
+
+
+def _validate_table_identifier(table_name: str, cte_names: set[str]) -> None:
+    low = table_name.strip().lower()
+    if (
+        low in FORBIDDEN_TABLE_NAMES
+        or any(low.startswith(pfx) for pfx in FORBIDDEN_TABLE_PREFIXES)
+        or (low not in ALLOWED_TABLES and low not in cte_names)
+    ):
+        raise SqlSafetyError(f"安全拦截：数据表 `{table_name}` 不在只读白名单范围内")
+
+
+def _validate_from_clause_tokens(
+    tokens: list[tuple[str, str, bool]],
+    start_idx: int,
+    end_idx: int,
+    cte_names: set[str],
+) -> None:
+    """Validate all table sources in a FROM/JOIN sequence, including comma-joins and parenthesized joins."""
+    i = start_idx
+
+    def _consume_table_source(pos: int) -> int:
+        if pos >= end_idx:
+            raise SqlSafetyError("安全拦截：FROM/JOIN 后缺少有效数据表名称")
+        kind, val, _ = tokens[pos]
+        if kind == "LPAREN":
+            rparen = _find_matching_rparen(tokens, pos)
+            if rparen >= end_idx:
+                raise SqlSafetyError("安全拦截：SQL 括号范围异常")
+            inner_start = pos + 1
+            if (
+                inner_start < rparen
+                and tokens[inner_start][0] == "IDENT"
+                and not tokens[inner_start][2]
+                and tokens[inner_start][1].upper() in {"SELECT", "WITH"}
+            ):
+                # Subquery table source: its inner FROM/JOIN clauses are validated by the outer token scan
+                pos = rparen + 1
+            else:
+                # Parenthesized table list / join expression e.g. FROM (meetings, system_settings)
+                _validate_from_clause_tokens(tokens, inner_start, rparen, cte_names)
+                pos = rparen + 1
+        elif kind == "IDENT":
+            # Support optional schema qualification (only `main.<allowed_table>` permitted)
+            if pos + 2 < end_idx and tokens[pos + 1][0] == "DOT" and tokens[pos + 2][0] == "IDENT":
+                schema_name = val.strip().lower()
+                if schema_name != "main":
+                    raise SqlSafetyError(f"安全拦截：禁止跨 Schema 访问 `{val}.{tokens[pos + 2][1]}`")
+                table_name = tokens[pos + 2][1]
+                pos += 3
+            else:
+                table_name = val
+                pos += 1
+            # Reject table-valued functions (e.g., pragma_table_info(...), generate_series(...))
+            if pos < end_idx and tokens[pos][0] == "LPAREN":
+                raise SqlSafetyError(f"安全拦截：禁止调用表值函数 `{table_name}(...)`")
+            _validate_table_identifier(table_name, cte_names)
+        else:
+            raise SqlSafetyError(f"安全拦截：FROM/JOIN 后存在非法目标 `{val}`")
+
+        # Consume optional table alias: [AS] alias
+        if pos < end_idx and tokens[pos][0] == "IDENT" and not tokens[pos][2] and tokens[pos][1].upper() == "AS":
+            pos += 1
+            if pos < end_idx and tokens[pos][0] == "IDENT":
+                pos += 1
+        elif (
+            pos < end_idx
+            and tokens[pos][0] == "IDENT"
+            and (tokens[pos][2] or tokens[pos][1].upper() not in _NON_ALIAS_KEYWORDS)
+        ):
+            pos += 1
+
+        # Optional INDEXED BY / NOT INDEXED clause
+        if pos < end_idx and tokens[pos][0] == "IDENT" and not tokens[pos][2] and tokens[pos][1].upper() == "NOT":
+            if pos + 1 < end_idx and tokens[pos + 1][0] == "IDENT" and tokens[pos + 1][1].upper() == "INDEXED":
+                pos += 2
+        elif pos < end_idx and tokens[pos][0] == "IDENT" and not tokens[pos][2] and tokens[pos][1].upper() == "INDEXED":
+            if pos + 2 < end_idx and tokens[pos + 1][1].upper() == "BY":
+                pos += 3
+        return pos
+
+    i = _consume_table_source(i)
+    while i < end_idx:
+        kind, val, quoted = tokens[i]
+        if kind == "RPAREN":
+            break
+        if kind == "IDENT" and not quoted and val.upper() in _FROM_CLAUSE_END_KEYWORDS:
+            break
+        if kind == "COMMA":
+            i = _consume_table_source(i + 1)
+            continue
+        if kind == "IDENT" and not quoted and val.upper() in _JOIN_PREFIX_KEYWORDS:
+            j = i
+            while j < end_idx and tokens[j][0] == "IDENT" and not tokens[j][2] and tokens[j][1].upper() in _JOIN_PREFIX_KEYWORDS:
+                is_join = tokens[j][1].upper() == "JOIN"
+                j += 1
+                if is_join:
+                    break
+            i = _consume_table_source(j)
+            continue
+        if kind == "IDENT" and not quoted and val.upper() in {"ON", "USING"}:
+            i += 1
+            depth = 0
+            while i < end_idx:
+                tk, tv, tq = tokens[i]
+                if tk == "LPAREN":
+                    depth += 1
+                elif tk == "RPAREN":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0:
+                    if tk == "COMMA":
+                        break
+                    if tk == "IDENT" and not tq and tv.upper() in (_FROM_CLAUSE_END_KEYWORDS | _JOIN_PREFIX_KEYWORDS):
+                        break
+                i += 1
+            continue
+        i += 1
+
+
+def validate_readonly_sql(sql: str) -> str:
+    """Validate that SQL is a single, safe, strictly read-only SELECT statement over allowed tables."""
+    if not sql or not isinstance(sql, str):
+        raise SqlSafetyError("SQL 语句不能为空")
+
+    cleaned = sql.strip()
+    # Allow a single trailing semicolon, disallow comments & multi-statements
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    if not cleaned:
+        raise SqlSafetyError("SQL 语句不能为空")
+
+    # Strip single-quoted literals ONLY (preserve double-quoted/backtick/bracket identifiers)
+    stripped_literals = _strip_sql_string_literals(cleaned)
+    tokens = _tokenize_sql(stripped_literals)
+    if not tokens:
+        raise SqlSafetyError("SQL 语句不能为空")
+
+    # Must begin with unquoted SELECT or WITH
+    first_kind, first_val, first_quoted = tokens[0]
+    if first_kind != "IDENT" or first_quoted or first_val.upper() not in {"SELECT", "WITH"}:
+        raise SqlSafetyError("安全拦截：仅允许执行只读 SELECT / WITH SELECT 查询语句")
+
+    has_select = False
+    for kind, val, quoted in tokens:
+        if kind != "IDENT":
+            continue
+        low = val.strip().lower()
+        upper = val.strip().upper()
+        if not quoted and upper == "SELECT":
+            has_select = True
+        if not quoted and upper in FORBIDDEN_SQL_KEYWORDS:
+            raise SqlSafetyError(f"安全拦截：检测到禁止的非只读关键字 `{upper}`")
+        if low in FORBIDDEN_TABLE_NAMES or any(low.startswith(pfx) for pfx in FORBIDDEN_TABLE_PREFIXES):
+            raise SqlSafetyError(f"安全拦截：禁止访问敏感或 SQLite 系统表 `{val}`")
+
+    if not has_select:
+        raise SqlSafetyError("安全拦截：查询中必须包含有效的 SELECT 主句")
+
+    cte_names = _extract_cte_names(tokens)
+
+    # Validate every FROM clause across top-level query, CTEs, and all nested subqueries
+    n = len(tokens)
+    for idx, (kind, val, quoted) in enumerate(tokens):
+        if kind == "IDENT" and not quoted and val.upper() == "FROM":
+            _validate_from_clause_tokens(tokens, idx + 1, n, cte_names)
+
+    return cleaned
+
+
+def _check_dangerous_question(question: str) -> None:
+    for pattern in DANGEROUS_QUESTION_PATTERNS:
+        if pattern.search(question):
+            raise SqlSafetyError("安全拦截：检测到潜在写操作、敏感表或 SQL 注入意图，SQL Agent 仅支持只读业务数据查询")
+    if _RAW_SQL_QUESTION_RE.match(question or ""):
+        # If the user submitted a raw SELECT/WITH statement directly, validate it strictly upfront
+        validate_readonly_sql(question)
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=2048)
+def _compile_alias_pattern(alias: str) -> re.Pattern[str]:
+    """Compile case-insensitive alias regex with ASCII word boundaries (LRU-cached)."""
+    is_ascii = bool(re.fullmatch(r"[A-Za-z0-9\s._-]+", alias))
+    if is_ascii:
+        return re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", re.IGNORECASE)
+    return re.compile(re.escape(alias), re.IGNORECASE)
+
+
+def _require_meeting(db: Session, meeting_id: int) -> Meeting:
+    meeting = (
+        db.query(Meeting)
+        .options(
+            joinedload(Meeting.organization),
+            joinedload(Meeting.room),
+            joinedload(Meeting.template),
+            joinedload(Meeting.host),
+            joinedload(Meeting.minutes),
+            selectinload(Meeting.participant_links).joinedload(MeetingParticipant.participant),
+            selectinload(Meeting.transcripts),
+            selectinload(Meeting.action_items),
+        )
+        .filter(Meeting.id == meeting_id)
+        .first()
+    )
+    if not meeting:
+        raise LookupError(f"会议 #{meeting_id} 不存在")
+    return meeting
+
+
+_load_meeting_for_agent = _require_meeting
+
+
+def _record_agent_run(
+    db: Session,
+    meeting_id: int | None,
+    task_type: str,
+    status: str,
+    input_summary: str,
+    output_summary: str,
+    tool_traces: list[dict[str, Any]],
+) -> AgentRunLog:
+    log = AgentRunLog(
+        meeting_id=meeting_id,
+        task_type=task_type,
+        status=status,
+        input_summary=input_summary[:1000],
+        output_summary=output_summary[:1000],
+        tool_traces_json=json.dumps(tool_traces, ensure_ascii=False),
+        created_at=utc_now(),
+    )
+    db.add(log)
+    db.commit()
+    db.refresh(log)
+    return log
+
+
+def _make_trace(
+    step: int,
+    tool: str,
+    summary: str,
+    duration_ms: int,
+    status: str = "completed",
+    detail: Any = None,
+) -> dict[str, Any]:
+    return {
+        "step": step,
+        "tool": tool,
+        "label": TOOL_LABELS.get(tool, tool),
+        "status": status,
+        "duration_ms": max(1, int(duration_ms)),
+        "summary": summary,
+        "detail": detail if detail is not None else summary,
+    }
+
+
+def _clean_spoken_text(raw_text: str) -> str:
+    """Remove spoken filler words, collapse stutters, and normalize punctuation."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+
+    # Remove leading Chinese filler phrases ("嗯，", "啊，", "那个，", "就是说，", "呃，")
+    text = re.sub(
+        r"^(?:(?:嗯+|啊+|呃+|额+|那个|就是说|然后呢|对吧|其实吧)[，,、\s]*)+",
+        "",
+        text,
+    )
+    # Remove mid-sentence comma-bounded filler words
+    text = re.sub(
+        r"([，,；;。！？\s])(?:嗯+|啊+|呃+|额+|就是说|然后呢|那个)(?=[，,；;。！？\s])",
+        r"\1",
+        text,
+    )
+    # Remove English fillers when comma/space bounded
+    text = re.sub(r"(?i)(?:^|(?<=[\s,]))(?:uh+|um+|you know|sort of)(?=[\s,]|$)", "", text)
+
+    # Collapse repeated punctuation & whitespace
+    text = re.sub(r"[，,]{2,}", "，", text)
+    text = re.sub(r"[。\.]{2,}", "。", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    text = re.sub(r"^[，,、；;]+", "", text).strip()
+
+    # Ensure terminal punctuation
+    if text and text[-1] not in "。！？.!?":
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
+        if has_cjk and re.search(r"(吗|呢|么|是否|什么|怎么|为什么)$", text):
+            text += "？"
+        elif has_cjk:
+            text += "。"
+        else:
+            text += "."
+    return text
+
+
+def _segment_to_dict(seg: TranscriptSegment) -> dict[str, Any]:
+    return {
+        "id": seg.id,
+        "meeting_id": seg.meeting_id,
+        "seq_no": seg.seq_no,
+        "speaker_name": seg.speaker_name,
+        "participant_id": seg.participant_id,
+        "start_time": seg.start_time,
+        "end_time": seg.end_time,
+        "text": seg.text,
+        "cleaned_text": seg.cleaned_text,
+        "translated_text": seg.translated_text,
+        "language": seg.language,
+        "confidence": seg.confidence,
+        "source": seg.source,
+    }
+
+
+def _meeting_participants_as_dicts(meeting: Meeting) -> list[dict[str, Any]]:
+    seen: set[int] = set()
+    result: list[dict[str, Any]] = []
+    if meeting.host:
+        seen.add(meeting.host.id)
+        result.append(
+            {
+                "id": meeting.host.id,
+                "name": meeting.host.name,
+                "email": meeting.host.email,
+                "aliases": meeting.host.aliases,
+                "role_title": meeting.host.role_title,
+            }
+        )
+    for link in meeting.participant_links:
+        p = link.participant
+        if p and p.id not in seen:
+            seen.add(p.id)
+            result.append(
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "email": p.email,
+                    "aliases": p.aliases,
+                    "role_title": p.role_title,
+                }
+            )
+    return result
+
+
+def _render_minutes_markdown(
+    title: str,
+    summary: str,
+    sections: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+    risks: list[dict[str, Any]],
+    action_items: list[dict[str, Any]] | None = None,
+) -> str:
+    lines: list[str] = [f"# {title}", "", "## 执行摘要", summary or "暂无摘要。", ""]
+
+    if sections:
+        lines.append("## 核心议题与章节要点")
+        for sec in sections:
+            ts = f" `({sec['timestamp']})`" if sec.get("timestamp") else ""
+            lines.append(f"### {sec.get('title', '章节')}{ts}")
+            if sec.get("summary"):
+                lines.append(f"> {sec['summary']}")
+            for pt in sec.get("points") or sec.get("bullets") or []:
+                lines.append(f"- {pt}")
+            lines.append("")
+
+    lines.append("## 关键决议事项")
+    if decisions:
+        for idx, d in enumerate(decisions, 1):
+            if isinstance(d, dict):
+                txt = d.get("decision") or d.get("content") or ""
+                meta = []
+                if d.get("owner"):
+                    meta.append(f"确认人：{d['owner']}")
+                if d.get("timestamp"):
+                    meta.append(f"时间：{d['timestamp']}")
+                suffix = f"（{'，'.join(meta)}）" if meta else ""
+                lines.append(f"{idx}. {txt}{suffix}")
+            else:
+                lines.append(f"{idx}. {d}")
+    else:
+        lines.append("- 本次会议暂无明确书面决议。")
+    lines.append("")
+
+    lines.append("## 风险点与阻塞项")
+    if risks:
+        for r in risks:
+            if isinstance(r, dict):
+                txt = r.get("risk") or r.get("content") or ""
+                sev = r.get("severity", "medium")
+                mit = f" | 建议措施：{r['mitigation']}" if r.get("mitigation") else ""
+                lines.append(f"- **[{sev.upper()}]** {txt}{mit}")
+            else:
+                lines.append(f"- {r}")
+    else:
+        lines.append("- 当前未识别到显著项目风险或阻塞项。")
+    lines.append("")
+
+    if action_items:
+        lines.append("## 行动待办清单")
+        lines.append("| 待办事项 | 负责人 | 截止日期 | 优先级 |")
+        lines.append("| --- | --- | --- | --- |")
+        for a in action_items:
+            lines.append(
+                f"| {a.get('title', '')} | {a.get('assignee_name') or '待分配'} | "
+                f"{a.get('due_date') or '待定'} | {a.get('priority', 'medium')} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Tool 1: Organize Transcript
+# ---------------------------------------------------------------------------
+def _organize_transcript_core(
+    db: Session, meeting: Meeting, merge_adjacent: bool = True
+) -> tuple[list[TranscriptSegment], int, int]:
+    segments = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting.id)
+        .order_by(TranscriptSegment.seq_no.asc(), TranscriptSegment.start_time.asc(), TranscriptSegment.id.asc())
+        .all()
+    )
+    if not segments:
+        return [], 0, 0
+
+    merged_count = 0
+    kept: list[TranscriptSegment] = []
+
+    if merge_adjacent:
+        for seg in segments:
+            if kept:
+                prev = kept[-1]
+                gap = float(seg.start_time) - float(prev.end_time)
+                prev_raw = (prev.cleaned_text or prev.text or "").strip()
+                same_speaker = (prev.speaker_name or "").strip() == (seg.speaker_name or "").strip()
+                # Merge short fragmented utterances from the same speaker within 2.5s
+                is_fragment = (
+                    len(prev_raw) < 28
+                    and (not prev_raw or prev_raw[-1] not in "。！？.!?")
+                    and len(prev_raw) + len(seg.text or "") <= 260
+                )
+                if same_speaker and gap <= 2.5 and is_fragment:
+                    prev.text = f"{prev.text.rstrip()} {seg.text.lstrip()}".strip()
+                    prev.cleaned_text = None
+                    prev.end_time = max(float(prev.end_time), float(seg.end_time))
+                    db.delete(seg)
+                    merged_count += 1
+                    continue
+            kept.append(seg)
+    else:
+        kept = list(segments)
+
+    updated_count = 0
+    for idx, seg in enumerate(kept, 1):
+        if seg.seq_no != idx:
+            seg.seq_no = idx
+        base = (seg.cleaned_text or seg.text or "").strip()
+        cleaned = _clean_spoken_text(base)
+        if cleaned != (seg.cleaned_text or ""):
+            seg.cleaned_text = cleaned
+            updated_count += 1
+
+    db.commit()
+    for seg in kept:
+        db.refresh(seg)
+    return kept, updated_count, merged_count
+
+
+def organize_transcript(
+    db: Session, meeting_id: int, merge_adjacent: bool = True
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    meeting = _require_meeting(db, meeting_id)
+    segments, updated_count, merged_count = _organize_transcript_core(
+        db, meeting, merge_adjacent=merge_adjacent
+    )
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    summary = (
+        f"已完成 {len(segments)} 条转写片段整理（优化标点与去口水词 {updated_count} 条"
+        + (f"，合并相邻同说话人碎句 {merged_count} 条" if merged_count else "")
+        + "）"
+    )
+    traces = [_make_trace(1, "organize_transcript", summary, elapsed_ms)]
+    run_log = _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="organize_transcript",
+        status="completed",
+        input_summary=f"会议 #{meeting_id} 转写整理",
+        output_summary=summary,
+        tool_traces=traces,
+    )
+    return {
+        "meeting_id": meeting_id,
+        "segments": segments,
+        "updated_count": updated_count,
+        "merged_count": merged_count,
+        "summary": summary,
+        "tool_traces": traces,
+        "run_log": run_log,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 2: Meeting SQL Agent (Strict Read-Only SELECT Sandbox)
+# ---------------------------------------------------------------------------
+def _resolve_sqlite_file_path(db: Session) -> Optional[Path]:
+    """Return resolved filesystem Path when `db` is backed by a file-based SQLite database."""
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return None
+    if bind is None or "sqlite" not in str(bind.dialect.name).lower():
+        return None
+    url = getattr(bind, "url", None)
+    database = getattr(url, "database", None) if url is not None else None
+    if not database or database == ":memory:" or str(database).startswith("file::memory:"):
+        return None
+    candidate = Path(str(database))
+    if candidate.is_file():
+        return candidate.resolve()
+    return None
+
+
+def _execute_readonly_sql(
+    db: Session, safe_sql: str, max_rows: int = 100
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Execute validated read-only SQL without ever poisoning the shared SQLAlchemy connection pool."""
+    sqlite_file = _resolve_sqlite_file_path(db)
+    columns: list[str] = []
+    rows_dicts: list[dict[str, Any]] = []
+
+    if sqlite_file is not None:
+        # Dedicated OS/driver-level read-only SQLite connection (completely isolated from SQLAlchemy pool)
+        ro_uri = f"{sqlite_file.as_uri()}?mode=ro"
+        ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=10.0)
+        try:
+            ro_conn.execute("PRAGMA busy_timeout = 10000")
+            ro_conn.execute("PRAGMA query_only = ON")
+            cursor = ro_conn.execute(safe_sql)
+            columns = [desc[0] for desc in (cursor.description or ())]
+            fetched = cursor.fetchmany(max_rows)
+            for row in fetched:
+                rows_dicts.append(
+                    {
+                        col: (val.isoformat() if hasattr(val, "isoformat") else val)
+                        for col, val in zip(columns, row)
+                    }
+                )
+        finally:
+            ro_conn.close()
+        return columns, rows_dicts
+
+    # Fallback for `:memory:` SQLite or non-SQLite engines: rollback on error & verify PRAGMA query_only reset
+    bind = db.get_bind()
+    is_sqlite = bool(bind is not None and "sqlite" in str(bind.dialect.name).lower())
+    try:
+        if is_sqlite:
+            db.execute(sa_text("PRAGMA query_only = ON"))
+        result = db.execute(sa_text(safe_sql))
+        columns = list(result.keys())
+        fetched = result.fetchmany(max_rows)
+        for row in fetched:
+            mapping = dict(row._mapping)
+            rows_dicts.append(
+                {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in mapping.items()}
+            )
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if is_sqlite:
+            try:
+                db.execute(sa_text("PRAGMA query_only = OFF"))
+            except Exception:
+                db.rollback()
+                db.execute(sa_text("PRAGMA query_only = OFF"))
+            # Verify connection is writable again (never leave pooled connection poisoned)
+            qo_val = db.execute(sa_text("PRAGMA query_only")).scalar()
+            if qo_val:
+                db.rollback()
+                db.execute(sa_text("PRAGMA query_only = OFF"))
+
+    return columns, rows_dicts
+
+
+def meeting_sql_agent(
+    db: Session, question: str, meeting_id: int | None = None
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        _check_dangerous_question(question)
+        raw_sql, explanation = llm_service.generate_sql_from_question(
+            db=db, question=question, meeting_id=meeting_id
+        )
+        safe_sql = validate_readonly_sql(raw_sql)
+    except SqlSafetyError as exc:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        traces = [_make_trace(1, "meeting_sql_agent", str(exc), elapsed_ms, status="blocked")]
+        _record_agent_run(
+            db,
+            meeting_id=meeting_id,
+            task_type="meeting_sql_agent",
+            status="blocked",
+            input_summary=question,
+            output_summary=str(exc),
+            tool_traces=traces,
+        )
+        raise
+
+    columns, rows_dicts = _execute_readonly_sql(db, safe_sql, max_rows=100)
+
+    row_count = len(rows_dicts)
+    if row_count == 0:
+        summary = f"{explanation}：查询执行成功，当前没有匹配的记录（0 行）。"
+    elif row_count == 1 and len(columns) <= 4:
+        kv = "，".join(f"{c}={rows_dicts[0].get(c)}" for c in columns)
+        summary = f"{explanation}：共返回 1 条结果（{kv}）。"
+    else:
+        preview = "；".join(
+            ", ".join(f"{c}={r.get(c)}" for c in columns[:3]) for r in rows_dicts[:3]
+        )
+        summary = f"{explanation}：共返回 {row_count} 行数据（示例：{preview}）。"
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    traces = [
+        _make_trace(
+            1,
+            "meeting_sql_agent",
+            f"只读 SQL 执行完成，返回 {row_count} 行",
+            elapsed_ms,
+            detail={"sql": safe_sql, "row_count": row_count},
+        )
+    ]
+    run_log = _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="meeting_sql_agent",
+        status="completed",
+        input_summary=question,
+        output_summary=summary,
+        tool_traces=traces,
+    )
+    return {
+        "question": question,
+        "sql": safe_sql,
+        "columns": columns,
+        "rows": rows_dicts,
+        "row_count": row_count,
+        "summary": summary,
+        "tool_traces": traces,
+        "run_log": run_log,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 3: Correct Terminology
+# ---------------------------------------------------------------------------
+def _correct_terminology_core(
+    db: Session, meeting: Meeting
+) -> tuple[list[TranscriptSegment], list[dict[str, Any]], int]:
+    segments = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting.id)
+        .order_by(TranscriptSegment.seq_no.asc(), TranscriptSegment.start_time.asc())
+        .all()
+    )
+    if not segments:
+        return [], [], 0
+
+    # Load all glossary terms (prioritizing meeting's organization, plus global)
+    terms_query = db.query(GlossaryTerm)
+    if meeting.organization_id is not None:
+        org_terms = (
+            terms_query.filter(
+                (GlossaryTerm.organization_id == meeting.organization_id)
+                | (GlossaryTerm.organization_id.is_(None))
+            ).all()
+        )
+        # Also include cross-org glossary terms as secondary fallback so all domain terms work
+        other_terms = (
+            db.query(GlossaryTerm)
+            .filter(
+                GlossaryTerm.organization_id.isnot(None),
+                GlossaryTerm.organization_id != meeting.organization_id,
+            )
+            .all()
+        )
+        terms = org_terms + other_terms
+    else:
+        terms = terms_query.all()
+
+    # Build (alias, source_term, target_term) replacement pairs sorted longest alias first
+    replacements_table: list[tuple[str, str, str]] = []
+    for t in terms:
+        src = (t.source_term or "").strip()
+        tgt = (t.target_term or "").strip()
+        if not src:
+            continue
+        aliases = [a.strip() for a in re.split(r"[,，/|;；]", t.aliases or "") if a.strip()]
+        for alias in aliases:
+            if alias.lower() == src.lower():
+                continue
+            replacements_table.append((alias, src, tgt))
+
+    replacements_table.sort(key=lambda x: len(x[0]), reverse=True)
+
+    diffs: list[dict[str, Any]] = []
+    updated_segments = 0
+
+    for seg in segments:
+        working = (seg.cleaned_text or seg.text or "").strip()
+        if not working:
+            continue
+        original = working
+
+        # Primary: use rag_service.find_glossary_matches for smart boundary & case normalization
+        candidate_pairs = list(replacements_table)
+        try:
+            rag_matches = rag_find_glossary_matches(
+                db, working, organization_id=meeting.organization_id
+            )
+            existing_aliases = {a.lower() for a, _, _ in candidate_pairs}
+            for m in rag_matches or []:
+                if not m.get("needs_correction", True):
+                    continue
+                al = str(m.get("matched_text") or m.get("matched_alias") or "").strip()
+                st = str(m.get("suggested_replacement") or m.get("source_term") or "").strip()
+                tt = str(m.get("target_term") or "").strip()
+                if al and st and al != st and al.lower() not in existing_aliases:
+                    candidate_pairs.append((al, st, tt))
+                    existing_aliases.add(al.lower())
+        except Exception as exc:
+            logger.debug("find_glossary_matches error ignored: %s", exc)
+
+        candidate_pairs.sort(key=lambda x: len(x[0]), reverse=True)
+        seg_changed = False
+
+        for alias, source_term, target_term in candidate_pairs:
+            pattern = _compile_alias_pattern(alias)
+
+            if pattern.search(working):
+                new_text = pattern.sub(source_term, working)
+                if new_text != working:
+                    diffs.append(
+                        {
+                            "segment_id": seg.id,
+                            "seq_no": seg.seq_no,
+                            "speaker_name": seg.speaker_name,
+                            "matched_alias": alias,
+                            "source_term": source_term,
+                            "target_term": target_term,
+                            "term": source_term,
+                            "before": alias,
+                            "after": source_term,
+                            "original": working,
+                            "corrected": new_text,
+                        }
+                    )
+                    working = new_text
+                    seg_changed = True
+
+        if seg_changed and working != original:
+            seg.cleaned_text = working
+            updated_segments += 1
+
+    db.commit()
+    for seg in segments:
+        db.refresh(seg)
+    return segments, diffs, updated_segments
+
+
+def correct_terminology(db: Session, meeting_id: int) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    meeting = _require_meeting(db, meeting_id)
+    segments, diffs, updated_segments = _correct_terminology_core(db, meeting)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    if diffs:
+        terms_preview = "、".join(dict.fromkeys(d["source_term"] for d in diffs[:5]))
+        summary = f"术语纠偏完成：在 {updated_segments} 条转写中共修正 {len(diffs)} 处专业名词（{terms_preview}）"
+    else:
+        summary = f"已核查 {len(segments)} 条转写，未发现待纠正的术语误识别别名"
+
+    traces = [_make_trace(1, "correct_terminology", summary, elapsed_ms, detail={"corrected_count": len(diffs)})]
+    run_log = _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="correct_terminology",
+        status="completed",
+        input_summary=f"会议 #{meeting_id} 术语表纠偏",
+        output_summary=summary,
+        tool_traces=traces,
+    )
+    return {
+        "meeting_id": meeting_id,
+        "corrections": diffs,
+        "diffs": diffs,
+        "corrected_count": len(diffs),
+        "updated_segments": updated_segments,
+        "segments": segments,
+        "summary": summary,
+        "tool_traces": traces,
+        "run_log": run_log,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 4: Retrieve Knowledge (via rag_service)
+# ---------------------------------------------------------------------------
+def retrieve_knowledge(
+    db: Session,
+    meeting_id: int,
+    query_text: str | None = None,
+    top_k: int = 10,
+    log_run: bool = False,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    meeting = _require_meeting(db, meeting_id)
+    if not query_text:
+        seg_texts = [
+            (s.cleaned_text or s.text or "") for s in sorted(meeting.transcripts, key=lambda x: x.seq_no)[:6]
+        ]
+        query_text = f"{meeting.title} {' '.join(seg_texts)}"[:500]
+
+    try:
+        raw_ctx = rag_get_meeting_context(db, meeting_id, query_text, top_k=top_k) or {}
+    except Exception as exc:
+        logger.warning("rag_service.get_meeting_rag_context failed (%s); degrading to empty context.", exc)
+        raw_ctx = {"query": query_text, "context_text": "", "citations": [], "hits": [], "total": 0}
+
+    # Normalize hits & citations cleanly across potential rag_service dict layouts
+    citations: list[dict[str, Any]] = []
+    if isinstance(raw_ctx.get("citations"), list) and raw_ctx["citations"]:
+        citations = raw_ctx["citations"]
+    elif isinstance(raw_ctx.get("hits"), list) and raw_ctx["hits"]:
+        citations = raw_ctx["hits"]
+    elif isinstance(raw_ctx.get("results"), list) and raw_ctx["results"]:
+        citations = raw_ctx["results"]
+    else:
+        for cat_key in ("project_docs", "historical_minutes", "glossary", "participants", "templates"):
+            val = raw_ctx.get(cat_key)
+            if isinstance(val, list):
+                citations.extend(val)
+
+    context_text = str(raw_ctx.get("context_text") or raw_ctx.get("formatted_context") or "").strip()
+    if not context_text and citations:
+        context_text = "\n".join(
+            f"- [{c.get('source_type', 'knowledge')}] {c.get('title', '')}: {str(c.get('snippet', ''))[:200]}"
+            for c in citations[:top_k]
+        )
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    summary = f"混合 RAG 检索命中 {len(citations)} 条相关会议知识上下文"
+    result = {
+        "meeting_id": meeting_id,
+        "query": query_text,
+        "context_text": context_text,
+        "citations": citations[:top_k],
+        "total_hits": len(citations),
+        "duration_ms": elapsed_ms,
+        "summary": summary,
+    }
+    if log_run:
+        traces = [_make_trace(1, "retrieve_knowledge", summary, elapsed_ms)]
+        _record_agent_run(
+            db,
+            meeting_id=meeting_id,
+            task_type="retrieve_knowledge",
+            status="completed",
+            input_summary=query_text[:300],
+            output_summary=summary,
+            tool_traces=traces,
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Tool 6: Extract Action Items
+# ---------------------------------------------------------------------------
+def _extract_action_items_core(
+    db: Session,
+    meeting: Meeting,
+    minutes_id: int | None = None,
+) -> tuple[list[ActionItem], int, int]:
+    segments = [
+        _segment_to_dict(s)
+        for s in sorted(meeting.transcripts, key=lambda x: (x.seq_no, x.start_time))
+    ]
+    participants = _meeting_participants_as_dicts(meeting)
+    # Include org participants for broader assignee name matching
+    if meeting.organization_id:
+        known_ids = {p["id"] for p in participants}
+        for p in db.query(Participant).filter(Participant.organization_id == meeting.organization_id).all():
+            if p.id not in known_ids:
+                participants.append(
+                    {"id": p.id, "name": p.name, "email": p.email, "aliases": p.aliases, "role_title": p.role_title}
+                )
+
+    extracted = llm_service.extract_action_items(
+        db=db,
+        meeting_title=meeting.title,
+        segments=segments,
+        participants=participants,
+        meeting_date=meeting.scheduled_start or meeting.created_at or utc_now(),
+        language=meeting.language or "zh",
+    )
+
+    existing_items = db.query(ActionItem).filter(ActionItem.meeting_id == meeting.id).all()
+    existing_norms = [
+        re.sub(r"[\s，,。\.：:]+", "", (a.title or "").lower()) for a in existing_items
+    ]
+
+    def is_duplicate(title: str) -> bool:
+        norm = re.sub(r"[\s，,。\.：:]+", "", title.lower())
+        for ex in existing_norms:
+            if not ex:
+                continue
+            if norm == ex or norm in ex or ex in norm:
+                return True
+            if difflib.SequenceMatcher(None, norm, ex).ratio() >= 0.78:
+                return True
+        return False
+
+    created: list[ActionItem] = []
+    skipped = 0
+    resolved_minutes_id = minutes_id or (meeting.minutes.id if meeting.minutes else None)
+
+    for item in extracted:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        if is_duplicate(title):
+            skipped += 1
+            continue
+        ai = ActionItem(
+            meeting_id=meeting.id,
+            minutes_id=resolved_minutes_id,
+            title=title[:300],
+            description=str(item.get("description") or title),
+            assignee_name=str(item.get("assignee_name") or "待分配")[:120],
+            assignee_id=item.get("assignee_id"),
+            due_date=item.get("due_date"),
+            priority=item.get("priority") if item.get("priority") in {"low", "medium", "high", "urgent"} else "medium",
+            status="pending_confirm",
+            source_timestamp=item.get("source_timestamp"),
+            created_at=utc_now(),
+            updated_at=utc_now(),
+        )
+        db.add(ai)
+        created.append(ai)
+        existing_norms.append(re.sub(r"[\s，,。\.：:]+", "", title.lower()))
+
+    db.commit()
+    all_items = (
+        db.query(ActionItem)
+        .filter(ActionItem.meeting_id == meeting.id)
+        .order_by(ActionItem.created_at.desc(), ActionItem.id.desc())
+        .all()
+    )
+    return all_items, len(created), skipped
+
+
+def extract_action_items(db: Session, meeting_id: int) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    meeting = _require_meeting(db, meeting_id)
+    all_items, newly_created, skipped = _extract_action_items_core(db, meeting)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    summary = f"待办抽取完成：新增 {newly_created} 条待确认待办（去重跳过 {skipped} 条，当前共 {len(all_items)} 条）"
+    traces = [_make_trace(1, "extract_action_items", summary, elapsed_ms)]
+    run_log = _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="extract_action_items",
+        status="completed",
+        input_summary=f"会议 #{meeting_id} 行动项抽取",
+        output_summary=summary,
+        tool_traces=traces,
+    )
+    return {
+        "meeting_id": meeting_id,
+        "action_items": all_items,
+        "count": len(all_items),
+        "newly_created_count": newly_created,
+        "skipped_duplicates": skipped,
+        "summary": summary,
+        "tool_traces": traces,
+        "run_log": run_log,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 5: Full Minutes Generation Agent Pipeline
+# ---------------------------------------------------------------------------
+def generate_minutes(
+    db: Session,
+    meeting_id: int,
+    template_id: int | None = None,
+    language: str | None = None,
+    custom_instructions: str | None = None,
+    extract_actions: bool = True,
+    change_note: str | None = None,
+) -> dict[str, Any]:
+    meeting = _require_meeting(db, meeting_id)
+    lang = (language or meeting.language or "zh").strip()
+    traces: list[dict[str, Any]] = []
+
+    # Resolve template
+    template: Optional[MeetingTemplate] = None
+    if template_id is not None:
+        template = db.get(MeetingTemplate, template_id)
+        if template and meeting.template_id != template.id:
+            meeting.template_id = template.id
+            db.flush()
+    if template is None and meeting.template:
+        template = meeting.template
+    if template is None:
+        template = (
+            db.query(MeetingTemplate)
+            .filter(MeetingTemplate.scene_type == meeting.scene_type)
+            .order_by(MeetingTemplate.is_default.desc(), MeetingTemplate.id.asc())
+            .first()
+        )
+
+    # Step 1: Organize Transcript
+    t1 = time.perf_counter()
+    segments, updated_cnt, merged_cnt = _organize_transcript_core(db, meeting, merge_adjacent=True)
+    traces.append(
+        _make_trace(
+            1,
+            "organize_transcript",
+            f"清理口语填充词并修复标点（{len(segments)} 条，优化 {updated_cnt} 条）",
+            int((time.perf_counter() - t1) * 1000),
+        )
+    )
+
+    # Step 2: Terminology Correction
+    t2 = time.perf_counter()
+    segments, term_diffs, term_seg_cnt = _correct_terminology_core(db, meeting)
+    traces.append(
+        _make_trace(
+            2,
+            "correct_terminology",
+            f"命中并修正 {len(term_diffs)} 处专业术语别名（涉及 {term_seg_cnt} 条转写）"
+            if term_diffs
+            else "完成术语表核查，转写术语准确",
+            int((time.perf_counter() - t2) * 1000),
+            detail={"corrected_count": len(term_diffs)},
+        )
+    )
+
+    # Step 3: Hybrid RAG Knowledge Retrieval
+    t3 = time.perf_counter()
+    seg_dicts = [_segment_to_dict(s) for s in segments]
+    rag_query = f"{meeting.title} " + " ".join((s["cleaned_text"] or s["text"])[:80] for s in seg_dicts[:6])
+    rag_res = retrieve_knowledge(db, meeting_id, query_text=rag_query, top_k=8, log_run=False)
+    traces.append(
+        _make_trace(
+            3,
+            "retrieve_knowledge",
+            f"检索 5 大知识源命中 {rag_res['total_hits']} 条高相关上下文",
+            int((time.perf_counter() - t3) * 1000),
+            detail={"hits": rag_res["total_hits"]},
+        )
+    )
+
+    # Step 4: Generate Structured Minutes (Summary / Sections / Decisions / Risks / Markdown)
+    t4 = time.perf_counter()
+    participants_dicts = _meeting_participants_as_dicts(meeting)
+    participant_names = [p["name"] for p in participants_dicts]
+
+    template_sections: list[dict[str, Any]] = []
+    if template and template.sections_schema:
+        try:
+            parsed_tpl = json.loads(template.sections_schema)
+            if isinstance(parsed_tpl, list):
+                template_sections = parsed_tpl
+        except Exception:
+            pass
+
+    tpl_instructions = "；".join(
+        x for x in [template.prompt_instructions if template else "", custom_instructions or ""] if x
+    )
+
+    llm_cfg = get_llm_config(db)
+    if llm_cfg.is_configured:
+        # Parallelize independent LLM extraction subtasks safely using pre-resolved immutable LLMConfig
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            fut_sections = pool.submit(
+                llm_service.generate_sections,
+                None,
+                meeting.title,
+                meeting.scene_type,
+                seg_dicts,
+                template_sections,
+                rag_res["context_text"],
+                lang,
+                llm_cfg,
+            )
+            fut_decisions = pool.submit(
+                llm_service.extract_decisions,
+                None,
+                meeting.title,
+                seg_dicts,
+                rag_res["context_text"],
+                lang,
+                llm_cfg,
+            )
+            fut_risks = pool.submit(
+                llm_service.extract_risks,
+                None,
+                meeting.title,
+                seg_dicts,
+                rag_res["context_text"],
+                lang,
+                llm_cfg,
+            )
+            sections = fut_sections.result()
+            decisions = fut_decisions.result()
+            risks = fut_risks.result()
+    else:
+        sections = llm_service.generate_sections(
+            db=None,
+            meeting_title=meeting.title,
+            scene_type=meeting.scene_type,
+            segments=seg_dicts,
+            template_sections=template_sections,
+            rag_context=rag_res["context_text"],
+            language=lang,
+            llm_config=llm_cfg,
+        )
+        decisions = llm_service.extract_decisions(
+            db=None,
+            meeting_title=meeting.title,
+            segments=seg_dicts,
+            rag_context=rag_res["context_text"],
+            language=lang,
+            llm_config=llm_cfg,
+        )
+        risks = llm_service.extract_risks(
+            db=None,
+            meeting_title=meeting.title,
+            segments=seg_dicts,
+            rag_context=rag_res["context_text"],
+            language=lang,
+            llm_config=llm_cfg,
+        )
+
+    summary = llm_service.generate_summary(
+        db=None,
+        meeting_title=meeting.title,
+        scene_type=meeting.scene_type,
+        segments=seg_dicts,
+        participants=participant_names,
+        template_instructions=tpl_instructions,
+        rag_context=rag_res["context_text"],
+        decisions=decisions,
+        risks=risks,
+        language=lang,
+        llm_config=llm_cfg,
+    )
+
+    minutes_title = f"{meeting.title} - 会议纪要" if not lang.startswith("en") else f"{meeting.title} - Minutes"
+    sections_json = json.dumps(sections, ensure_ascii=False)
+    decisions_json = json.dumps(decisions, ensure_ascii=False)
+    risks_json = json.dumps(risks, ensure_ascii=False)
+
+    # Step 5: Extract Action Items (before rendering final Markdown so table is included)
+    doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
+    if doc is None:
+        next_version = 1
+        doc = MinutesDocument(
+            meeting_id=meeting_id,
+            title=minutes_title,
+            current_version=1,
+            summary=summary,
+            sections_json=sections_json,
+            decisions_json=decisions_json,
+            risks_json=risks_json,
+            markdown_content="",
+            status="draft",
+            created_at=utc_now(),
+            updated_at=utc_now(),
+        )
+        db.add(doc)
+        db.flush()
+    else:
+        max_ver = (
+            db.query(MinutesVersion.version_number)
+            .filter(MinutesVersion.minutes_id == doc.id)
+            .order_by(MinutesVersion.version_number.desc())
+            .first()
+        )
+        next_version = max(doc.current_version, max_ver[0] if max_ver else 0) + 1
+        doc.title = minutes_title
+        doc.current_version = next_version
+        doc.summary = summary
+        doc.sections_json = sections_json
+        doc.decisions_json = decisions_json
+        doc.risks_json = risks_json
+        doc.updated_at = utc_now()
+
+    action_items_orm: list[ActionItem] = []
+    newly_created_actions = 0
+    if extract_actions:
+        t5 = time.perf_counter()
+        # Refresh meeting transcripts before extraction
+        meeting = _require_meeting(db, meeting_id)
+        action_items_orm, newly_created_actions, skipped_actions = _extract_action_items_core(
+            db, meeting, minutes_id=doc.id
+        )
+        act_trace = _make_trace(
+            5,
+            "extract_action_items",
+            f"抽取行动项：新增 {newly_created_actions} 条待确认（去重 {skipped_actions} 条，共 {len(action_items_orm)} 条）",
+            int((time.perf_counter() - t5) * 1000),
+        )
+    else:
+        action_items_orm = db.query(ActionItem).filter(ActionItem.meeting_id == meeting_id).all()
+        act_trace = None
+
+    action_dicts = [
+        {
+            "title": a.title,
+            "assignee_name": a.assignee_name,
+            "due_date": a.due_date,
+            "priority": a.priority,
+            "status": a.status,
+        }
+        for a in action_items_orm
+    ]
+    markdown_content = _render_minutes_markdown(
+        title=minutes_title,
+        summary=summary,
+        sections=sections,
+        decisions=decisions,
+        risks=risks,
+        action_items=action_dicts,
+    )
+    doc.markdown_content = markdown_content
+    doc.updated_at = utc_now()
+
+    # Create immutable MinutesVersion snapshot
+    note = change_note or (
+        f"AI 纪要 Agent 首次自动生成（模板：{template.name}）"
+        if next_version == 1 and template
+        else f"AI 纪要 Agent 重新编排生成 v{next_version}"
+    )
+    version_snapshot = MinutesVersion(
+        minutes_id=doc.id,
+        meeting_id=meeting_id,
+        version_number=next_version,
+        title=doc.title,
+        summary=doc.summary,
+        sections_json=doc.sections_json,
+        decisions_json=doc.decisions_json,
+        risks_json=doc.risks_json,
+        markdown_content=doc.markdown_content,
+        change_note=note,
+        created_by="agent",
+        created_at=utc_now(),
+    )
+    db.add(version_snapshot)
+    db.commit()
+    db.refresh(doc)
+    invalidate_rag_cache()
+
+    traces.append(
+        _make_trace(
+            4,
+            "generate_minutes",
+            f"生成摘要、{len(sections)} 章节、{len(decisions)} 决议与 {len(risks)} 风险，写入版本 v{next_version}",
+            int((time.perf_counter() - t4) * 1000),
+        )
+    )
+    if act_trace:
+        traces.append(act_trace)
+
+    out_summary = (
+        f"全流程纪要 Agent 完成：生成纪要 v{next_version}（{len(sections)} 章节/{len(decisions)} 决议/{len(risks)} 风险），"
+        f"修正 {len(term_diffs)} 处术语，新增 {newly_created_actions} 条待办"
+    )
+    run_log = _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="generate_minutes",
+        status="completed",
+        input_summary=f"会议 #{meeting_id}（{len(segments)} 条转写，模板：{template.name if template else '默认'}）",
+        output_summary=out_summary,
+        tool_traces=traces,
+    )
+
+    return {
+        "minutes": doc,
+        "action_items": action_items_orm,
+        "tool_traces": traces,
+        "run_log": run_log,
+        "rag_citations": rag_res["citations"],
+        "terminology_diffs": term_diffs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 7: Translate & Polish (Transcripts + Minutes)
+# ---------------------------------------------------------------------------
+def translate_and_polish(
+    db: Session,
+    meeting_id: int,
+    target_language: str | None = None,
+    source_language: str | None = None,
+    include_minutes: bool = True,
+    include_transcripts: bool = True,
+    polish: bool = True,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    meeting = _require_meeting(db, meeting_id)
+    src_lang = (source_language or meeting.language or "zh").strip()
+    tgt_lang = (target_language or meeting.target_language or ("en" if src_lang.startswith("zh") else "zh")).strip()
+
+    if tgt_lang and meeting.target_language != tgt_lang:
+        meeting.target_language = tgt_lang
+
+    glossary_rows = db.query(GlossaryTerm).all()
+    glossary_dicts = [
+        {
+            "source_term": g.source_term,
+            "target_term": g.target_term,
+            "aliases": g.aliases,
+        }
+        for g in glossary_rows
+    ]
+
+    segments = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting_id)
+        .order_by(TranscriptSegment.seq_no.asc(), TranscriptSegment.start_time.asc())
+        .all()
+    )
+
+    llm_cfg = get_llm_config(db)
+    translated_count = 0
+    if include_transcripts:
+        work_items: list[tuple[int, str]] = []
+        for idx, seg in enumerate(segments):
+            src_text = (seg.cleaned_text or seg.text or "").strip()
+            if src_text:
+                work_items.append((idx, src_text))
+
+        if llm_cfg.is_configured and len(work_items) > 1:
+            def _translate_one(text_item: str) -> str:
+                return llm_service.translate_text(
+                    db=None,
+                    content=text_item,
+                    source_language=src_lang,
+                    target_language=tgt_lang,
+                    glossary_terms=glossary_dicts,
+                    polish=polish,
+                    llm_config=llm_cfg,
+                )
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                translated_outputs = list(pool.map(_translate_one, [txt for _, txt in work_items]))
+            for (seg_idx, _), tr_text in zip(work_items, translated_outputs):
+                segments[seg_idx].translated_text = tr_text
+                translated_count += 1
+        else:
+            for seg_idx, src_text in work_items:
+                segments[seg_idx].translated_text = llm_service.translate_text(
+                    db=None,
+                    content=src_text,
+                    source_language=src_lang,
+                    target_language=tgt_lang,
+                    glossary_terms=glossary_dicts,
+                    polish=polish,
+                    llm_config=llm_cfg,
+                )
+                translated_count += 1
+
+    translated_markdown: Optional[str] = None
+    doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
+    if include_minutes and doc and doc.markdown_content:
+        translated_markdown = llm_service.translate_text(
+            db=None,
+            content=doc.markdown_content,
+            source_language=src_lang,
+            target_language=tgt_lang,
+            glossary_terms=glossary_dicts,
+            polish=polish,
+            llm_config=llm_cfg,
+        )
+        doc.translated_markdown = translated_markdown
+        doc.updated_at = utc_now()
+
+    db.commit()
+    for seg in segments:
+        db.refresh(seg)
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    summary = (
+        f"双语翻译与润色完成（{src_lang} → {tgt_lang}）：翻译 {translated_count} 条转写片段"
+        + ("并同步生成纪要双语译文" if translated_markdown else "")
+    )
+    traces = [_make_trace(1, "translate_and_polish", summary, elapsed_ms)]
+    run_log = _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="translate_and_polish",
+        status="completed",
+        input_summary=f"会议 #{meeting_id} 翻译（{src_lang} -> {tgt_lang}）",
+        output_summary=summary,
+        tool_traces=traces,
+    )
+    return {
+        "meeting_id": meeting_id,
+        "source_language": src_lang,
+        "target_language": tgt_lang,
+        "segments": segments,
+        "translated_count": translated_count,
+        "translated_markdown": translated_markdown,
+        "summary": summary,
+        "tool_traces": traces,
+        "run_log": run_log,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 8: Streaming Voice Meeting Q&A (SSE AsyncGenerator)
+# ---------------------------------------------------------------------------
+def _should_trigger_sql(question: str) -> bool:
+    ql = question.lower()
+    sql_cues = (
+        "统计",
+        "数量",
+        "多少",
+        "几个",
+        "几场",
+        "分布",
+        "占比",
+        "排行",
+        "列出",
+        "列表",
+        "清单",
+        "所有会议",
+        "全部会议",
+        "会议室",
+        "组织",
+        "优先级",
+        "各状态",
+        "未确认",
+        "待确认",
+        "逾期",
+        "平均",
+        "总计",
+        "一共",
+        "sql",
+        "count",
+        "how many",
+        "statistics",
+        "group by",
+        "overdue",
+    )
+    return any(cue in ql for cue in sql_cues)
+
+
+def _search_meeting_transcripts(
+    segments: list[TranscriptSegment | dict[str, Any]], question: str, top_k: int = 5
+) -> list[dict[str, Any]]:
+    q_tokens = set(re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2}|[\u4e00-\u9fff]", (question or "").lower()))
+    scored: list[tuple[float, int, str, float, str]] = []
+    for seg in segments:
+        if isinstance(seg, dict):
+            sp = str(seg.get("speaker_name") or "发言人")
+            seq_no = int(seg.get("seq_no") or 0)
+            start_t = float(seg.get("start_time") or 0.0)
+            cleaned = str(seg.get("cleaned_text") or "")
+            raw = str(seg.get("text") or "")
+        else:
+            sp = seg.speaker_name
+            seq_no = seg.seq_no
+            start_t = seg.start_time
+            cleaned = seg.cleaned_text or ""
+            raw = seg.text or ""
+        blob = f"{sp} {cleaned} {raw}".lower()
+        overlap = sum(1 for tk in q_tokens if tk in blob)
+        score = overlap / max(1, min(len(q_tokens), 12)) if q_tokens else 0.2
+        scored.append((score, seq_no, sp, start_t, (cleaned or raw).strip()))
+
+    scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    results: list[dict[str, Any]] = []
+    for sc, seq_no, sp, start_t, snippet in scored[:top_k]:
+        if sc > 0 or len(results) < 2:
+            results.append(
+                {
+                    "source_type": "transcript",
+                    "title": f"{sp} 的发言 (#{seq_no})",
+                    "speaker": sp,
+                    "timestamp": format_timestamp(start_t),
+                    "start_time": start_t,
+                    "snippet": snippet,
+                    "score": round(min(1.0, max(0.25, sc)), 3),
+                }
+            )
+    return results
+
+
+def _load_qa_meeting_snapshot(db: Session, meeting_id: int) -> dict[str, Any]:
+    """Load meeting data & runtime LLM config synchronously in a worker thread for non-blocking SSE QA."""
+    meeting = _require_meeting(db, meeting_id)
+    segments = [
+        _segment_to_dict(s)
+        for s in sorted(meeting.transcripts, key=lambda x: (x.seq_no, x.start_time))
+    ]
+    minutes_data: Optional[dict[str, Any]] = None
+    minutes_context_text = ""
+    if meeting.minutes:
+        doc = meeting.minutes
+        try:
+            decs = json.loads(doc.decisions_json or "[]")
+        except Exception:
+            decs = []
+        try:
+            rsks = json.loads(doc.risks_json or "[]")
+        except Exception:
+            rsks = []
+        minutes_data = {"title": doc.title, "summary": doc.summary, "decisions": decs, "risks": rsks}
+        minutes_context_text = (doc.markdown_content or doc.summary or "")[:2200]
+
+    action_dicts = [
+        {
+            "title": a.title,
+            "assignee_name": a.assignee_name,
+            "due_date": a.due_date,
+            "priority": a.priority,
+            "status": a.status,
+        }
+        for a in meeting.action_items
+    ]
+    return {
+        "title": meeting.title,
+        "segments": segments,
+        "minutes_data": minutes_data,
+        "minutes_context_text": minutes_context_text,
+        "action_dicts": action_dicts,
+        "llm_config": get_llm_config(db),
+    }
+
+
+async def stream_voice_qa(
+    db: Session,
+    meeting_id: int,
+    question: str,
+    history: list[dict[str, str]] | None = None,
+    include_sql: bool = True,
+    include_rag: bool = True,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """AsyncGenerator yielding structured SSE event dicts without blocking the asyncio event loop."""
+    snapshot = await anyio.to_thread.run_sync(_load_qa_meeting_snapshot, db, meeting_id)
+    meeting_title: str = snapshot["title"]
+    traces: list[dict[str, Any]] = []
+    step_no = 1
+
+    # 1. Intent Routing
+    t0 = time.perf_counter()
+    use_sql = include_sql and _should_trigger_sql(question)
+    route_desc = (
+        "触发：转写检索"
+        + (" + 混合 RAG 知识检索" if include_rag else "")
+        + (" + 只读 SQL Agent" if use_sql else "")
+    )
+    tr_route = _make_trace(step_no, "intent_router", route_desc, int((time.perf_counter() - t0) * 1000))
+    traces.append(tr_route)
+    step_no += 1
+    yield {"event": "trace", "data": tr_route}
+
+    # 2. Meeting Transcript Search
+    t1 = time.perf_counter()
+    transcript_hits = await anyio.to_thread.run_sync(
+        _search_meeting_transcripts, snapshot["segments"], question, 5
+    )
+    tr_trans = _make_trace(
+        step_no,
+        "transcript_search",
+        f"匹配到 {len(transcript_hits)} 条带时间戳发言片段",
+        int((time.perf_counter() - t1) * 1000),
+    )
+    traces.append(tr_trans)
+    step_no += 1
+    yield {"event": "trace", "data": tr_trans}
+
+    # 3. Hybrid RAG Knowledge Retrieval (offloaded off event loop)
+    rag_hits: list[dict[str, Any]] = []
+    rag_context_text = ""
+    if include_rag:
+        t2 = time.perf_counter()
+        rag_res = await anyio.to_thread.run_sync(
+            lambda: retrieve_knowledge(db, meeting_id, query_text=question, top_k=6, log_run=False)
+        )
+        rag_hits = rag_res["citations"]
+        rag_context_text = rag_res["context_text"]
+        tr_rag = _make_trace(
+            step_no,
+            "retrieve_knowledge",
+            f"检索知识库命中 {len(rag_hits)} 条参考资料",
+            int((time.perf_counter() - t2) * 1000),
+        )
+        traces.append(tr_rag)
+        step_no += 1
+        yield {"event": "trace", "data": tr_rag}
+
+    # 4. Optional Read-Only SQL Agent (offloaded off event loop)
+    sql_result_payload: Optional[dict[str, Any]] = None
+    sql_context_text = ""
+    if use_sql:
+        t3 = time.perf_counter()
+        try:
+            sql_res = await anyio.to_thread.run_sync(
+                lambda: meeting_sql_agent(db, question=question, meeting_id=meeting_id)
+            )
+            sql_result_payload = {
+                "sql": sql_res["sql"],
+                "columns": sql_res["columns"],
+                "rows": sql_res["rows"],
+                "row_count": sql_res["row_count"],
+                "summary": sql_res["summary"],
+            }
+            sql_context_text = f"SQL: {sql_res['sql']}\nSummary: {sql_res['summary']}\nRows: {json.dumps(sql_res['rows'][:10], ensure_ascii=False)}"
+            tr_sql = _make_trace(
+                step_no,
+                "meeting_sql_agent",
+                f"执行只读 SELECT 返回 {sql_res['row_count']} 行",
+                int((time.perf_counter() - t3) * 1000),
+            )
+            traces.append(tr_sql)
+            step_no += 1
+            yield {"event": "trace", "data": tr_sql}
+            yield {"event": "sql_result", "data": sql_result_payload}
+        except SqlSafetyError as sec_err:
+            tr_sql = _make_trace(
+                step_no,
+                "meeting_sql_agent",
+                str(sec_err),
+                int((time.perf_counter() - t3) * 1000),
+                status="blocked",
+            )
+            traces.append(tr_sql)
+            step_no += 1
+            yield {"event": "trace", "data": tr_sql}
+            sql_context_text = str(sec_err)
+        except Exception as exc:
+            logger.warning("SQL Agent inside QA failed: %s", exc)
+
+    # 5. Emit Combined Citations
+    combined_citations: list[dict[str, Any]] = list(transcript_hits[:4])
+    for r in rag_hits[:4]:
+        combined_citations.append(
+            {
+                "source_type": r.get("source_type", "project_doc"),
+                "title": r.get("title", "参考资料"),
+                "snippet": str(r.get("snippet") or "")[:220],
+                "score": r.get("score"),
+            }
+        )
+    if combined_citations:
+        yield {"event": "citations", "data": {"citations": combined_citations}}
+
+    # 6. Prepare Context & Stream Tokens
+    transcript_context_text = "\n".join(
+        f"[{h['timestamp']}] {h['speaker']}: {h['snippet']}" for h in transcript_hits
+    )
+    messages = llm_service.build_qa_messages(
+        meeting_title=meeting_title,
+        question=question,
+        transcript_context=transcript_context_text,
+        minutes_context=snapshot["minutes_context_text"],
+        rag_context=rag_context_text,
+        sql_context=sql_context_text,
+        history=history,
+    )
+    fallback_answer = await anyio.to_thread.run_sync(
+        lambda: llm_service.compose_offline_qa_answer(
+            meeting_title=meeting_title,
+            question=question,
+            transcript_hits=transcript_hits,
+            minutes_data=snapshot["minutes_data"],
+            rag_hits=rag_hits,
+            sql_result=sql_result_payload,
+            action_items=snapshot["action_dicts"],
+        )
+    )
+
+    t4 = time.perf_counter()
+    answer_chunks: list[str] = []
+    async for chunk in llm_service.stream_chat(
+        messages=messages,
+        db=None,
+        fallback_text=fallback_answer,
+        chunk_size=18,
+        delay_sec=0.004,
+        llm_config=snapshot["llm_config"],
+    ):
+        answer_chunks.append(chunk)
+        yield {"event": "token", "data": {"token": chunk}}
+
+    full_answer = "".join(answer_chunks)
+    traces.append(
+        _make_trace(
+            step_no,
+            "stream_voice_qa",
+            f"流式生成回答完成（共 {len(full_answer)} 字）",
+            int((time.perf_counter() - t4) * 1000),
+        )
+    )
+    run_log = await anyio.to_thread.run_sync(
+        lambda: _record_agent_run(
+            db,
+            meeting_id=meeting_id,
+            task_type="stream_voice_qa",
+            status="completed",
+            input_summary=question,
+            output_summary=full_answer[:300],
+            tool_traces=traces,
+        )
+    )
+    yield {
+        "event": "done",
+        "data": {
+            "status": "completed",
+            "answer_length": len(full_answer),
+            "run_id": run_log.id,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 9: Generate Follow-Up Email Draft
+# ---------------------------------------------------------------------------
+def generate_email_draft(
+    db: Session,
+    meeting_id: int,
+    language: str = "zh",
+    recipients: str | None = None,
+    custom_note: str | None = None,
+) -> EmailDraft:
+    t0 = time.perf_counter()
+    meeting = _require_meeting(db, meeting_id)
+
+    # Collect participant emails if not overridden
+    resolved_recipients = (recipients or "").strip()
+    if not resolved_recipients:
+        emails = [
+            p["email"].strip()
+            for p in _meeting_participants_as_dicts(meeting)
+            if p.get("email") and p["email"].strip()
+        ]
+        resolved_recipients = ", ".join(dict.fromkeys(emails))
+
+    summary = ""
+    decisions: list[Any] = []
+    risks: list[Any] = []
+    if meeting.minutes:
+        summary = meeting.minutes.summary or ""
+        try:
+            decisions = json.loads(meeting.minutes.decisions_json or "[]")
+        except Exception:
+            decisions = []
+        try:
+            risks = json.loads(meeting.minutes.risks_json or "[]")
+        except Exception:
+            risks = []
+    elif meeting.transcripts:
+        seg_dicts = [_segment_to_dict(s) for s in meeting.transcripts]
+        summary = llm_service.generate_summary(
+            db=db,
+            meeting_title=meeting.title,
+            scene_type=meeting.scene_type,
+            segments=seg_dicts,
+            participants=[p["name"] for p in _meeting_participants_as_dicts(meeting)],
+            language="en" if language == "en" else "zh",
+        )
+        decisions = llm_service.extract_decisions(db=db, meeting_title=meeting.title, segments=seg_dicts)
+        risks = llm_service.extract_risks(db=db, meeting_title=meeting.title, segments=seg_dicts)
+
+    action_dicts = [
+        {
+            "title": a.title,
+            "assignee_name": a.assignee_name,
+            "due_date": a.due_date,
+            "priority": a.priority,
+            "status": a.status,
+        }
+        for a in meeting.action_items
+    ]
+    meeting_date = (meeting.scheduled_start or meeting.created_at or utc_now()).strftime("%Y-%m-%d")
+
+    subject, body_markdown = llm_service.generate_email_draft(
+        db=db,
+        meeting_title=meeting.title,
+        meeting_date=meeting_date,
+        recipients=resolved_recipients,
+        summary=summary,
+        decisions=decisions,
+        action_items=action_dicts,
+        risks=risks,
+        language=language,
+        custom_note=custom_note,
+    )
+
+    draft = EmailDraft(
+        meeting_id=meeting_id,
+        subject=subject[:300],
+        recipients=resolved_recipients,
+        body_markdown=body_markdown,
+        language=language,
+        status="draft",
+        created_at=utc_now(),
+    )
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    traces = [
+        _make_trace(
+            1,
+            "generate_email_draft",
+            f"已生成 {language} 跟进邮件草稿《{draft.subject[:40]}》",
+            elapsed_ms,
+        )
+    ]
+    _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="generate_email_draft",
+        status="completed",
+        input_summary=f"会议 #{meeting_id} 邮件草稿（语言：{language}）",
+        output_summary=draft.subject,
+        tool_traces=traces,
+    )
+    return draft
+
+
+# ---------------------------------------------------------------------------
+# Minutes Versioning: Update, List, Diff, Rollback
+# ---------------------------------------------------------------------------
+def update_minutes_with_version(
+    db: Session,
+    meeting_id: int,
+    *,
+    title: str | None = None,
+    summary: str | None = None,
+    sections_json: str | None = None,
+    decisions_json: str | None = None,
+    risks_json: str | None = None,
+    markdown_content: str | None = None,
+    translated_markdown: str | None = None,
+    status: str | None = None,
+    change_note: str = "人工编辑更新",
+    created_by: str = "user",
+) -> MinutesDocument:
+    meeting = _require_meeting(db, meeting_id)
+    doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
+    now = utc_now()
+
+    if doc is None:
+        doc = MinutesDocument(
+            meeting_id=meeting_id,
+            title=title or f"{meeting.title} - 会议纪要",
+            current_version=1,
+            summary=summary or "",
+            sections_json=sections_json or "[]",
+            decisions_json=decisions_json or "[]",
+            risks_json=risks_json or "[]",
+            markdown_content=markdown_content or "",
+            translated_markdown=translated_markdown,
+            status=status or "draft",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(doc)
+        db.flush()
+        new_ver = 1
+    else:
+        max_ver = (
+            db.query(MinutesVersion.version_number)
+            .filter(MinutesVersion.minutes_id == doc.id)
+            .order_by(MinutesVersion.version_number.desc())
+            .first()
+        )
+        new_ver = max(doc.current_version, max_ver[0] if max_ver else 0) + 1
+        if title is not None:
+            doc.title = title
+        if summary is not None:
+            doc.summary = summary
+        if sections_json is not None:
+            doc.sections_json = sections_json
+        if decisions_json is not None:
+            doc.decisions_json = decisions_json
+        if risks_json is not None:
+            doc.risks_json = risks_json
+        if markdown_content is not None:
+            doc.markdown_content = markdown_content
+        if translated_markdown is not None:
+            doc.translated_markdown = translated_markdown
+        if status is not None:
+            doc.status = status
+        doc.current_version = new_ver
+        doc.updated_at = now
+
+    db.add(
+        MinutesVersion(
+            minutes_id=doc.id,
+            meeting_id=meeting_id,
+            version_number=new_ver,
+            title=doc.title,
+            summary=doc.summary,
+            sections_json=doc.sections_json,
+            decisions_json=doc.decisions_json,
+            risks_json=doc.risks_json,
+            markdown_content=doc.markdown_content,
+            change_note=change_note or "人工编辑更新",
+            created_by=created_by or "user",
+            created_at=now,
+        )
+    )
+    db.commit()
+    db.refresh(doc)
+    invalidate_rag_cache()
+    return doc
+
+
+def list_minutes_versions(db: Session, meeting_id: int) -> list[MinutesVersion]:
+    _require_meeting(db, meeting_id)
+    return (
+        db.query(MinutesVersion)
+        .filter(MinutesVersion.meeting_id == meeting_id)
+        .order_by(MinutesVersion.version_number.desc())
+        .all()
+    )
+
+
+def diff_minutes_versions(db: Session, meeting_id: int, v1: int, v2: int) -> dict[str, Any]:
+    _require_meeting(db, meeting_id)
+    ver1 = (
+        db.query(MinutesVersion)
+        .filter(MinutesVersion.meeting_id == meeting_id, MinutesVersion.version_number == v1)
+        .first()
+    )
+    ver2 = (
+        db.query(MinutesVersion)
+        .filter(MinutesVersion.meeting_id == meeting_id, MinutesVersion.version_number == v2)
+        .first()
+    )
+    if not ver1:
+        raise LookupError(f"未找到会议 #{meeting_id} 的纪要版本 v{v1}")
+    if not ver2:
+        raise LookupError(f"未找到会议 #{meeting_id} 的纪要版本 v{v2}")
+
+    lines1 = (ver1.markdown_content or "").splitlines()
+    lines2 = (ver2.markdown_content or "").splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            lines1,
+            lines2,
+            fromfile=f"v{v1} ({ver1.created_by})",
+            tofile=f"v{v2} ({ver2.created_by})",
+            lineterm="",
+        )
+    )
+    unified = "\n".join(diff_lines)
+    added_lines = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed_lines = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+
+    field_diffs: dict[str, Any] = {}
+    for field_name in ("title", "summary", "sections_json", "decisions_json", "risks_json"):
+        before = getattr(ver1, field_name)
+        after = getattr(ver2, field_name)
+        if before != after:
+            if field_name.endswith("_json"):
+                try:
+                    before_val = json.loads(before or "[]")
+                except Exception:
+                    before_val = before
+                try:
+                    after_val = json.loads(after or "[]")
+                except Exception:
+                    after_val = after
+                key = field_name.replace("_json", "")
+            else:
+                before_val, after_val = before, after
+                key = field_name
+            field_diffs[key] = {"before": before_val, "after": after_val}
+
+    return {
+        "meeting_id": meeting_id,
+        "v1": v1,
+        "v2": v2,
+        "unified_diff": unified,
+        "field_diffs": field_diffs,
+        "title_changed": ver1.title != ver2.title,
+        "summary_changed": ver1.summary != ver2.summary,
+        "added_lines": added_lines,
+        "removed_lines": removed_lines,
+    }
+
+
+def rollback_minutes_version(
+    db: Session,
+    meeting_id: int,
+    version_number: int,
+    change_note: str | None = None,
+    created_by: str = "user",
+) -> MinutesDocument:
+    _require_meeting(db, meeting_id)
+    doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
+    if not doc:
+        raise LookupError(f"会议 #{meeting_id} 尚未生成纪要文档")
+
+    target = (
+        db.query(MinutesVersion)
+        .filter(MinutesVersion.meeting_id == meeting_id, MinutesVersion.version_number == version_number)
+        .first()
+    )
+    if not target:
+        raise LookupError(f"未找到会议 #{meeting_id} 的历史版本 v{version_number}")
+
+    max_ver = (
+        db.query(MinutesVersion.version_number)
+        .filter(MinutesVersion.minutes_id == doc.id)
+        .order_by(MinutesVersion.version_number.desc())
+        .first()
+    )
+    new_ver = max(doc.current_version, max_ver[0] if max_ver else 0) + 1
+    now = utc_now()
+
+    doc.title = target.title
+    doc.summary = target.summary
+    doc.sections_json = target.sections_json
+    doc.decisions_json = target.decisions_json
+    doc.risks_json = target.risks_json
+    doc.markdown_content = target.markdown_content
+    doc.current_version = new_ver
+    doc.updated_at = now
+
+    db.add(
+        MinutesVersion(
+            minutes_id=doc.id,
+            meeting_id=meeting_id,
+            version_number=new_ver,
+            title=doc.title,
+            summary=doc.summary,
+            sections_json=doc.sections_json,
+            decisions_json=doc.decisions_json,
+            risks_json=doc.risks_json,
+            markdown_content=doc.markdown_content,
+            change_note=change_note or f"回滚至历史版本 v{version_number}",
+            created_by=created_by or "user",
+            created_at=now,
+        )
+    )
+    db.commit()
+    db.refresh(doc)
+    invalidate_rag_cache()
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Curated SQL Examples, Connectivity Check, Quick Translate & Report Export
+# ---------------------------------------------------------------------------
+SQL_EXAMPLES: list[dict[str, str]] = [
+    {
+        "id": "meetings_by_scene",
+        "category": "会议总览",
+        "title": "各场景会议分布与平均时长",
+        "question": "按场景统计各类型会议数量及平均时长",
+        "description": "汇总企业会议、高校课堂与客户访谈场次及音频平均时长",
+    },
+    {
+        "id": "actions_by_priority",
+        "category": "待办分析",
+        "title": "按优先级统计待办数量",
+        "question": "统计各优先级待办事项数量",
+        "description": "快速查看紧急/高/中/低优先级行动项分布",
+    },
+    {
+        "id": "actions_by_assignee",
+        "category": "待办分析",
+        "title": "待办负责人工作量排行",
+        "question": "统计各位负责人的待办总数与已完成数排行",
+        "description": "评估每位成员的待办负载与闭环完成情况",
+    },
+    {
+        "id": "high_priority_open_actions",
+        "category": "风险督办",
+        "title": "紧急与高优未完成待办明细",
+        "question": "列出所有紧急和高优先级的未完成待办事项",
+        "description": "定位当前最需优先推动的关键行动项与截止时间",
+    },
+    {
+        "id": "room_utilization",
+        "category": "资源管理",
+        "title": "各会议室预约与使用频次",
+        "question": "统计各会议室的容量、当前状态与使用频次",
+        "description": "查看所有会议室的空闲/占用状态与关联会议数",
+    },
+    {
+        "id": "org_activity",
+        "category": "组织洞察",
+        "title": "各组织会议与参会人分布",
+        "question": "统计各组织的会议场次、参会人数与会议室数量",
+        "description": "对比各部门/组织的协同活跃度与资源配置",
+    },
+    {
+        "id": "glossary_categories",
+        "category": "知识库",
+        "title": "术语表各领域分类统计",
+        "question": "统计专业术语表各分类词条数量",
+        "description": "查看 AI、云原生、金融合规、医学影像等术语沉淀规模",
+    },
+    {
+        "id": "agent_runs_stats",
+        "category": "AI 效能",
+        "title": "近期 Agent 工具调用统计",
+        "question": "统计近期 Agent 各工具任务的运行次数",
+        "description": "追踪转写整理、术语纠偏、纪要生成、问答等 Agent 活跃度",
+    },
+]
+
+
+def get_sql_examples() -> list[dict[str, str]]:
+    """Return curated natural-language SQL analytics examples for quick-ask chips."""
+    return [dict(item) for item in SQL_EXAMPLES]
+
+
+def test_llm_connection(
+    db: Session,
+    llm_base_url: str | None = None,
+    llm_api_key: str | None = None,
+    llm_model: str | None = None,
+) -> dict[str, Any]:
+    """Test external LLM connectivity or report built-in offline NLP engine readiness."""
+    return llm_service.test_connection(
+        db=db,
+        llm_base_url=llm_base_url,
+        llm_api_key=llm_api_key,
+        llm_model=llm_model,
+    )
+
+
+def quick_translate_text(
+    db: Session,
+    text: str,
+    source_language: str = "zh",
+    target_language: str = "en",
+    organization_id: int | None = None,
+) -> str:
+    """Lightweight single-utterance glossary-aware translation helper (usable by realtime ASR)."""
+    if not text or not text.strip():
+        return ""
+    query = db.query(GlossaryTerm)
+    if organization_id is not None:
+        terms = query.filter(
+            (GlossaryTerm.organization_id == organization_id) | (GlossaryTerm.organization_id.is_(None))
+        ).all()
+    else:
+        terms = query.all()
+    glossary_dicts = [
+        {"source_term": g.source_term, "target_term": g.target_term, "aliases": g.aliases}
+        for g in terms
+    ]
+    return llm_service.translate_text(
+        db=db,
+        content=text.strip(),
+        source_language=source_language,
+        target_language=target_language,
+        glossary_terms=glossary_dicts,
+        polish=True,
+    )
+
+
+def _parse_json_list_safe(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def export_minutes_report(
+    db: Session,
+    meeting_id: int,
+    export_format: str = "md",
+) -> tuple[str, str, str]:
+    """Export rich meeting minutes report as standalone Markdown (.md) or printable HTML (.html).
+
+    Returns:
+        (content_str, media_type, ascii_filename)
+    """
+    fmt = (export_format or "md").strip().lower()
+    if fmt == "markdown":
+        fmt = "md"
+    if fmt not in {"md", "html"}:
+        raise ValueError(f"不支持的导出格式：{export_format}（仅支持 md 或 html）")
+
+    meeting = _require_meeting(db, meeting_id)
+    doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
+    if not doc:
+        raise LookupError(f"会议 #{meeting_id} 尚未生成纪要文档，请先运行纪要 Agent")
+
+    scene_labels = {"meeting": "企业会议", "classroom": "高校课堂", "interview": "访谈评审"}
+    status_labels = {"draft": "草稿", "reviewed": "已审校", "published": "已发布"}
+    priority_labels = {"urgent": "紧急", "high": "高", "medium": "中", "low": "低"}
+    action_status_labels = {
+        "pending_confirm": "待确认",
+        "confirmed": "已确认",
+        "in_progress": "进行中",
+        "completed": "已完成",
+        "cancelled": "已取消",
+    }
+
+    sections = _parse_json_list_safe(doc.sections_json)
+    decisions = _parse_json_list_safe(doc.decisions_json)
+    risks = _parse_json_list_safe(doc.risks_json)
+    participants = _meeting_participants_as_dicts(meeting)
+    participant_names = "、".join(p["name"] for p in participants) or "未指定"
+    org_name = meeting.organization.name if meeting.organization else "未关联组织"
+    room_name = meeting.room.name if meeting.room else "线上 / 未指定会议室"
+    scene_label = scene_labels.get(meeting.scene_type, meeting.scene_type)
+    doc_status_label = status_labels.get(doc.status, doc.status)
+    meeting_time = (
+        (meeting.scheduled_start or meeting.created_at or utc_now()).strftime("%Y-%m-%d %H:%M")
+    )
+    updated_time = (doc.updated_at or utc_now()).strftime("%Y-%m-%d %H:%M")
+
+    if fmt == "md":
+        lines: list[str] = [
+            f"# {doc.title}",
+            "",
+            "> 由 **MeetingMind AI 智能会议同传与纪要平台** 导出",
+            "",
+            "## 会议元信息",
+            "| 项目 | 内容 |",
+            "| --- | --- |",
+            f"| 关联会议 | {meeting.title} |",
+            f"| 场景类型 | {scene_label} |",
+            f"| 所属组织 | {org_name} |",
+            f"| 会议室 | {room_name} |",
+            f"| 会议时间 | {meeting_time} |",
+            f"| 参会人员 | {participant_names} |",
+            f"| 纪要版本 | v{doc.current_version}（{doc_status_label}） |",
+            f"| 最近更新 | {updated_time} |",
+            "",
+            "## 执行摘要",
+            doc.summary or "暂无摘要。",
+            "",
+        ]
+        if sections:
+            lines.append("## 章节议题与核心要点")
+            for idx, sec in enumerate(sections, 1):
+                if isinstance(sec, dict):
+                    stitle = sec.get("title") or f"章节 {idx}"
+                    ts = f" `({sec['timestamp']})`" if sec.get("timestamp") else ""
+                    lines.append(f"### {stitle}{ts}")
+                    if sec.get("summary"):
+                        lines.append(f"> {sec['summary']}")
+                    for pt in sec.get("points") or sec.get("bullets") or []:
+                        lines.append(f"- {pt}")
+                    lines.append("")
+                else:
+                    lines.append(f"- {sec}")
+
+        lines.append("## 关键决议事项")
+        if decisions:
+            for idx, d in enumerate(decisions, 1):
+                if isinstance(d, dict):
+                    txt = d.get("decision") or d.get("content") or d.get("title") or ""
+                    meta = " · ".join(x for x in [d.get("owner"), d.get("timestamp")] if x)
+                    lines.append(f"{idx}. {txt}" + (f" *({meta})*" if meta else ""))
+                else:
+                    lines.append(f"{idx}. {d}")
+        else:
+            lines.append("- 暂无明确决议事项。")
+        lines.append("")
+
+        lines.append("## 风险点与阻塞项")
+        if risks:
+            for r in risks:
+                if isinstance(r, dict):
+                    txt = r.get("risk") or r.get("content") or r.get("title") or ""
+                    sev = str(r.get("severity") or "medium").upper()
+                    mit = f"（缓解建议：{r['mitigation']}）" if r.get("mitigation") else ""
+                    lines.append(f"- **[{sev}]** {txt}{mit}")
+                else:
+                    lines.append(f"- {r}")
+        else:
+            lines.append("- 当前未识别到显著风险或阻塞项。")
+        lines.append("")
+
+        lines.append("## 待办事项清单")
+        if meeting.action_items:
+            lines.append("| 待办事项 | 负责人 | 截止日期 | 优先级 | 状态 |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for a in meeting.action_items:
+                lines.append(
+                    f"| {a.title} | {a.assignee_name or '待分配'} | {a.due_date or '待定'} | "
+                    f"{priority_labels.get(a.priority, a.priority)} | {action_status_labels.get(a.status, a.status)} |"
+                )
+        else:
+            lines.append("- 本次会议暂无待办事项。")
+        lines.append("")
+
+        if doc.translated_markdown and doc.translated_markdown.strip():
+            lines.extend(
+                [
+                    "---",
+                    "",
+                    "## 双语纪要译文 (Bilingual Translation)",
+                    doc.translated_markdown.strip(),
+                    "",
+                ]
+            )
+
+        return (
+            "\n".join(lines).strip() + "\n",
+            "text/markdown; charset=utf-8",
+            f"meeting_{meeting_id}_minutes_v{doc.current_version}.md",
+        )
+
+    # Standalone Printable HTML Report with Inline Styles & @media print
+    esc = html.escape
+
+    sections_html_parts: list[str] = []
+    for idx, sec in enumerate(sections, 1):
+        if isinstance(sec, dict):
+            stitle = esc(str(sec.get("title") or f"章节 {idx}"))
+            ts = str(sec.get("timestamp") or "").strip()
+            ts_badge = f'<span class="ts-pill">{esc(ts)}</span>' if ts else ""
+            sec_sum = f'<p class="sec-summary">{esc(str(sec["summary"]))}</p>' if sec.get("summary") else ""
+            pts = sec.get("points") or sec.get("bullets") or []
+            pts_li = "".join(f"<li>{esc(str(p))}</li>" for p in pts)
+            pts_ul = f'<ul class="bullet-list">{pts_li}</ul>' if pts_li else ""
+            sections_html_parts.append(
+                f'<div class="section-card"><div class="section-head"><h3>{stitle}</h3>{ts_badge}</div>{sec_sum}{pts_ul}</div>'
+            )
+        else:
+            sections_html_parts.append(f'<div class="section-card"><p>{esc(str(sec))}</p></div>')
+    sections_block = (
+        "".join(sections_html_parts)
+        if sections_html_parts
+        else '<p class="empty-hint">暂无结构化章节记录。</p>'
+    )
+
+    decisions_li = []
+    for idx, d in enumerate(decisions, 1):
+        if isinstance(d, dict):
+            txt = esc(str(d.get("decision") or d.get("content") or d.get("title") or ""))
+            meta = " · ".join(x for x in [d.get("owner"), d.get("timestamp")] if x)
+            meta_html = f'<span class="meta-inline">{esc(meta)}</span>' if meta else ""
+            decisions_li.append(f'<li><span class="tag-d">D{idx}</span><div>{txt}{meta_html}</div></li>')
+        else:
+            decisions_li.append(f'<li><span class="tag-d">D{idx}</span><div>{esc(str(d))}</div></li>')
+    decisions_block = (
+        f'<ul class="decision-list">{"".join(decisions_li)}</ul>'
+        if decisions_li
+        else '<p class="empty-hint">本次会议暂无书面决议。</p>'
+    )
+
+    risks_li = []
+    for r in risks:
+        if isinstance(r, dict):
+            txt = esc(str(r.get("risk") or r.get("content") or r.get("title") or ""))
+            sev = str(r.get("severity") or "medium").lower()
+            sev_cls = "sev-high" if sev in {"high", "critical"} else "sev-med"
+            mit = f'<div class="mitigation">缓解建议：{esc(str(r["mitigation"]))}</div>' if r.get("mitigation") else ""
+            risks_li.append(
+                f'<li><span class="sev-badge {sev_cls}">{esc(sev.upper())}</span><div>{txt}{mit}</div></li>'
+            )
+        else:
+            risks_li.append(f'<li><span class="sev-badge sev-med">RISK</span><div>{esc(str(r))}</div></li>')
+    risks_block = (
+        f'<ul class="risk-list">{"".join(risks_li)}</ul>'
+        if risks_li
+        else '<p class="empty-hint">当前未识别到显著风险或阻塞项。</p>'
+    )
+
+    actions_rows = []
+    for a in meeting.action_items:
+        p_cls = f"prio-{a.priority if a.priority in {'urgent', 'high', 'medium', 'low'} else 'medium'}"
+        s_cls = f"st-{a.status if a.status in {'pending_confirm', 'confirmed', 'in_progress', 'completed', 'cancelled'} else 'pending_confirm'}"
+        actions_rows.append(
+            "<tr>"
+            f'<td class="col-title">{esc(a.title)}</td>'
+            f'<td>{esc(a.assignee_name or "待分配")}</td>'
+            f'<td class="mono">{esc(a.due_date or "待定")}</td>'
+            f'<td><span class="pill {p_cls}">{esc(priority_labels.get(a.priority, a.priority))}</span></td>'
+            f'<td><span class="pill {s_cls}">{esc(action_status_labels.get(a.status, a.status))}</span></td>'
+            "</tr>"
+        )
+    actions_block = (
+        '<table class="action-table"><thead><tr>'
+        "<th>待办事项</th><th>负责人</th><th>截止日期</th><th>优先级</th><th>状态</th>"
+        f'</tr></thead><tbody>{"".join(actions_rows)}</tbody></table>'
+        if actions_rows
+        else '<p class="empty-hint">本次会议暂无待办事项。</p>'
+    )
+
+    bilingual_block = ""
+    if doc.translated_markdown and doc.translated_markdown.strip():
+        bilingual_block = (
+            '<section class="block page-break">'
+            '<h2 class="block-title">双语纪要译文 · Bilingual Translation</h2>'
+            f'<pre class="bilingual-pre">{esc(doc.translated_markdown.strip())}</pre>'
+            "</section>"
+        )
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{esc(doc.title)} - MeetingMind 纪要报告</title>
+  <style>
+    :root {{
+      --indigo: #4f46e5;
+      --violet: #7c3aed;
+      --slate-900: #0f172a;
+      --slate-700: #334155;
+      --slate-500: #64748b;
+      --slate-200: #e2e8f0;
+      --slate-50: #f8fafc;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 28px 20px 56px;
+      background: #f1f5f9;
+      color: var(--slate-900);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.65;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }}
+    .report-shell {{
+      max-width: 920px;
+      margin: 0 auto;
+      background: #ffffff;
+      border-radius: 18px;
+      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08);
+      overflow: hidden;
+      border: 1px solid #e2e8f0;
+    }}
+    .cover {{
+      background: linear-gradient(135deg, #312e81 0%, #4f46e5 55%, #7c3aed 100%);
+      color: #ffffff;
+      padding: 32px 36px 28px;
+    }}
+    .cover-top {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }}
+    .brand {{
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      opacity: 0.88;
+      font-weight: 600;
+    }}
+    .cover-badges {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+    .cover-badge {{
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.18);
+      border: 1px solid rgba(255, 255, 255, 0.28);
+    }}
+    .cover h1 {{
+      margin: 0;
+      font-size: 24px;
+      line-height: 1.35;
+      font-weight: 700;
+    }}
+    .cover-sub {{
+      margin: 8px 0 0;
+      font-size: 13px;
+      opacity: 0.88;
+    }}
+    .content {{ padding: 28px 36px 36px; }}
+    .meta-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }}
+    .meta-card {{
+      background: var(--slate-50);
+      border: 1px solid var(--slate-200);
+      border-radius: 12px;
+      padding: 10px 14px;
+    }}
+    .meta-label {{ font-size: 11px; color: var(--slate-500); margin-bottom: 2px; }}
+    .meta-val {{ font-size: 13px; font-weight: 600; color: var(--slate-900); word-break: break-word; }}
+    .block {{ margin-bottom: 26px; }}
+    .block-title {{
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--slate-900);
+      margin: 0 0 12px;
+      padding-bottom: 6px;
+      border-bottom: 2px solid #eef2ff;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    .summary-box {{
+      background: #eef2ff;
+      border-left: 4px solid var(--indigo);
+      border-radius: 10px;
+      padding: 14px 18px;
+      font-size: 14px;
+      color: #1e293b;
+      white-space: pre-wrap;
+    }}
+    .section-card {{
+      border: 1px solid var(--slate-200);
+      border-radius: 12px;
+      padding: 14px 18px;
+      margin-bottom: 12px;
+      background: #ffffff;
+    }}
+    .section-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 6px;
+    }}
+    .section-head h3 {{ margin: 0; font-size: 14px; color: #1e1b4b; }}
+    .ts-pill {{
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      background: #f1f5f9;
+      color: #475569;
+      padding: 2px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }}
+    .sec-summary {{ margin: 0 0 8px; font-size: 12.5px; color: var(--slate-500); }}
+    .bullet-list {{ margin: 0; padding-left: 18px; font-size: 13px; color: var(--slate-700); }}
+    .bullet-list li {{ margin-bottom: 4px; }}
+    .two-col {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 26px;
+    }}
+    .panel {{
+      border-radius: 12px;
+      padding: 16px;
+      border: 1px solid var(--slate-200);
+    }}
+    .panel-dec {{ background: #ecfdf5; border-color: #a7f3d0; }}
+    .panel-risk {{ background: #fffbeb; border-color: #fde68a; }}
+    .panel h2 {{ margin: 0 0 10px; font-size: 14px; }}
+    .panel-dec h2 {{ color: #065f46; }}
+    .panel-risk h2 {{ color: #92400e; }}
+    .decision-list, .risk-list {{ list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }}
+    .decision-list li, .risk-list li {{ display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; color: #1e293b; }}
+    .tag-d {{
+      background: #d1fae5;
+      color: #047857;
+      font-family: ui-monospace, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }}
+    .meta-inline {{ display: block; font-size: 11px; color: #64748b; margin-top: 2px; }}
+    .sev-badge {{
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }}
+    .sev-high {{ background: #fee2e2; color: #b91c1c; }}
+    .sev-med {{ background: #fef3c7; color: #b45309; }}
+    .mitigation {{ font-size: 11.5px; color: #78350f; margin-top: 2px; }}
+    .action-table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      border: 1px solid var(--slate-200);
+      border-radius: 10px;
+      overflow: hidden;
+    }}
+    .action-table th {{
+      background: #f8fafc;
+      color: #475569;
+      text-align: left;
+      padding: 9px 12px;
+      font-weight: 600;
+      border-bottom: 1px solid var(--slate-200);
+    }}
+    .action-table td {{
+      padding: 9px 12px;
+      border-bottom: 1px solid #f1f5f9;
+      vertical-align: top;
+    }}
+    .col-title {{ font-weight: 600; color: var(--slate-900); }}
+    .mono {{ font-family: ui-monospace, monospace; font-size: 12px; }}
+    .pill {{
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    .prio-urgent {{ background: #ffe4e6; color: #be123c; }}
+    .prio-high {{ background: #fef3c7; color: #b45309; }}
+    .prio-medium {{ background: #e0e7ff; color: #3730a3; }}
+    .prio-low {{ background: #f1f5f9; color: #475569; }}
+    .st-pending_confirm {{ background: #fef3c7; color: #92400e; }}
+    .st-confirmed {{ background: #e0e7ff; color: #3730a3; }}
+    .st-in_progress {{ background: #dbeafe; color: #1d4ed8; }}
+    .st-completed {{ background: #d1fae5; color: #047857; }}
+    .st-cancelled {{ background: #f1f5f9; color: #64748b; }}
+    .bilingual-pre {{
+      background: #f8fafc;
+      border: 1px solid var(--slate-200);
+      border-radius: 12px;
+      padding: 16px;
+      white-space: pre-wrap;
+      font-family: inherit;
+      font-size: 13px;
+      color: #334155;
+      margin: 0;
+    }}
+    .empty-hint {{ font-size: 12.5px; color: var(--slate-500); margin: 4px 0; }}
+    .footer {{
+      border-top: 1px solid var(--slate-200);
+      padding: 14px 36px;
+      background: var(--slate-50);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--slate-500);
+    }}
+    .print-bar {{
+      max-width: 920px;
+      margin: 0 auto 14px;
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }}
+    .print-btn {{
+      background: var(--indigo);
+      color: #ffffff;
+      border: none;
+      border-radius: 10px;
+      padding: 8px 16px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .print-btn:hover {{ background: #4338ca; }}
+    @media print {{
+      @page {{ margin: 14mm; }}
+      body {{ background: #ffffff; padding: 0; }}
+      .no-print {{ display: none !important; }}
+      .report-shell {{ box-shadow: none; border: none; border-radius: 0; max-width: 100%; }}
+      .section-card, .panel, .meta-card {{ break-inside: avoid; }}
+      .page-break {{ page-break-before: auto; }}
+    }}
+    @media (max-width: 720px) {{
+      .meta-grid, .two-col {{ grid-template-columns: 1fr; }}
+      .cover, .content, .footer {{ padding-left: 20px; padding-right: 20px; }}
+    }}
+  </style>
+</head>
+<body>
+  <div class="print-bar no-print">
+    <button class="print-btn" onclick="window.print()">打印报告 / 另存为 PDF</button>
+  </div>
+  <article class="report-shell">
+    <header class="cover">
+      <div class="cover-top">
+        <span class="brand">MeetingMind · AI 会议纪要正式报告</span>
+        <div class="cover-badges">
+          <span class="cover-badge">{esc(scene_label)}</span>
+          <span class="cover-badge">版本 v{doc.current_version}</span>
+          <span class="cover-badge">{esc(doc_status_label)}</span>
+        </div>
+      </div>
+      <h1>{esc(doc.title)}</h1>
+      <p class="cover-sub">关联会议：{esc(meeting.title)}</p>
+    </header>
+
+    <div class="content">
+      <section class="meta-grid">
+        <div class="meta-card"><div class="meta-label">所属组织</div><div class="meta-val">{esc(org_name)}</div></div>
+        <div class="meta-card"><div class="meta-label">会议室</div><div class="meta-val">{esc(room_name)}</div></div>
+        <div class="meta-card"><div class="meta-label">会议时间</div><div class="meta-val">{esc(meeting_time)}</div></div>
+        <div class="meta-card" style="grid-column: span 2;"><div class="meta-label">参会人员</div><div class="meta-val">{esc(participant_names)}</div></div>
+        <div class="meta-card"><div class="meta-label">最后更新</div><div class="meta-val">{esc(updated_time)}</div></div>
+      </section>
+
+      <section class="block">
+        <h2 class="block-title">一、执行摘要 · Executive Summary</h2>
+        <div class="summary-box">{esc(doc.summary or "暂无摘要。")}</div>
+      </section>
+
+      <section class="block">
+        <h2 class="block-title">二、章节议题与核心要点 ({len(sections)})</h2>
+        {sections_block}
+      </section>
+
+      <section class="two-col">
+        <div class="panel panel-dec">
+          <h2>三、关键决议事项 ({len(decisions)})</h2>
+          {decisions_block}
+        </div>
+        <div class="panel panel-risk">
+          <h2>四、风险点与阻塞项 ({len(risks)})</h2>
+          {risks_block}
+        </div>
+      </section>
+
+      <section class="block">
+        <h2 class="block-title">五、行动待办与责任追踪 ({len(meeting.action_items)})</h2>
+        {actions_block}
+      </section>
+
+      {bilingual_block}
+    </div>
+
+    <footer class="footer">
+      <span>生成系统：MeetingMind AI 会议纪要与多语种同传平台</span>
+      <span>文档编号：MM-{meeting_id}-V{doc.current_version}</span>
+    </footer>
+  </article>
+</body>
+</html>
+"""
+    return (
+        html_doc,
+        "text/html; charset=utf-8",
+        f"meeting_{meeting_id}_minutes_v{doc.current_version}.html",
+    )

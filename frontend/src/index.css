@@ -1,0 +1,118 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html, body, #root {
+    height: 100%;
+    overflow-x: hidden;
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+@keyframes mmDialogIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.mm-dialog-enter {
+  animation: mmDialogIn 140ms ease-out;
+}
+
+.markdown-preview h1 {
+  @apply text-xl font-bold text-slate-900 mt-4 mb-2 pb-1.5 border-b border-slate-200 first:mt-0;
+}
+.markdown-preview h2 {
+  @apply text-base font-semibold text-slate-800 mt-4 mb-2 first:mt-0;
+}
+.markdown-preview h3 {
+  @apply text-sm font-semibold text-slate-800 mt-3 mb-1.5 first:mt-0;
+}
+.markdown-preview h4 {
+  @apply text-xs font-semibold text-slate-700 mt-2.5 mb-1 first:mt-0;
+}
+.markdown-preview p {
+  @apply text-sm text-slate-700 leading-relaxed mb-2 last:mb-0;
+}
+.markdown-preview ul {
+  @apply list-disc pl-5 space-y-1 mb-2.5 text-sm text-slate-700 last:mb-0;
+}
+.markdown-preview ol {
+  @apply list-decimal pl-5 space-y-1 mb-2.5 text-sm text-slate-700 last:mb-0;
+}
+.markdown-preview li {
+  @apply leading-relaxed;
+}
+.markdown-preview blockquote {
+  @apply border-l-4 border-indigo-400 pl-3 py-1 my-2 bg-indigo-50/50 text-slate-700 text-sm rounded-r;
+}
+.markdown-preview code {
+  @apply px-1.5 py-0.5 bg-slate-100 text-indigo-700 rounded text-xs font-mono;
+}
+.markdown-preview pre {
+  @apply p-3 bg-slate-900 text-slate-100 rounded-lg text-xs font-mono overflow-x-auto my-2;
+}
+.markdown-preview pre code {
+  @apply bg-transparent text-inherit p-0 rounded-none;
+}
+.markdown-preview hr {
+  @apply my-3 border-slate-200;
+}
+.markdown-preview table {
+  @apply w-full border-collapse text-xs my-2.5 rounded-lg overflow-hidden border border-slate-200;
+}
+.markdown-preview th {
+  @apply bg-slate-50 text-slate-700 font-semibold text-left px-2.5 py-1.5 border-b border-slate-200;
+}
+.markdown-preview td {
+  @apply px-2.5 py-1.5 text-slate-700 border-b border-slate-100 align-top;
+}
+.markdown-preview a {
+  @apply text-indigo-600 underline hover:text-indigo-800;
+}
+
+/* Compact variant for chat bubbles & side panels */
+.markdown-preview-sm h1 {
+  @apply text-sm font-bold text-slate-900 mt-2.5 mb-1.5 pb-1 border-b border-slate-200 first:mt-0;
+}
+.markdown-preview-sm h2 {
+  @apply text-[13px] font-semibold text-slate-900 mt-2.5 mb-1 first:mt-0;
+}
+.markdown-preview-sm h3,
+.markdown-preview-sm h4 {
+  @apply text-xs font-semibold text-slate-800 mt-2 mb-1 first:mt-0;
+}
+.markdown-preview-sm p,
+.markdown-preview-sm ul,
+.markdown-preview-sm ol,
+.markdown-preview-sm blockquote {
+  @apply text-xs;
+}
+.markdown-preview-sm ul,
+.markdown-preview-sm ol {
+  @apply pl-4 space-y-0.5 mb-1.5;
+}
+.markdown-preview-sm p {
+  @apply mb-1.5;
+}

@@ -1,0 +1,228 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for MeetingMind standalone Windows desktop application.
+
+Supports both single-file (`MEETINGMIND_BUILD_MODE=onefile`, default -> dist/MeetingMind.exe)
+and directory (`MEETINGMIND_BUILD_MODE=onedir` -> dist/MeetingMind/MeetingMind.exe) builds.
+"""
+
+import os
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_all
+
+PROJECT_ROOT = Path(SPECPATH).resolve()
+BACKEND_DIR = PROJECT_ROOT / "backend"
+FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
+ASSETS_DIR = PROJECT_ROOT / "assets"
+UPLOADS_DIR = BACKEND_DIR / "uploads"
+
+BUILD_MODE = os.environ.get("MEETINGMIND_BUILD_MODE", "onefile").strip().lower()
+if BUILD_MODE not in {"onefile", "onedir"}:
+    BUILD_MODE = "onefile"
+
+if not (FRONTEND_DIST_DIR / "index.html").is_file():
+    raise FileNotFoundError(
+        f"Frontend production bundle not found at {FRONTEND_DIST_DIR / 'index.html'}. "
+        "Run `npm run build` in `frontend/` or use `build_exe.ps1`."
+    )
+
+# Data files bundled into sys._MEIPASS
+datas = [
+    (str(FRONTEND_DIST_DIR), "frontend_dist"),
+]
+
+# Bundle pre-synthesized demo WAV recordings (exclude user uploads!)
+if UPLOADS_DIR.is_dir():
+    for wav_file in sorted(UPLOADS_DIR.glob("demo_*.wav")):
+        datas.append((str(wav_file), "demo_wavs"))
+
+# Bundle app icons
+for icon_name in ("app_icon.ico", "app_icon.png"):
+    icon_file = ASSETS_DIR / icon_name
+    if icon_file.is_file():
+        datas.append((str(icon_file), "assets"))
+
+binaries = []
+hiddenimports = [
+    # Backend application packages & routers
+    "app",
+    "app.main",
+    "app.core",
+    "app.core.config",
+    "app.core.database",
+    "app.models",
+    "app.models.entities",
+    "app.models.schemas",
+    "app.routers",
+    "app.routers.admin",
+    "app.routers.transcription",
+    "app.routers.knowledge",
+    "app.routers.agent",
+    "app.services",
+    "app.services.transcription_service",
+    "app.services.rag_service",
+    "app.services.agent_service",
+    "app.services.llm_service",
+    "app.prompts",
+    "app.prompts.templates",
+    "app.seed",
+    "app.seed.seed_data",
+    # Uvicorn dynamic plugins
+    "uvicorn.logging",
+    "uvicorn.loops",
+    "uvicorn.loops.auto",
+    "uvicorn.loops.asyncio",
+    "uvicorn.protocols",
+    "uvicorn.protocols.http",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.http.h11_impl",
+    "uvicorn.protocols.http.httptools_impl",
+    "uvicorn.protocols.websockets",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.protocols.websockets.websockets_impl",
+    "uvicorn.protocols.websockets.websockets_sansio_impl",
+    "uvicorn.protocols.websockets.wsproto_impl",
+    "uvicorn.lifespan",
+    "uvicorn.lifespan.on",
+    "uvicorn.lifespan.off",
+    # WebSockets / FastAPI / SQLAlchemy / HTTPX / Multipart
+    "websockets",
+    "websockets.legacy",
+    "websockets.legacy.server",
+    "websockets.asyncio",
+    "websockets.asyncio.server",
+    "websockets.sansio",
+    "websockets.server",
+    "sqlalchemy.dialects.sqlite",
+    "sqlalchemy.sql.default_comparator",
+    "multipart",
+    "python_multipart",
+    "anyio._backends._asyncio",
+    "httpx",
+    "httpcore",
+    "certifi",
+    # Desktop shell (pywebview + pythonnet + clr_loader + pystray + Pillow + pywin32)
+    "webview",
+    "webview.platforms.edgechromium",
+    "webview.platforms.winforms",
+    "clr",
+    "clr_loader",
+    "pythonnet",
+    "cffi",
+    "_cffi_backend",
+    "pystray",
+    "pystray._win32",
+    "PIL",
+    "PIL.Image",
+    "PIL.ImageDraw",
+    "PIL.IcoImagePlugin",
+    "PIL.PngImagePlugin",
+    "win32api",
+    "win32con",
+    "win32gui",
+    "pywintypes",
+]
+
+# Collect WebView2Loader / Microsoft.Web.WebView2.* / Python.Runtime / ClrLoader DLLs
+for pkg_name in ("webview", "pythonnet", "clr_loader"):
+    pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg_name)
+    datas += pkg_datas
+    binaries += pkg_binaries
+    hiddenimports += pkg_hidden
+
+# Deduplicate hiddenimports while preserving order
+hiddenimports = list(dict.fromkeys(hiddenimports))
+
+excludes = [
+    "tkinter",
+    "_tkinter",
+    "matplotlib",
+    "scipy",
+    "numpy",
+    "pandas",
+    "PySide6",
+    "PyQt6",
+    "PyQt5",
+    "shiboken6",
+    "wx",
+    "torch",
+    "tensorflow",
+    "IPython",
+    "jupyter",
+    "notebook",
+    "pytest",
+    "mypy",
+    "pylint",
+    "black",
+    "ruff",
+    "sphinx",
+]
+
+icon_path = str(ASSETS_DIR / "app_icon.ico") if (ASSETS_DIR / "app_icon.ico").is_file() else None
+
+a = Analysis(
+    [str(PROJECT_ROOT / "desktop_app.py")],
+    pathex=[str(PROJECT_ROOT), str(BACKEND_DIR)],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+    optimize=0,
+)
+
+pyz = PYZ(a.pure)
+
+if BUILD_MODE == "onefile":
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="MeetingMind",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=icon_path,
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="MeetingMind",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=icon_path,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="MeetingMind",
+    )
