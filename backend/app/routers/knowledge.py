@@ -166,7 +166,7 @@ def _extract_docx_text(raw: bytes) -> str:
 
 
 def _extract_pdf_text(raw: bytes) -> str:
-    """Extract text from .pdf if pypdf/PyPDF2 is installed, else provide graceful guidance."""
+    """Extract text from .pdf using pypdf, PyPDF2, or PyMuPDF (fitz) with clear fallback guidance."""
     pdf_reader_cls = None
     try:
         from pypdf import PdfReader  # type: ignore
@@ -180,25 +180,50 @@ def _extract_pdf_text(raw: bytes) -> str:
         except ImportError:
             pdf_reader_cls = None
 
-    if pdf_reader_cls is None:
-        # Allow plain-text content gracefully if someone uploaded text with .pdf extension
-        if not raw.startswith(b"%PDF-") and b"\x00" not in raw[:2048]:
-            return _decode_text_bytes(raw)
-        raise HTTPException(
-            status_code=400,
-            detail="当前运行环境未安装 pypdf，暂无法解析二进制 PDF 文件；请转换为 .txt/.md/.json/.csv 上传，或安装 pypdf 后重试。",
-        )
+    if pdf_reader_cls is not None:
+        try:
+            reader = pdf_reader_cls(io.BytesIO(raw))
+            pages = []
+            for idx, page in enumerate(reader.pages, start=1):
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    pages.append(f"## 第 {idx} 页\n{txt}")
+            if pages:
+                return "\n\n".join(pages)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"解析 PDF 文件失败：{exc}") from exc
 
+    # Fallback / native high-fidelity engine: PyMuPDF (pymupdf / fitz)
+    fitz_mod = None
     try:
-        reader = pdf_reader_cls(io.BytesIO(raw))
-        pages = []
-        for idx, page in enumerate(reader.pages, start=1):
-            txt = (page.extract_text() or "").strip()
-            if txt:
-                pages.append(f"## 第 {idx} 页\n{txt}")
-        return "\n\n".join(pages)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"解析 PDF 文件失败：{exc}") from exc
+        import pymupdf as fitz_mod  # type: ignore
+    except ImportError:
+        try:
+            import fitz as fitz_mod  # type: ignore
+        except ImportError:
+            fitz_mod = None
+
+    if fitz_mod is not None:
+        try:
+            with fitz_mod.open(stream=raw, filetype="pdf") as pdf_doc:
+                pages = []
+                for idx, page in enumerate(pdf_doc, start=1):
+                    txt = (page.get_text("text") or "").strip()
+                    if txt:
+                        pages.append(f"## 第 {idx} 页\n{txt}")
+                return "\n\n".join(pages)
+        except Exception as exc:
+            if not raw.startswith(b"%PDF-") and b"\x00" not in raw[:2048]:
+                return _decode_text_bytes(raw)
+            raise HTTPException(status_code=400, detail=f"解析 PDF 文件失败：{exc}") from exc
+
+    # Allow plain-text content gracefully if someone uploaded text with .pdf extension
+    if not raw.startswith(b"%PDF-") and b"\x00" not in raw[:2048]:
+        return _decode_text_bytes(raw)
+    raise HTTPException(
+        status_code=400,
+        detail="当前运行环境未安装 pypdf 或 PyMuPDF，暂无法解析二进制 PDF 文件；请安装 pypdf 后重试。",
+    )
 
 
 def _extract_uploaded_file_content(filename: str, raw: bytes) -> str:

@@ -17,21 +17,31 @@ import {
   CheckCircle2,
   AlertCircle,
   RotateCcw,
+  Settings2,
+  UserPlus,
+  X,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import type {
   ActionItem,
   AgentRunLog,
   Meeting,
+  MeetingRoom,
   MeetingTemplate,
   MinutesDocument,
   MinutesVersion,
+  Organization,
   Participant,
   QACitation,
   ToolTrace,
   TranscriptSegment,
 } from '../types';
-import { formatDateTime, MEETING_STATUS_META, SCENE_META } from '../utils/format';
+import {
+  formatApiDateTimeInput,
+  formatDateTime,
+  MEETING_STATUS_META,
+  SCENE_META,
+} from '../utils/format';
 import { AudioRecorderUploader, type AudioSeekRequest } from '../components/AudioRecorderUploader';
 import { TranscriptPanel } from '../components/TranscriptPanel';
 import { BilingualView } from '../components/BilingualView';
@@ -40,6 +50,7 @@ import { ActionItemsPanel } from '../components/ActionItemsPanel';
 import { EmailDraftModal } from '../components/EmailDraftModal';
 import { VoiceQADrawer } from '../components/VoiceQADrawer';
 import { LiveCaptionModal } from '../components/LiveCaptionModal';
+import { Modal } from '../components/Modal';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 
@@ -101,6 +112,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const [actionItems, setActionItems] = useState<ActionItem[]>([]);
   const [runs, setRuns] = useState<AgentRunLog[]>([]);
   const [templates, setTemplates] = useState<MeetingTemplate[]>([]);
+  const [orgs, setOrgs] = useState<Organization[]>([]);
+  const [rooms, setRooms] = useState<MeetingRoom[]>([]);
   const [allParticipants, setAllParticipants] = useState<Participant[]>([]);
 
   const [liveTraces, setLiveTraces] = useState<ToolTrace[]>([]);
@@ -108,11 +121,29 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const [runningPipeline, setRunningPipeline] = useState(false);
   const minutesWriteBlocked = runningPipeline || minutesWriting || Boolean(minutesRefreshError);
   const [pipelineStepIdx, setPipelineStepIdx] = useState(0);
+  const [pipelineStepSummary, setPipelineStepSummary] = useState('');
   const [seekRequest, setSeekRequest] = useState<AudioSeekRequest | null>(null);
 
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [qaDrawerOpen, setQaDrawerOpen] = useState(false);
   const [liveCaptionOpen, setLiveCaptionOpen] = useState(false);
+
+  // In-workbench meeting metadata & participant management modal
+  const [editMetaOpen, setEditMetaOpen] = useState(false);
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [addParticipantId, setAddParticipantId] = useState('');
+  const [addParticipantRole, setAddParticipantRole] = useState('attendee');
+  const [metaForm, setMetaForm] = useState({
+    title: '',
+    scene_type: 'meeting',
+    language: 'zh',
+    target_language: 'en',
+    organization_id: '',
+    room_id: '',
+    template_id: '',
+    host_id: '',
+    scheduled_start: '',
+  });
 
   const handleBusyChange = useCallback(
     (busy: boolean) => {
@@ -212,7 +243,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
     setLoading(true);
     setLoadError(null);
     try {
-      const [m, segs, doc, vers, acts, runLogs, tpls, parts] = await Promise.all([
+      const [m, segs, doc, vers, acts, runLogs, tpls, parts, oList, rList] = await Promise.all([
         api.getMeeting(meetingId),
         api.listTranscripts(meetingId).catch(() => []),
         api.getMeetingMinutes(meetingId).catch(() => null),
@@ -221,6 +252,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
         api.listAgentRuns(meetingId).catch(() => []),
         api.listTemplates().catch(() => []),
         api.listParticipants().catch(() => []),
+        api.listOrganizations().catch(() => []),
+        api.listRooms().catch(() => []),
       ]);
       if (reqId !== loadReqIdRef.current) return;
       setMeeting(m);
@@ -232,6 +265,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
       setRuns(runLogs);
       setTemplates(tpls);
       setAllParticipants(parts);
+      setOrgs(oList);
+      setRooms(rList);
     } catch (err) {
       if (reqId !== loadReqIdRef.current) return;
       const msg = (err as Error).message || '加载会议详情失败';
@@ -322,13 +357,87 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
     [activeTab, setActiveTab]
   );
 
-  useEffect(() => {
-    if (!runningPipeline) return;
-    const timer = window.setInterval(() => {
-      setPipelineStepIdx((prev) => (prev < PIPELINE_STEPS.length - 1 ? prev + 1 : prev));
-    }, 320);
-    return () => window.clearInterval(timer);
-  }, [runningPipeline]);
+  const openEditMetaModal = () => {
+    if (!meeting) return;
+    setMetaForm({
+      title: meeting.title || '',
+      scene_type: meeting.scene_type || 'meeting',
+      language: meeting.language || 'zh',
+      target_language: meeting.target_language || 'en',
+      organization_id: meeting.organization_id ? String(meeting.organization_id) : '',
+      room_id: meeting.room_id ? String(meeting.room_id) : '',
+      template_id: meeting.template_id ? String(meeting.template_id) : '',
+      host_id: meeting.host_id ? String(meeting.host_id) : '',
+      scheduled_start: formatApiDateTimeInput(meeting.scheduled_start),
+    });
+    setAddParticipantId('');
+    setAddParticipantRole('attendee');
+    setEditMetaOpen(true);
+  };
+
+  const handleSaveMeta = async () => {
+    if (!meeting) return;
+    if (!metaForm.title.trim()) {
+      notify('会议标题不能为空', 'error');
+      return;
+    }
+    setSavingMeta(true);
+    try {
+      const updated = await api.updateMeeting(meeting.id, {
+        title: metaForm.title.trim(),
+        scene_type: metaForm.scene_type,
+        language: metaForm.language,
+        target_language: metaForm.target_language,
+        organization_id: metaForm.organization_id ? Number(metaForm.organization_id) : null,
+        room_id: metaForm.room_id ? Number(metaForm.room_id) : null,
+        template_id: metaForm.template_id ? Number(metaForm.template_id) : null,
+        host_id: metaForm.host_id ? Number(metaForm.host_id) : null,
+        scheduled_start: metaForm.scheduled_start
+          ? new Date(metaForm.scheduled_start).toISOString()
+          : null,
+      });
+      if (!mounted.current) return;
+      const refreshed = await api.getMeeting(meeting.id);
+      if (!mounted.current) return;
+      setMeeting(refreshed);
+      onMeetingLoaded?.(refreshed);
+      setEditMetaOpen(false);
+      notify(`会议「${updated.title}」信息已更新`, 'success');
+    } catch (err) {
+      notify(`更新会议信息失败：${(err as Error).message}`, 'error');
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleAddParticipant = async () => {
+    if (!meeting || !addParticipantId) return;
+    try {
+      await api.addMeetingParticipant(meeting.id, Number(addParticipantId), addParticipantRole);
+      const refreshed = await api.getMeeting(meeting.id);
+      if (!mounted.current) return;
+      setMeeting(refreshed);
+      onMeetingLoaded?.(refreshed);
+      setAddParticipantId('');
+      notify('已添加参会人员', 'success');
+    } catch (err) {
+      notify(`添加参会人失败：${(err as Error).message}`, 'error');
+    }
+  };
+
+  const handleRemoveParticipant = async (participantId: number) => {
+    if (!meeting) return;
+    try {
+      await api.removeMeetingParticipant(meeting.id, participantId);
+      const refreshed = await api.getMeeting(meeting.id);
+      if (!mounted.current) return;
+      setMeeting(refreshed);
+      onMeetingLoaded?.(refreshed);
+      notify('已移除参会人员', 'info');
+    } catch (err) {
+      notify(`移除参会人失败：${(err as Error).message}`, 'error');
+    }
+  };
 
   const handleRunFullAgent = async () => {
     if (audioBusy.current) {
@@ -348,14 +457,30 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
     }
     setRunningPipeline(true);
     setPipelineStepIdx(0);
+    setPipelineStepSummary('正在连接纪要 Agent 编排引擎...');
     try {
-      const res = await api.generateMinutes(meetingId, {
-        template_id: meeting?.template_id ?? undefined,
-        expected_version: minutes?.current_version ?? 0,
-      });
+      const res = await api.generateMinutes(
+        meetingId,
+        {
+          template_id: meeting?.template_id ?? undefined,
+          expected_version: minutes?.current_version ?? 0,
+        },
+        (stepIdx, trace) => {
+          if (!mounted.current) return;
+          setPipelineStepIdx(trace.status === 'completed' ? stepIdx + 1 : stepIdx);
+          if (trace.summary) setPipelineStepSummary(trace.summary);
+          if (trace.status === 'completed') {
+            setLiveTraces((prev) => {
+              const filtered = prev.filter((item) => item.tool !== trace.tool);
+              return [...filtered, trace];
+            });
+          }
+        }
+      );
       if (!mounted.current) return;
       discardOnSuccess?.();
       setPipelineStepIdx(PIPELINE_STEPS.length);
+      setPipelineStepSummary('');
       setLiveTraces(res.tool_traces ?? []);
       setRagCitations(res.rag_citations ?? []);
       await refreshAfterWrite(res.minutes, true);
@@ -526,6 +651,16 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           {/* Primary Actions */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
+              type="button"
+              onClick={openEditMetaModal}
+              className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+              title="编辑会议元信息与管理参会人员"
+            >
+              <Settings2 className="w-3.5 h-3.5 text-slate-500" />
+              会议信息与参会人
+            </button>
+
+            <button
               onClick={() => void handleRunFullAgent()}
               disabled={minutesWriteBlocked}
               className="h-9 px-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-60"
@@ -564,42 +699,47 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           </div>
         </div>
 
-        {/* Visual Step-by-Step Pipeline Progress Bar */}
+        {/* Real SSE Step-by-Step Pipeline Progress Bar */}
         {runningPipeline && (
-          <div className="max-w-[1440px] mx-auto mt-3 px-4 py-2.5 rounded-xl bg-indigo-50/80 border border-indigo-200/80 flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-indigo-800 flex items-center gap-1.5 shrink-0">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
-              纪要 Agent 编排执行中
+          <div className="max-w-[1440px] mx-auto mt-3 px-4 py-2.5 rounded-xl bg-indigo-50/80 border border-indigo-200/80 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-indigo-800 flex items-center gap-1.5 shrink-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                纪要 Agent 编排执行中（实时 SSE 进度）
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                {PIPELINE_STEPS.map((step, i) => {
+                  const done = i < pipelineStepIdx;
+                  const current = i === pipelineStepIdx;
+                  return (
+                    <React.Fragment key={step}>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium transition-all ${
+                          done
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : current
+                              ? 'bg-indigo-600 text-white shadow-sm'
+                              : 'bg-white text-slate-400 border border-slate-200'
+                        }`}
+                      >
+                        {done ? (
+                          <CheckCircle2 className="w-3 h-3" />
+                        ) : current ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <span className="w-1.5 h-1.5 rounded-full bg-slate-300" />
+                        )}
+                        {step}
+                      </span>
+                      {i < PIPELINE_STEPS.length - 1 && <span className="text-indigo-300">→</span>}
+                    </React.Fragment>
+                  );
+                })}
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              {PIPELINE_STEPS.map((step, i) => {
-                const done = i < pipelineStepIdx;
-                const current = i === pipelineStepIdx;
-                return (
-                  <React.Fragment key={step}>
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium transition-all ${
-                        done
-                          ? 'bg-emerald-100 text-emerald-700'
-                          : current
-                            ? 'bg-indigo-600 text-white shadow-sm'
-                            : 'bg-white text-slate-400 border border-slate-200'
-                      }`}
-                    >
-                      {done ? (
-                        <CheckCircle2 className="w-3 h-3" />
-                      ) : current ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <span className="w-1.5 h-1.5 rounded-full bg-slate-300" />
-                      )}
-                      {step}
-                    </span>
-                    {i < PIPELINE_STEPS.length - 1 && <span className="text-indigo-300">→</span>}
-                  </React.Fragment>
-                );
-              })}
-            </div>
+            {pipelineStepSummary && (
+              <div className="text-[11px] text-indigo-700/90 truncate">{pipelineStepSummary}</div>
+            )}
           </div>
         )}
 
@@ -664,6 +804,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
             <TranscriptPanel
               meetingId={meeting.id}
               segments={segments}
+              participants={allParticipants}
               hasAudio={hasAudio}
               onSeekAudio={handleSeekAudio}
               onRefresh={loadTranscripts}
@@ -725,7 +866,230 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
         onClose={() => setEmailModalOpen(false)}
         meetingId={meeting.id}
         meetingTitle={meeting.title}
+        participants={allParticipants}
       />
+
+      {/* In-Workbench Meeting Info & Participants Modal */}
+      <Modal
+        open={editMetaOpen}
+        onClose={() => setEditMetaOpen(false)}
+        size="lg"
+        title="编辑会议信息与参会人员"
+        subtitle="在工作台内实时维护会议基础属性、语言方向、纪要模板及本场参会名单"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setEditMetaOpen(false)}
+              className="h-9 px-4 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-600 hover:bg-slate-50"
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSaveMeta()}
+              disabled={savingMeta}
+              className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {savingMeta && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              保存会议设置
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4 text-xs">
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">会议标题 *</label>
+            <input
+              type="text"
+              value={metaForm.title}
+              onChange={(e) => setMetaForm({ ...metaForm, title: e.target.value })}
+              className="w-full h-9 px-3 rounded-lg border border-slate-200"
+            />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">场景类型</label>
+              <select
+                value={metaForm.scene_type}
+                onChange={(e) => setMetaForm({ ...metaForm, scene_type: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="meeting">项目会议</option>
+                <option value="classroom">高校课堂</option>
+                <option value="interview">客户访谈</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">源语言</label>
+              <select
+                value={metaForm.language}
+                onChange={(e) => setMetaForm({ ...metaForm, language: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="zh">中文 (ZH)</option>
+                <option value="en">English (EN)</option>
+                <option value="ja">日本語 (JA)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">目标翻译语言</label>
+              <select
+                value={metaForm.target_language}
+                onChange={(e) => setMetaForm({ ...metaForm, target_language: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="en">English (EN)</option>
+                <option value="zh">中文 (ZH)</option>
+                <option value="ja">日本語 (JA)</option>
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">所属组织</label>
+              <select
+                value={metaForm.organization_id}
+                onChange={(e) => setMetaForm({ ...metaForm, organization_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">不限组织</option>
+                {orgs.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.name} ({o.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">会议室</label>
+              <select
+                value={metaForm.room_id}
+                onChange={(e) => setMetaForm({ ...metaForm, room_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">线上会议 / 未分配</option>
+                {rooms.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} · {r.location || `${r.capacity}人`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">主持人</label>
+              <select
+                value={metaForm.host_id}
+                onChange={(e) => setMetaForm({ ...metaForm, host_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">未指定</option>
+                {allParticipants.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">纪要模板</label>
+              <select
+                value={metaForm.template_id}
+                onChange={(e) => setMetaForm({ ...metaForm, template_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">自动匹配默认模板</option>
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">开始时间</label>
+              <input
+                type="datetime-local"
+                value={metaForm.scheduled_start}
+                onChange={(e) => setMetaForm({ ...metaForm, scheduled_start: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              />
+            </div>
+          </div>
+
+          {/* Live Participant Link Management */}
+          <div className="pt-3 border-t border-slate-100 space-y-2.5">
+            <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-indigo-600" />
+              本场参会人员（{(meeting.participants || []).length} 人）
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {(meeting.participants || []).length === 0 ? (
+                <span className="text-slate-400">尚未关联参会人员</span>
+              ) : (
+                (meeting.participants || []).map((link) => {
+                  const pid = link.participant_id ?? link.participant?.id ?? link.id;
+                  const pname = link.participant?.name || link.name || `参会人 #${pid}`;
+                  return (
+                    <span
+                      key={pid}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-medium"
+                    >
+                      <span>{pname}</span>
+                      <span className="text-[10px] text-indigo-500">
+                        ({link.attendance_role === 'host' ? '主持人' : link.attendance_role === 'presenter' ? '主讲人' : '参会人'})
+                      </span>
+                      {pid != null && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveParticipant(pid)}
+                          className="text-indigo-400 hover:text-rose-600"
+                          title="移除参会人"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={addParticipantId}
+                onChange={(e) => setAddParticipantId(e.target.value)}
+                className="flex-1 min-w-[180px] h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+              >
+                <option value="">选择要加入的参会人...</option>
+                {allParticipants.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} {p.role_title ? `· ${p.role_title}` : ''}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={addParticipantRole}
+                onChange={(e) => setAddParticipantRole(e.target.value)}
+                className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+              >
+                <option value="attendee">参会人</option>
+                <option value="presenter">主讲人</option>
+                <option value="host">主持人</option>
+              </select>
+              <button
+                type="button"
+                disabled={!addParticipantId}
+                onClick={() => void handleAddParticipant()}
+                className="h-8 px-3 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-medium inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                <UserPlus className="w-3.5 h-3.5" /> 加入本会
+              </button>
+            </div>
+          </div>
+        </div>
+      </Modal>
 
       {/* Voice QA Slide-over Drawer */}
       <VoiceQADrawer
@@ -733,6 +1097,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
         onClose={() => setQaDrawerOpen(false)}
         meetingId={meeting.id}
         meetingTitle={meeting.title}
+        meetingLanguage={meeting.language}
       />
 
       {/* Immersive Live Caption Theater Modal */}

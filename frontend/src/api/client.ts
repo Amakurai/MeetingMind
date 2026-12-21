@@ -2,6 +2,7 @@ import type {
   ActionItem,
   AdminAnalytics,
   AgentRunLog,
+  AudioSnippetResult,
   AudioUploadResult,
   DashboardStats,
   EmailDraft,
@@ -10,6 +11,7 @@ import type {
   HealthInfo,
   KnowledgeDocument,
   KnowledgeStats,
+  LiveAudioChunkResult,
   Meeting,
   MeetingRoom,
   MeetingTemplate,
@@ -20,6 +22,7 @@ import type {
   Participant,
   QACitation,
   RagSearchResponse,
+  RoomConflictCheckResult,
   SqlExample,
   SqlResultData,
   SystemSettings,
@@ -127,11 +130,16 @@ function readSettings(raw: SystemSettings): SystemSettings {
     llm_base_url: raw.llm_base_url,
     llm_model: raw.llm_model,
     has_llm_api_key: raw.has_llm_api_key,
+    embedding_base_url: raw.embedding_base_url,
+    embedding_model: raw.embedding_model,
+    has_embedding_api_key: raw.has_embedding_api_key,
     asr_mode,
     asr_base_url: raw.asr_base_url,
     asr_model: raw.asr_model,
     has_asr_api_key: raw.has_asr_api_key,
     has_offline_model: raw.has_offline_model,
+    default_language: raw.default_language,
+    default_target_language: raw.default_target_language,
   };
 }
 
@@ -204,6 +212,14 @@ export const api = {
   async deleteRoom(id: number): Promise<void> {
     await request(`/admin/rooms/${id}`, { method: 'DELETE' });
   },
+  async checkRoomConflict(params: {
+    room_id: number;
+    scheduled_start: string;
+    duration_min?: number;
+    exclude_meeting_id?: number;
+  }): Promise<RoomConflictCheckResult> {
+    return request(`/admin/rooms/check-conflict${qs(params)}`);
+  },
 
   // Participants
   async listParticipants(params?: { organization_id?: number; q?: string }): Promise<Participant[]> {
@@ -231,14 +247,32 @@ export const api = {
   async getMeeting(id: number): Promise<Meeting> {
     return request(`/meetings/${id}`);
   },
-  async createMeeting(data: Partial<Meeting> & { participant_ids?: number[] }): Promise<Meeting> {
+  async createMeeting(
+    data: Partial<Meeting> & { participant_ids?: number[]; force_schedule?: boolean }
+  ): Promise<Meeting> {
     return request('/meetings', { method: 'POST', body: JSON.stringify(data) });
   },
-  async updateMeeting(id: number, data: Partial<Meeting> & { participant_ids?: number[] }): Promise<Meeting> {
+  async updateMeeting(
+    id: number,
+    data: Partial<Meeting> & { participant_ids?: number[]; force_schedule?: boolean }
+  ): Promise<Meeting> {
     return request(`/meetings/${id}`, { method: 'PUT', body: JSON.stringify(data) });
   },
   async deleteMeeting(id: number): Promise<void> {
     await request(`/meetings/${id}`, { method: 'DELETE' });
+  },
+  async addMeetingParticipant(
+    meetingId: number,
+    participant_id: number,
+    attendance_role = 'attendee'
+  ): Promise<Meeting> {
+    return request(`/meetings/${meetingId}/participants`, {
+      method: 'POST',
+      body: JSON.stringify({ participant_id, attendance_role }),
+    });
+  },
+  async removeMeetingParticipant(meetingId: number, participantId: number): Promise<void> {
+    await request(`/meetings/${meetingId}/participants/${participantId}`, { method: 'DELETE' });
   },
 
   // Admin Minutes & Action Items & Settings
@@ -250,6 +284,15 @@ export const api = {
   },
   async deleteAdminMinutes(id: number): Promise<void> {
     await request(`/admin/minutes/${id}`, { method: 'DELETE' });
+  },
+  async listAdminAgentRuns(params?: {
+    task_type?: string;
+    status?: string;
+    meeting_id?: number;
+    q?: string;
+    limit?: number;
+  }): Promise<AgentRunLog[]> {
+    return unwrapList<AgentRunLog>(await request(`/admin/agent-runs${qs(params || {})}`));
   },
 
   async listActionItems(params?: {
@@ -343,6 +386,41 @@ export const api = {
     return request(`/meetings/${meetingId}/transcripts/retranscribe?replace_existing=${replace}`, {
       method: 'POST', body: fd,
     });
+  },
+  async uploadLiveAudioChunk(
+    meetingId: number,
+    file: Blob,
+    opts?: { speaker_name?: string; language?: string; auto_translate?: boolean; offset_sec?: number }
+  ): Promise<LiveAudioChunkResult> {
+    const fd = new FormData();
+    const ext = file.type.includes('webm') ? 'webm' : 'wav';
+    fd.append('file', file, `live_chunk_${Date.now()}.${ext}`);
+    if (opts?.speaker_name) fd.append('speaker_name', opts.speaker_name);
+    if (opts?.language) fd.append('language', opts.language);
+    if (opts?.auto_translate !== undefined) fd.append('auto_translate', String(opts.auto_translate));
+    if (opts?.offset_sec !== undefined) fd.append('offset_sec', String(opts.offset_sec));
+    return request(`/meetings/${meetingId}/transcripts/live-chunk`, { method: 'POST', body: fd });
+  },
+  async transcribeAudioSnippet(file: Blob, language = 'zh'): Promise<AudioSnippetResult> {
+    const fd = new FormData();
+    const ext = file.type.includes('webm') ? 'webm' : 'wav';
+    fd.append('file', file, `voice_question_${Date.now()}.${ext}`);
+    fd.append('language', language);
+    return request('/asr/transcribe-snippet', { method: 'POST', body: fd });
+  },
+  async batchReplaceSpeaker(
+    meetingId: number,
+    payload: { from_speaker?: string; to_speaker: string; participant_id?: number | null; segment_ids?: number[] }
+  ): Promise<{ updated_count: number; segments: TranscriptSegment[] }> {
+    return request(`/meetings/${meetingId}/transcripts/batch-speaker`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  async mergeTranscriptNext(meetingId: number, segId: number): Promise<TranscriptSegment[]> {
+    return unwrapList<TranscriptSegment>(
+      await request(`/meetings/${meetingId}/transcripts/${segId}/merge-next`, { method: 'POST' })
+    );
   },
   async pushRealtimeTranscript(
     meetingId: number,
@@ -484,9 +562,17 @@ export const api = {
 
   // Agent Workflows, Export, Connectivity & SQL Examples
   async testConnection(payload?: {
+    target?: 'llm' | 'embedding' | 'asr';
     llm_base_url?: string;
     llm_api_key?: string;
     llm_model?: string;
+    embedding_base_url?: string;
+    embedding_api_key?: string;
+    embedding_model?: string;
+    asr_mode?: string;
+    asr_base_url?: string;
+    asr_api_key?: string;
+    asr_model?: string;
   }): Promise<TestConnectionResult> {
     return request('/agent/test-connection', {
       method: 'POST',
@@ -546,7 +632,8 @@ export const api = {
 
   async generateMinutes(
     meetingId: number,
-    payload?: { template_id?: number | null; language?: string; custom_instructions?: string; expected_version?: number }
+    payload?: { template_id?: number | null; language?: string; custom_instructions?: string; expected_version?: number },
+    onProgress?: (stepIndex: number, trace: ToolTrace) => void
   ): Promise<{
     minutes: MinutesDocument;
     action_items?: ActionItem[];
@@ -555,6 +642,94 @@ export const api = {
     terminology_diffs?: TerminologyDiff[];
     run_log?: AgentRunLog;
   }> {
+    if (onProgress) {
+      const res = await fetch(`${API_BASE}/agent/meetings/${meetingId}/generate-minutes/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify(payload || {}),
+      });
+      if (!res.ok) {
+        let msg = `纪要生成失败 (${res.status})`;
+        try {
+          const errData = await res.json();
+          if (typeof errData?.detail === 'string') msg = errData.detail;
+        } catch {
+          // ignore
+        }
+        throw new ApiError(res.status, msg);
+      }
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const raw = (await res.json()) as Record<string, unknown>;
+        return (raw.minutes ? raw : { minutes: raw }) as {
+          minutes: MinutesDocument;
+          action_items?: ActionItem[];
+          tool_traces?: ToolTrace[];
+          rag_citations?: QACitation[];
+          terminology_diffs?: TerminologyDiff[];
+          run_log?: AgentRunLog;
+        };
+      }
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('当前浏览器不支持 SSE 流读取');
+      }
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let finalResult: Record<string, unknown> | null = null;
+      let streamError: ApiError | null = null;
+
+      const handleBlock = (block: string) => {
+        if (!block.trim()) return;
+        let evtName = 'message';
+        const dataLines: string[] = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) evtName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (!dataLines.length) return;
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (evtName === 'step') {
+          const stepIdx = Number(parsed.step_index ?? 0);
+          const trace = (parsed.trace ?? {}) as ToolTrace;
+          onProgress(stepIdx, trace);
+        } else if (evtName === 'result') {
+          finalResult = parsed;
+        } else if (evtName === 'error') {
+          const code = Number(parsed.status_code ?? 500);
+          const detail = String(parsed.detail ?? parsed.message ?? '纪要生成失败');
+          streamError = new ApiError(code, detail, parsed);
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() || '';
+        blocks.forEach(handleBlock);
+      }
+      if (buffer.trim()) handleBlock(buffer);
+      if (streamError) throw streamError;
+      if (!finalResult) {
+        throw new Error('未收到纪要生成结果，请重试');
+      }
+      return finalResult as unknown as {
+        minutes: MinutesDocument;
+        action_items?: ActionItem[];
+        tool_traces?: ToolTrace[];
+        rag_citations?: QACitation[];
+        terminology_diffs?: TerminologyDiff[];
+        run_log?: AgentRunLog;
+      };
+    }
+
     const raw = await request<Record<string, unknown>>(
       `/agent/meetings/${meetingId}/generate-minutes`,
       {
@@ -577,6 +752,9 @@ export const api = {
       tool_traces: raw.tool_traces as ToolTrace[] | undefined,
     };
   },
+  async archiveMinutesToKnowledge(meetingId: number): Promise<KnowledgeDocument> {
+    return request(`/agent/meetings/${meetingId}/minutes/archive-to-knowledge`, { method: 'POST' });
+  },
 
   async getMeetingMinutes(meetingId: number): Promise<MinutesDocument | null> {
     try {
@@ -598,6 +776,7 @@ export const api = {
       decisions_json?: unknown;
       risks_json?: unknown;
       markdown_content?: string;
+      translated_markdown?: string | null;
       status?: string;
       change_note?: string;
       created_by?: string;
@@ -657,7 +836,7 @@ export const api = {
 
   async generateEmailDraft(
     meetingId: number,
-    payload?: { language?: string; extra_note?: string }
+    payload?: { language?: string; recipients?: string; custom_note?: string; extra_note?: string }
   ): Promise<EmailDraft> {
     return request(`/agent/meetings/${meetingId}/email-draft`, {
       method: 'POST',
@@ -667,6 +846,25 @@ export const api = {
 
   async listEmailDrafts(meetingId: number): Promise<EmailDraft[]> {
     return unwrapList<EmailDraft>(await request(`/agent/meetings/${meetingId}/email-drafts`));
+  },
+
+  async updateEmailDraft(
+    meetingId: number,
+    draftId: number,
+    payload: { subject?: string; recipients?: string; body_markdown?: string; language?: string; status?: string }
+  ): Promise<EmailDraft> {
+    return request(`/agent/meetings/${meetingId}/email-drafts/${draftId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteEmailDraft(meetingId: number, draftId: number): Promise<void> {
+    await request(`/agent/meetings/${meetingId}/email-drafts/${draftId}`, { method: 'DELETE' });
+  },
+
+  getEmailDraftEmlUrl(meetingId: number, draftId: number): string {
+    return `${API_BASE}/agent/meetings/${meetingId}/email-drafts/${draftId}/export-eml`;
   },
 
   async listAgentRuns(meetingId: number): Promise<AgentRunLog[]> {

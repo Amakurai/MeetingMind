@@ -14,17 +14,21 @@ import {
   FileText,
   BarChart3,
   Play,
+  Users,
+  GitMerge,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { TerminologyDiff, TranscriptSegment, TranscriptStats } from '../types';
+import type { Participant, TerminologyDiff, TranscriptSegment, TranscriptStats } from '../types';
 import { formatSeconds, getSpeakerColor } from '../utils/format';
 import { downloadFromUrl } from '../utils/desktop';
+import { Modal } from './Modal';
 import { useToast } from './Toast';
 import { useConfirm } from './ConfirmDialog';
 
 interface TranscriptPanelProps {
   meetingId: number;
   segments: TranscriptSegment[];
+  participants?: Participant[];
   hasAudio?: boolean;
   onSeekAudio?: (seconds: number) => void;
   onRefresh: () => Promise<void>;
@@ -34,6 +38,7 @@ const SOURCE_LABELS: Record<string, string> = {
   audio: '录音转写',
   asr: 'ASR 转写',
   whisper: 'Whisper',
+  live_mic: '实时同传收音',
   local_asr: '旧版模拟台词 · 请核对',
   realtime: '实时输入',
   websocket: 'WS 实时',
@@ -48,6 +53,7 @@ const SOURCE_LABELS: Record<string, string> = {
 export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   meetingId,
   segments,
+  participants = [],
   hasAudio = false,
   onSeekAudio,
   onRefresh,
@@ -66,9 +72,18 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editSpeaker, setEditSpeaker] = useState('');
+  const [editStartTime, setEditStartTime] = useState('');
+  const [editEndTime, setEditEndTime] = useState('');
   const [editText, setEditText] = useState('');
   const [editCleaned, setEditCleaned] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+
+  // Batch speaker reassignment modal
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchFromSpeaker, setBatchFromSpeaker] = useState('');
+  const [batchToSpeaker, setBatchToSpeaker] = useState('');
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [mergingId, setMergingId] = useState<number | null>(null);
 
   const statsSignature = useMemo(
     () =>
@@ -152,6 +167,8 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const startEdit = (seg: TranscriptSegment) => {
     setEditingId(seg.id);
     setEditSpeaker(seg.speaker_name);
+    setEditStartTime(String(seg.start_time));
+    setEditEndTime(String(seg.end_time));
     setEditText(seg.text);
     setEditCleaned(seg.cleaned_text || '');
   };
@@ -172,20 +189,75 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
         if (!ok) return;
         cleaned = null;
       }
-      const updated = await api.updateTranscript(meetingId, seg.id, {
+      const payload: Partial<TranscriptSegment> = {
         speaker_name: editSpeaker.trim() || seg.speaker_name,
         text,
         cleaned_text: cleaned,
-      });
+      };
+      const parsedStart = Number(editStartTime);
+      const parsedEnd = Number(editEndTime);
+      if (Number.isFinite(parsedStart) && parsedStart >= 0 && parsedStart !== seg.start_time) {
+        payload.start_time = parsedStart;
+      }
+      if (Number.isFinite(parsedEnd) && parsedEnd >= 0 && parsedEnd !== seg.end_time) {
+        payload.end_time = parsedEnd;
+      }
+      const updated = await api.updateTranscript(meetingId, seg.id, payload);
       setEditingId(null);
       await onRefresh();
-      notify(seg.translated_text && !updated.translated_text
-        ? '转写已更新，旧译文已清除。请到「双语翻译与同传」重新翻译。'
-        : '转写片段已更新', 'success');
+      notify(
+        seg.translated_text && !updated.translated_text
+          ? '转写已更新，旧译文已清除。请到「双语翻译与同传」重新翻译。'
+          : '转写片段已更新',
+        'success'
+      );
     } catch (err) {
       notify(`保存失败：${(err as Error).message}`, 'error');
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const openBatchSpeakerModal = () => {
+    const defaultFrom = speakers.includes('未标注') ? '未标注' : speakers[0] || '';
+    setBatchFromSpeaker(defaultFrom);
+    setBatchToSpeaker(participants[0]?.name || '');
+    setBatchModalOpen(true);
+  };
+
+  const handleBatchReplaceSpeaker = async () => {
+    if (!batchFromSpeaker.trim() || !batchToSpeaker.trim()) {
+      notify('请选择原说话人并填写目标说话人', 'error');
+      return;
+    }
+    setBatchSubmitting(true);
+    try {
+      const matchedParticipant = participants.find((p) => p.name === batchToSpeaker.trim());
+      const res = await api.batchReplaceSpeaker(meetingId, {
+        from_speaker: batchFromSpeaker.trim(),
+        to_speaker: batchToSpeaker.trim(),
+        participant_id: matchedParticipant?.id ?? null,
+      });
+      setBatchModalOpen(false);
+      await onRefresh();
+      notify(`已批量更新 ${res.updated_count} 条转写的说话人归属`, 'success');
+    } catch (err) {
+      notify(`批量替换说话人失败：${(err as Error).message}`, 'error');
+    } finally {
+      setBatchSubmitting(false);
+    }
+  };
+
+  const handleMergeNext = async (seg: TranscriptSegment) => {
+    setMergingId(seg.id);
+    try {
+      await api.mergeTranscriptNext(meetingId, seg.id);
+      await onRefresh();
+      notify(`已将 #${seg.seq_no} 与下一条转写片段合并`, 'success');
+    } catch (err) {
+      notify(`合并片段失败：${(err as Error).message}`, 'error');
+    } finally {
+      setMergingId(null);
     }
   };
 
@@ -352,6 +424,16 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <button
+              type="button"
+              onClick={openBatchSpeakerModal}
+              disabled={segments.length === 0}
+              className="h-8 px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+            >
+              <Users className="w-3.5 h-3.5 text-slate-500" />
+              批量替换说话人
+            </button>
+
+            <button
               onClick={handleOrganize}
               disabled={organizing || segments.length === 0}
               className="h-8 px-3 rounded-lg bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
@@ -444,10 +526,10 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             <div className="py-16 text-center text-slate-400">
               <FileText className="w-9 h-9 mx-auto mb-2 text-slate-300" />
               <p className="text-sm font-medium text-slate-600">暂无匹配的转写片段</p>
-              <p className="text-xs mt-1">可上传会议录音、批量导入文本稿，或点击“一键模拟实时同传流”</p>
+              <p className="text-xs mt-1">可上传会议录音、开启准实时同传收音，或批量导入带时间戳的文本稿</p>
             </div>
           ) : (
-            filtered.map((seg) => {
+            filtered.map((seg, segIndex) => {
               const spColor = getSpeakerColor(seg.speaker_name || '未知');
               const isEditing = editingId === seg.id;
               const hasDiff = Boolean(seg.cleaned_text && seg.cleaned_text.trim() !== seg.text.trim());
@@ -516,14 +598,44 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 
                       {isEditing ? (
                         <div className="space-y-2 mt-2 bg-slate-50 p-3 rounded-xl border border-indigo-200">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <label className="text-xs text-slate-500 w-14 shrink-0">说话人</label>
                             <input
                               type="text"
+                              list={`speaker-options-${meetingId}`}
                               value={editSpeaker}
                               onChange={(e) => setEditSpeaker(e.target.value)}
-                              className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-xs flex-1"
+                              className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-xs flex-1 min-w-[120px]"
                             />
+                            <datalist id={`speaker-options-${meetingId}`}>
+                              {Array.from(
+                                new Set([...participants.map((p) => p.name), ...speakers])
+                              ).map((name) => (
+                                <option key={name} value={name} />
+                              ))}
+                            </datalist>
+                            <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                              <span>时间(秒)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                aria-label="开始秒数"
+                                value={editStartTime}
+                                onChange={(e) => setEditStartTime(e.target.value)}
+                                className="h-8 w-20 px-2 rounded-lg border border-slate-200 bg-white font-mono text-xs"
+                              />
+                              <span>-</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                aria-label="结束秒数"
+                                value={editEndTime}
+                                onChange={(e) => setEditEndTime(e.target.value)}
+                                className="h-8 w-20 px-2 rounded-lg border border-slate-200 bg-white font-mono text-xs"
+                              />
+                            </div>
                           </div>
                           <div className="flex items-start gap-2">
                             <label className="text-xs text-slate-500 w-14 shrink-0 pt-1.5">原转写</label>
@@ -597,6 +709,21 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
+                        {segIndex < filtered.length - 1 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMergeNext(seg)}
+                            disabled={mergingId === seg.id}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-violet-600 hover:bg-violet-50 disabled:opacity-50"
+                            title="与下一条片段合并"
+                          >
+                            {mergingId === seg.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <GitMerge className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
                         <button
                           onClick={() => void handleDelete(seg)}
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
@@ -613,6 +740,74 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Batch Speaker Reassignment Modal */}
+      <Modal
+        open={batchModalOpen}
+        onClose={() => setBatchModalOpen(false)}
+        size="sm"
+        title="批量替换说话人"
+        subtitle="将 Whisper 识别出的未标注或误识别说话人一键归属到标准参会人"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setBatchModalOpen(false)}
+              className="h-9 px-3.5 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-600 hover:bg-slate-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleBatchReplaceSpeaker()}
+              disabled={batchSubmitting || !batchFromSpeaker.trim() || !batchToSpeaker.trim()}
+              className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {batchSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              确认批量替换
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div>
+            <label htmlFor="batch-from-speaker" className="block font-medium text-slate-700 mb-1">
+              原说话人名称
+            </label>
+            <select
+              id="batch-from-speaker"
+              value={batchFromSpeaker}
+              onChange={(e) => setBatchFromSpeaker(e.target.value)}
+              className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+            >
+              {speakers.map((sp) => (
+                <option key={sp} value={sp}>
+                  {sp} ({segments.filter((s) => s.speaker_name === sp).length} 条)
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="batch-to-speaker" className="block font-medium text-slate-700 mb-1">
+              替换为目标说话人
+            </label>
+            <input
+              id="batch-to-speaker"
+              type="text"
+              list={`batch-speaker-list-${meetingId}`}
+              value={batchToSpeaker}
+              onChange={(e) => setBatchToSpeaker(e.target.value)}
+              placeholder="选择参会人或直接输入姓名"
+              className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+            />
+            <datalist id={`batch-speaker-list-${meetingId}`}>
+              {participants.map((p) => (
+                <option key={p.id} value={p.name} />
+              ))}
+            </datalist>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

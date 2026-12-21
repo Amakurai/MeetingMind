@@ -21,6 +21,7 @@ import {
   Layers,
   Hash,
   Check,
+  Archive,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -30,6 +31,7 @@ import type {
   KnowledgeStats,
   Meeting,
   MeetingTemplate,
+  MinutesDocument,
   Organization,
   RagSearchResult,
 } from '../types';
@@ -65,6 +67,8 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
   const [templates, setTemplates] = useState<MeetingTemplate[]>([]);
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
+  const [publishedMinutes, setPublishedMinutes] = useState<MinutesDocument[]>([]);
+  const [archivingMeetingId, setArchivingMeetingId] = useState<number | null>(null);
   const [stats, setStats] = useState<KnowledgeStats | null>(null);
 
   // RAG Hybrid Search Debugger
@@ -128,12 +132,13 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [dList, gList, tList, oList, mList, st] = await Promise.all([
+      const [dList, gList, tList, oList, mList, pubMins, st] = await Promise.all([
         api.listKnowledgeDocs().catch(() => []),
         api.listGlossary().catch(() => []),
         api.listTemplates().catch(() => []),
         api.listOrganizations().catch(() => []),
         api.listMeetings().catch(() => []),
+        api.listAdminMinutes({ status: 'published' }).catch(() => []),
         api.getKnowledgeStats().catch(() => null),
       ]);
       setDocs(dList);
@@ -141,6 +146,7 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
       setTemplates(tList);
       setOrgs(oList);
       setMeetings(mList);
+      setPublishedMinutes(pubMins);
       if (mList.length > 0 && !miningMeetingId) {
         setMiningMeetingId(String(mList[0].id));
       }
@@ -499,6 +505,42 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
       ),
     [docs, filterText]
   );
+
+  const archivedMeetingIds = useMemo(
+    () =>
+      new Set(
+        docs
+          .filter((d) => d.category === 'historical_minutes' && d.meeting_id)
+          .map((d) => d.meeting_id!)
+      ),
+    [docs]
+  );
+
+  const unarchivedPublishedMinutes = useMemo(
+    () =>
+      publishedMinutes.filter(
+        (m) =>
+          !archivedMeetingIds.has(m.meeting_id) &&
+          (!filterText.trim() ||
+            m.title.toLowerCase().includes(filterText.toLowerCase()) ||
+            (m.summary || '').toLowerCase().includes(filterText.toLowerCase()) ||
+            (m.markdown_content || '').toLowerCase().includes(filterText.toLowerCase()))
+      ),
+    [publishedMinutes, archivedMeetingIds, filterText]
+  );
+
+  const handleArchivePublishedMinutes = async (meetingId: number) => {
+    setArchivingMeetingId(meetingId);
+    try {
+      await api.archiveMinutesToKnowledge(meetingId);
+      notify('已将该会议纪要固化为知识库文档', 'success');
+      await loadAll();
+    } catch (err) {
+      notify(`固化失败：${(err as Error).message}`, 'error');
+    } finally {
+      setArchivingMeetingId(null);
+    }
+  };
 
   const filteredGlossary = useMemo(
     () =>
@@ -931,7 +973,12 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
           <div className="flex items-center gap-1 overflow-x-auto">
             {[
               { id: 'project_doc' as KnowledgeTab, label: '项目资料', count: projectDocs.length, icon: FileText },
-              { id: 'historical_minutes' as KnowledgeTab, label: '历史纪要', count: historicalDocs.length, icon: History },
+              {
+                id: 'historical_minutes' as KnowledgeTab,
+                label: '历史纪要',
+                count: historicalDocs.length + unarchivedPublishedMinutes.length,
+                icon: History,
+              },
               { id: 'glossary' as KnowledgeTab, label: '专业术语表', count: glossary.length, icon: Tag },
               { id: 'templates' as KnowledgeTab, label: '会议模板', count: templates.length, icon: LayoutTemplate },
             ].map((t) => {
@@ -1029,67 +1076,119 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
           </div>
         ) : activeTab === 'project_doc' || activeTab === 'historical_minutes' ? (
           <div className="divide-y divide-slate-100">
-            {(activeTab === 'project_doc' ? projectDocs : historicalDocs).length === 0 ? (
+            {(activeTab === 'project_doc'
+              ? projectDocs.length === 0
+              : historicalDocs.length === 0 && unarchivedPublishedMinutes.length === 0) ? (
               <div className="py-14 text-center text-slate-400 text-xs">
                 <BookOpen className="w-8 h-8 mx-auto mb-2 text-slate-300" />
                 暂无该分类文档，点击右上角新增或上传文件入库
               </div>
             ) : (
-              (activeTab === 'project_doc' ? projectDocs : historicalDocs).map((doc) => (
-                <div key={doc.id} className="p-4 hover:bg-slate-50/70 transition-colors flex items-start justify-between gap-4">
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h4 className="text-sm font-semibold text-slate-900">{doc.title}</h4>
-                      {doc.source_filename && (
-                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px]">
-                          {doc.source_filename}
-                        </span>
-                      )}
-                      {doc.tags &&
-                        doc.tags
-                          .split(/[,，]/)
-                          .map((tg) => tg.trim())
-                          .filter(Boolean)
-                          .map((tg, idx) => (
-                            <span
-                              key={`${tg}-${idx}`}
-                              className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[10px]"
+              <>
+                {(activeTab === 'project_doc' ? projectDocs : historicalDocs).map((doc) => (
+                  <div key={doc.id} className="p-4 hover:bg-slate-50/70 transition-colors flex items-start justify-between gap-4">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="text-sm font-semibold text-slate-900">{doc.title}</h4>
+                        {doc.source_filename && (
+                          <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px]">
+                            {doc.source_filename}
+                          </span>
+                        )}
+                        {doc.tags &&
+                          doc.tags
+                            .split(/[,，]/)
+                            .map((tg) => tg.trim())
+                            .filter(Boolean)
+                            .map((tg, idx) => (
+                              <span
+                                key={`${tg}-${idx}`}
+                                className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[10px]"
+                              >
+                                #{tg}
+                              </span>
+                            ))}
+                      </div>
+                      <p className="text-xs text-slate-600 leading-relaxed line-clamp-2 whitespace-pre-wrap">
+                        {doc.content}
+                      </p>
+                      <div className="text-[11px] text-slate-400 flex items-center gap-3">
+                        <span>更新于 {formatDateTime(doc.updated_at || doc.created_at)}</span>
+                        {doc.meeting_id && onOpenMeeting && (
+                          <button
+                            onClick={() => onOpenMeeting(doc.meeting_id!, 'minutes')}
+                            className="text-indigo-600 hover:underline inline-flex items-center gap-1"
+                          >
+                            查看关联会议 <ExternalLink className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={() => openDocModal(doc)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => deleteDoc(doc)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                {activeTab === 'historical_minutes' &&
+                  unarchivedPublishedMinutes.map((mdoc) => (
+                    <div
+                      key={`published-minutes-${mdoc.id}`}
+                      className="p-4 hover:bg-emerald-50/30 transition-colors flex items-start justify-between gap-4"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="text-sm font-semibold text-slate-900">{mdoc.title}</h4>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium">
+                            已发布会议纪要 · 已纳入 RAG 索引
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-mono text-[10px]">
+                            v{mdoc.current_version}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 leading-relaxed line-clamp-2 whitespace-pre-wrap">
+                          {mdoc.summary || mdoc.markdown_content}
+                        </p>
+                        <div className="text-[11px] text-slate-400 flex items-center gap-3">
+                          <span>更新于 {formatDateTime(mdoc.updated_at || mdoc.created_at)}</span>
+                          {onOpenMeeting && (
+                            <button
+                              onClick={() => onOpenMeeting(mdoc.meeting_id, 'minutes')}
+                              className="text-indigo-600 hover:underline inline-flex items-center gap-1"
                             >
-                              #{tg}
-                            </span>
-                          ))}
-                    </div>
-                    <p className="text-xs text-slate-600 leading-relaxed line-clamp-2 whitespace-pre-wrap">
-                      {doc.content}
-                    </p>
-                    <div className="text-[11px] text-slate-400 flex items-center gap-3">
-                      <span>更新于 {formatDateTime(doc.updated_at || doc.created_at)}</span>
-                      {doc.meeting_id && onOpenMeeting && (
+                              查看关联会议 <ExternalLink className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
-                          onClick={() => onOpenMeeting(doc.meeting_id!, 'minutes')}
-                          className="text-indigo-600 hover:underline inline-flex items-center gap-1"
+                          onClick={() => void handleArchivePublishedMinutes(mdoc.meeting_id)}
+                          disabled={archivingMeetingId === mdoc.meeting_id}
+                          className="h-8 px-2.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
                         >
-                          查看关联会议 <ExternalLink className="w-3 h-3" />
+                          {archivingMeetingId === mdoc.meeting_id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Archive className="w-3.5 h-3.5" />
+                          )}
+                          固化为知识库文档
                         </button>
-                      )}
+                      </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      onClick={() => openDocModal(doc)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => deleteDoc(doc)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))
+                  ))}
+              </>
             )}
           </div>
         ) : activeTab === 'glossary' ? (

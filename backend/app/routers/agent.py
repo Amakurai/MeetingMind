@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from email.message import EmailMessage
+from email.utils import format_datetime
 import json
 from typing import Any, Optional
 from urllib.parse import quote
@@ -9,9 +12,11 @@ from urllib.parse import quote
 import anyio
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
+from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.core.config import utc_now
 from app.core.database import get_db
 from app.models.entities import AgentRunLog, EmailDraft, Meeting, MinutesDocument
 from app.prompts.templates import list_prompts
@@ -19,6 +24,8 @@ from app.schemas.api_schemas import (
     ActionItemRead,
     AgentRunLogRead,
     EmailDraftRead,
+    EmailDraftUpdate,
+    KnowledgeDocumentRead,
     MinutesDocumentRead,
     MinutesDocumentUpdate,
     MinutesVersionRead,
@@ -28,7 +35,7 @@ from app.schemas.api_schemas import (
     TranscriptSegmentRead,
 )
 from app.services import agent_service
-from app.services.agent_service import SqlSafetyError
+from app.services.agent_service import MeetingWriteConflict, SqlSafetyError
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 
@@ -71,9 +78,17 @@ class EmailDraftRequest(BaseModel):
 
 
 class TestConnectionRequest(BaseModel):
+    target: str = "llm"
     llm_base_url: Optional[str] = None
     llm_api_key: Optional[str] = None
     llm_model: Optional[str] = None
+    embedding_base_url: Optional[str] = None
+    embedding_api_key: Optional[str] = None
+    embedding_model: Optional[str] = None
+    asr_mode: Optional[str] = None
+    asr_base_url: Optional[str] = None
+    asr_api_key: Optional[str] = None
+    asr_model: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +240,119 @@ def generate_meeting_minutes(
         "rag_citations": res["rag_citations"],
         "terminology_diffs": res["terminology_diffs"],
     }
+
+
+@router.post("/meetings/{meeting_id}/generate-minutes/stream")
+async def stream_generate_meeting_minutes(
+    meeting_id: int,
+    payload: Optional[GenerateMinutesRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """SSE streaming full minutes generation emitting real per-tool progress steps."""
+    req = payload or GenerateMinutesRequest()
+    meeting = await anyio.to_thread.run_sync(db.get, Meeting, meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail=f"会议 #{meeting_id} 不存在")
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+    def _on_step(step_index: int, trace: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, ("step", {"step_index": step_index, "trace": trace}))
+
+    def _worker() -> None:
+        try:
+            res = agent_service.generate_minutes(
+                db,
+                meeting_id=meeting_id,
+                template_id=req.template_id,
+                language=req.language,
+                custom_instructions=req.custom_instructions,
+                extract_actions=req.extract_actions,
+                change_note=req.change_note,
+                expected_version=req.expected_version,
+                on_step=_on_step,
+            )
+            fresh_meeting = db.get(Meeting, meeting_id)
+            m_title = fresh_meeting.title if fresh_meeting else None
+            result_payload = {
+                "minutes": _serialize_minutes_read(db, res["minutes"], m_title).model_dump(mode="json"),
+                "action_items": [
+                    _serialize_action_read(a, m_title).model_dump(mode="json") for a in res["action_items"]
+                ],
+                "tool_traces": res["tool_traces"],
+                "run_log": AgentRunLogRead.model_validate(res["run_log"]).model_dump(mode="json"),
+                "rag_citations": res["rag_citations"],
+                "terminology_diffs": res["terminology_diffs"],
+            }
+            loop.call_soon_threadsafe(queue.put_nowait, ("result", result_payload))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "completed"}))
+        except MeetingWriteConflict as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 409, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+        except LookupError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 404, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+        except ValueError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 400, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 500, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+
+    async def event_generator():
+        worker_task = asyncio.create_task(anyio.to_thread.run_sync(_worker))
+        try:
+            while True:
+                evt_name, evt_data = await queue.get()
+                yield _format_sse(evt_name, evt_data)
+                if evt_name == "done":
+                    break
+        finally:
+            await worker_task
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/meetings/{meeting_id}/minutes/archive-to-knowledge", response_model=KnowledgeDocumentRead)
+def archive_meeting_minutes_to_knowledge(
+    meeting_id: int,
+    db: Session = Depends(get_db),
+) -> KnowledgeDocumentRead:
+    """Publish & archive the meeting's minutes into knowledge_documents (category='historical_minutes')."""
+    try:
+        doc = agent_service.archive_minutes_to_knowledge(db, meeting_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    data = KnowledgeDocumentRead.model_validate(doc)
+    data.organization_name = doc.organization.name if doc.organization else None
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +623,88 @@ def list_email_drafts(
     return [EmailDraftRead.model_validate(r) for r in rows]
 
 
+@router.put("/meetings/{meeting_id}/email-drafts/{draft_id}", response_model=EmailDraftRead)
+def update_email_draft(
+    meeting_id: int,
+    draft_id: int,
+    payload: EmailDraftUpdate,
+    db: Session = Depends(get_db),
+) -> EmailDraftRead:
+    draft = (
+        db.query(EmailDraft)
+        .filter(EmailDraft.id == draft_id, EmailDraft.meeting_id == meeting_id)
+        .first()
+    )
+    if not draft:
+        raise HTTPException(status_code=404, detail=f"未找到会议 #{meeting_id} 下的邮件草稿 #{draft_id}")
+    for key, val in payload.model_dump(exclude_unset=True).items():
+        if val is not None:
+            setattr(draft, key, val)
+    db.commit()
+    db.refresh(draft)
+    return EmailDraftRead.model_validate(draft)
+
+
+@router.delete("/meetings/{meeting_id}/email-drafts/{draft_id}")
+def delete_email_draft(
+    meeting_id: int,
+    draft_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    draft = (
+        db.query(EmailDraft)
+        .filter(EmailDraft.id == draft_id, EmailDraft.meeting_id == meeting_id)
+        .first()
+    )
+    if not draft:
+        raise HTTPException(status_code=404, detail=f"未找到会议 #{meeting_id} 下的邮件草稿 #{draft_id}")
+    db.delete(draft)
+    db.commit()
+    return {"deleted": True, "id": draft_id, "meeting_id": meeting_id}
+
+
+@router.get("/meetings/{meeting_id}/email-drafts/{draft_id}/export-eml")
+def export_email_draft_eml(
+    meeting_id: int,
+    draft_id: int,
+    db: Session = Depends(get_db),
+) -> Response:
+    draft = (
+        db.query(EmailDraft)
+        .filter(EmailDraft.id == draft_id, EmailDraft.meeting_id == meeting_id)
+        .first()
+    )
+    if not draft:
+        raise HTTPException(status_code=404, detail=f"未找到会议 #{meeting_id} 下的邮件草稿 #{draft_id}")
+
+    msg = EmailMessage()
+    msg["Subject"] = draft.subject or "Meeting Follow-Up"
+    msg["From"] = "MeetingMind AI <noreply@meetingmind.local>"
+    if draft.recipients and draft.recipients.strip():
+        msg["To"] = draft.recipients.strip()
+    msg["Date"] = format_datetime(draft.created_at or utc_now())
+    msg["X-Unsent"] = "1"
+    plain_body = draft.body_markdown or ""
+    msg.set_content(plain_body, charset="utf-8")
+    body_html = MarkdownIt("js-default").disable("image").render(plain_body)
+    html_wrap = (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"></head>'
+        '<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif;'
+        'line-height:1.65;color:#1e293b;max-width:760px;margin:0 auto;padding:16px;">'
+        f"{body_html}</body></html>"
+    )
+    msg.add_alternative(html_wrap, subtype="html", charset="utf-8")
+
+    ascii_name = f"meeting_{meeting_id}_draft_{draft_id}.eml"
+    return Response(
+        content=msg.as_bytes(),
+        media_type="message/rfc822",
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(ascii_name)}',
+        },
+    )
+
+
 # ---------------------------------------------------------------------------
 # Agent Run Logs & Prompt Library Inspection
 # ---------------------------------------------------------------------------
@@ -523,6 +733,15 @@ def get_prompt_templates() -> dict[str, Any]:
     }
 
 
+@router.get("/tools")
+def get_registered_agent_tools() -> dict[str, Any]:
+    tools = agent_service.get_agent_tool_schemas()
+    return {
+        "total": len(tools),
+        "tools": tools,
+    }
+
+
 @router.get("/sql-examples")
 def get_sql_query_examples() -> dict[str, Any]:
     examples = agent_service.get_sql_examples()
@@ -544,4 +763,12 @@ def test_llm_connectivity(
         llm_base_url=req.llm_base_url,
         llm_api_key=req.llm_api_key,
         llm_model=req.llm_model,
+        target=req.target or "llm",
+        embedding_base_url=req.embedding_base_url,
+        embedding_api_key=req.embedding_api_key,
+        embedding_model=req.embedding_model,
+        asr_mode=req.asr_mode,
+        asr_base_url=req.asr_base_url,
+        asr_api_key=req.asr_api_key,
+        asr_model=req.asr_model,
     )

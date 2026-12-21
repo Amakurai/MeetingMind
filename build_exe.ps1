@@ -125,9 +125,9 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "      复用已有洁净构建环境 (传 -RecreateVenv 可强制重建)" -ForegroundColor DarkGray
 }
 
-# 老版本构建环境不含人工修订稿的打印渲染器。
-& $VenvPython -m pip install --disable-pip-version-check "markdown-it-py>=3.0,<5"
-if ($LASTEXITCODE -ne 0) { throw "Markdown 打印依赖安装失败" }
+# 增量补齐 Markdown 渲染、PDF 与 DOCX 知识库文档解析依赖（兼容复用的老构建环境）。
+& $VenvPython -m pip install --disable-pip-version-check "markdown-it-py>=3.0,<5" "pypdf>=4.0.0" "python-docx>=1.1.0"
+if ($LASTEXITCODE -ne 0) { throw "文档解析与 Markdown 依赖安装失败" }
 
 if ($OfflineASR -or $OfflineTranslation) {
     Write-Host "      准备本地模型依赖 ..." -ForegroundColor Yellow

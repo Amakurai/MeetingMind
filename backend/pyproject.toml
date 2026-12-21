@@ -1,6 +1,6 @@
 [project]
 name = "meetingmind-backend"
-version = "2.1.0"
+version = "2.2.0"
 description = "MeetingMind AI Meeting Minutes, Multilingual ASR, Hybrid RAG & Agent Backend"
 requires-python = ">=3.11"
 dependencies = [

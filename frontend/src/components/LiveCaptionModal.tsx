@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Radio,
-  Sparkles,
+  Mic,
+  Square,
   Send,
   Languages,
   Loader2,
@@ -13,6 +14,7 @@ import {
 import { api } from '../api/client';
 import type { Meeting, TranscriptSegment } from '../types';
 import { formatSeconds, getSpeakerColor, LANG_LABELS } from '../utils/format';
+import { startWavChunkStream, type WavChunkStreamHandle } from '../utils/wavRecorder';
 import { useToast } from './Toast';
 
 interface LiveCaptionModalProps {
@@ -42,14 +44,29 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
 }) => {
   const { notify } = useToast();
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const micStreamRef = useRef<WavChunkStreamHandle | null>(null);
   const [fontScale, setFontScale] = useState<FontScale>('large');
   const [autoScroll, setAutoScroll] = useState(true);
   const [autoTranslate, setAutoTranslate] = useState(true);
   const [speaker, setSpeaker] = useState(speakers[0] || '主持人');
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
-  const [simulating, setSimulating] = useState(false);
+  const [liveMicActive, setLiveMicActive] = useState(false);
+  const [liveMicChunks, setLiveMicChunks] = useState(0);
   const [translatingAll, setTranslatingAll] = useState(false);
+
+  const speakerRef = useRef(speaker);
+  const autoTranslateRef = useRef(autoTranslate);
+  const onRefreshRef = useRef(onRefresh);
+  useEffect(() => {
+    speakerRef.current = speaker;
+  }, [speaker]);
+  useEffect(() => {
+    autoTranslateRef.current = autoTranslate;
+  }, [autoTranslate]);
+  useEffect(() => {
+    onRefreshRef.current = onRefresh;
+  }, [onRefresh]);
 
   useEffect(() => {
     if (speakers.length > 0 && !speakers.includes(speaker) && speaker === '主持人') {
@@ -65,6 +82,43 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  // Subscribe to WebSocket live captions while theater view is open
+  useEffect(() => {
+    if (!open) return;
+    let closed = false;
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(api.getTranscriptWsUrl(meeting.id));
+      ws.onmessage = (ev) => {
+        if (closed) return;
+        try {
+          const msg = JSON.parse(String(ev.data || '{}'));
+          if (msg.type === 'transcript' || msg.type === 'segment' || msg.type === 'segments') {
+            void onRefreshRef.current();
+          }
+        } catch {
+          // ignore malformed messages
+        }
+      };
+    } catch {
+      // ignore ws init failure
+    }
+    return () => {
+      closed = true;
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+      if (micStreamRef.current) {
+        const handle = micStreamRef.current;
+        micStreamRef.current = null;
+        setLiveMicActive(false);
+        void handle.stop();
+      }
+    };
+  }, [open, meeting.id]);
 
   useEffect(() => {
     if (open && autoScroll && stageRef.current) {
@@ -91,7 +145,7 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
         source: 'realtime',
         auto_translate: autoTranslate,
       });
-      setText((current) => current === text ? '' : current);
+      setText((current) => (current === text ? '' : current));
       try {
         await onRefresh();
       } catch {
@@ -104,16 +158,49 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
     }
   };
 
-  const handleSimulate = async () => {
-    setSimulating(true);
+  const stopLiveMic = async () => {
+    const handle = micStreamRef.current;
+    micStreamRef.current = null;
+    setLiveMicActive(false);
+    if (handle) {
+      await handle.stop();
+    }
+  };
+
+  const toggleLiveMic = async () => {
+    if (liveMicActive) {
+      await stopLiveMic();
+      notify('已停止同传大屏麦克风收音', 'info');
+      return;
+    }
     try {
-      const added = await api.simulateRealtimeStream(meeting.id, autoTranslate);
-      await onRefresh();
-      notify(`同传大屏已推送 ${added.length} 条实时双语字幕`, 'success');
+      setLiveMicChunks(0);
+      const handle = await startWavChunkStream({
+        chunkDurationMs: 4000,
+        onChunk: async (wavBlob, offsetSec) => {
+          const res = await api.uploadLiveAudioChunk(meeting.id, wavBlob, {
+            speaker_name: speakerRef.current,
+            language: meeting.language || 'zh',
+            auto_translate: autoTranslateRef.current,
+            offset_sec: offsetSec,
+          });
+          if (res.status === 'transcribed' && res.segments.length > 0) {
+            setLiveMicChunks((n) => n + res.segments.length);
+            await onRefresh();
+          } else if (res.status === 'audio_only' || res.status === 'unavailable') {
+            await stopLiveMic();
+            notify(res.message || '当前未配置可用 ASR 识别引擎，请在「后台管理 → 系统设置」配置后重试', 'error');
+          }
+        },
+        onError: (err) => {
+          notify(`实时分片识别异常：${err.message}`, 'error');
+        },
+      });
+      micStreamRef.current = handle;
+      setLiveMicActive(true);
+      notify('已开启同传大屏麦克风收音，语音将每 4 秒自动识别并双语上屏', 'success');
     } catch (err) {
-      notify(`模拟同传流失败：${(err as Error).message}`, 'error');
-    } finally {
-      setSimulating(false);
+      notify(`无法启动麦克风收音：${(err as Error).message}`, 'error');
     }
   };
 
@@ -194,7 +281,9 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
           </button>
 
           <button
-            onClick={onClose}
+            onClick={() => {
+              void stopLiveMic().finally(onClose);
+            }}
             className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1"
           >
             <X className="w-4 h-4" /> 退出大屏
@@ -212,7 +301,7 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
             <Languages className="w-12 h-12 text-indigo-400/60" />
             <p className="text-lg font-semibold text-slate-200">等待实时双语字幕推流...</p>
             <p className="text-xs text-slate-400">
-              在下方输入实时发言或点击「一键模拟同传流」，现场体验剧场级实时双语同传字幕
+              点击下方「麦克风实时同传」开启语音分片自动转写与翻译，或在输入框直接发送现场实时发言
             </p>
           </div>
         ) : (
@@ -257,7 +346,7 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
                     </p>
                   ) : (
                     <p className="text-sm text-slate-500 italic">
-                      译文待生成（可开启下方“自动同步翻译”或点击顶部“补全双语译文”）
+                      译文待生成（可开启下方“自动双语翻译”或点击顶部“补全双语译文”）
                     </p>
                   )}
                 </div>
@@ -289,7 +378,7 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                handleSend();
+                void handleSend();
               }
             }}
             placeholder="输入现场实时发言内容，按 Enter 立即在大屏双语滚动上屏..."
@@ -307,7 +396,7 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
           </label>
 
           <button
-            onClick={handleSend}
+            onClick={() => void handleSend()}
             disabled={sending || !text.trim()}
             className="h-10 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
           >
@@ -316,12 +405,25 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
           </button>
 
           <button
-            onClick={handleSimulate}
-            disabled={simulating}
-            className="h-10 px-4 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+            type="button"
+            onClick={() => void toggleLiveMic()}
+            className={`h-10 px-4 rounded-xl text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+              liveMicActive
+                ? 'bg-rose-600 hover:bg-rose-500 animate-pulse'
+                : 'bg-emerald-600/90 hover:bg-emerald-500'
+            }`}
           >
-            {simulating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-            模拟同传流
+            {liveMicActive ? (
+              <>
+                <Square className="w-3.5 h-3.5 fill-current" />
+                停止收音{liveMicChunks > 0 ? ` (${liveMicChunks})` : ''}
+              </>
+            ) : (
+              <>
+                <Mic className="w-3.5 h-3.5" />
+                麦克风实时同传
+              </>
+            )}
           </button>
         </div>
       </footer>

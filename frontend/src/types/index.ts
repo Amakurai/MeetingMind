@@ -288,6 +288,7 @@ export interface ToolTrace {
 export interface AgentRunLog {
   id: number;
   meeting_id?: number | null;
+  meeting_title?: string | null;
   task_type: string;
   status: string;
   input_summary?: string | null;
@@ -395,10 +396,42 @@ export interface AudioUploadResult {
   message: string;
 }
 
+export interface LiveAudioChunkResult {
+  status: 'transcribed' | 'audio_only' | 'no_speech' | 'unavailable';
+  engine: string;
+  segments: TranscriptSegment[];
+  message: string;
+  duration_sec?: number;
+}
+
+export interface AudioSnippetResult {
+  status: 'transcribed' | 'audio_only' | 'no_speech' | 'unavailable';
+  engine: string;
+  text: string;
+  segments?: Record<string, unknown>[];
+  message: string;
+  duration_sec?: number;
+}
+
+export interface RoomConflictCheckResult {
+  conflict: boolean;
+  conflicting_meeting?: {
+    id: number;
+    title: string;
+    status: string;
+    scheduled_start?: string | null;
+  } | null;
+  message: string;
+}
+
 export interface SystemSettings {
   llm_base_url: string;
   llm_api_key?: string;
   llm_model: string;
+  embedding_base_url?: string;
+  embedding_api_key?: string;
+  embedding_model?: string;
+  has_embedding_api_key?: boolean;
   asr_mode: string;
   asr_base_url?: string;
   asr_api_key?: string;
@@ -406,8 +439,8 @@ export interface SystemSettings {
   has_asr_api_key?: boolean;
   has_llm_api_key?: boolean;
   has_offline_model?: boolean;
-  embedding_api_key?: string;
-  embedding_model?: string;
+  default_language?: string;
+  default_target_language?: string;
 }
 
 export interface TestConnectionResult {

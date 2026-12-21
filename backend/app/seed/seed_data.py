@@ -42,7 +42,15 @@ def _generate_pleasant_demo_wav(
     """Copy a pre-bundled demo WAV for instant cold start, or synthesize a pleasant PCM-16 WAV as fallback."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     if target_path.exists() and target_path.stat().st_size > 1000:
-        return target_path.resolve().as_posix(), round(duration_sec, 2)
+        actual_dur = round(duration_sec, 2)
+        try:
+            with wave.open(str(target_path), "rb") as wf:
+                fr = wf.getframerate()
+                if fr > 0:
+                    actual_dur = round(wf.getnframes() / fr, 2)
+        except Exception:
+            pass
+        return target_path.resolve().as_posix(), actual_dur
 
     # Fast path: copy pre-bundled demo WAV asset when available (e.g. inside frozen EXE bundle)
     bundled_src = app_config.get_bundled_demo_wavs_dir() / target_path.name
@@ -1004,6 +1012,8 @@ def seed_demo_data(db: Session, force: bool = False, *, commit: bool = True) -> 
             meeting.audio_file_path = path_str
             meeting.audio_duration_sec = dur_sec
             added += 1
+        elif Path(current).name == Path(path_str).name and abs(float(meeting.audio_duration_sec or 0.0) - dur_sec) > 0.5:
+            meeting.audio_duration_sec = dur_sec
 
     # -----------------------------------------------------------------------
     # 9. Demo Meetings (6 rich cross-scene meetings, idempotent by title)

@@ -5,13 +5,11 @@ import {
   MicOff,
   Send,
   Radio,
-  Sparkles,
   Volume2,
   Loader2,
   Wifi,
   WifiOff,
   FileAudio,
-  Download,
   FileText,
   Square,
   Circle,
@@ -20,6 +18,7 @@ import { api, ApiError } from '../api/client';
 import type { AudioUploadResult, Meeting, SystemSettings, TranscriptSegment } from '../types';
 import { formatSeconds } from '../utils/format';
 import { downloadFromUrl } from '../utils/desktop';
+import { startWavChunkStream, type WavChunkStreamHandle } from '../utils/wavRecorder';
 import { Modal } from './Modal';
 import { useToast } from './Toast';
 import { useConfirm } from './ConfirmDialog';
@@ -177,10 +176,11 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const permissionRequest = useRef(0);
   const busyCallback = useRef(onBusyChange);
   busyCallback.current = onBusyChange;
+  const liveInterpretingRef = useRef(false);
   const updatePhase = (next: AudioPhase) => {
     phaseRef.current = next;
     setPhase(next);
-    busyCallback.current?.(next !== 'idle');
+    busyCallback.current?.(next !== 'idle' || liveInterpretingRef.current);
   };
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [settingsFailed, setSettingsFailed] = useState(false);
@@ -199,7 +199,6 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
     : isCloud ? '云端识别 · 录音将发送至 ' + cloudUrl
     : audioOnly ? '本地保存与分段 · 暂无识别模型，可导入文字稿'
     : '本地 Whisper 识别 · 录音保存在本机';
-  const [downloadingSample, setDownloadingSample] = useState(false);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [audioVersion, setAudioVersion] = useState(0);
   const [audioHighlighted, setAudioHighlighted] = useState(false);
@@ -214,7 +213,9 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const [autoTranslate, setAutoTranslate] = useState(true);
   const [sendingLive, setSendingLive] = useState(false);
   const sendingRef = useRef(false);
-  const [simulating, setSimulating] = useState(false);
+  const [liveInterpreting, setLiveInterpreting] = useState(false);
+  const [liveChunkCount, setLiveChunkCount] = useState(0);
+  const liveMicStreamRef = useRef<WavChunkStreamHandle | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
 
   // Batch Text Import Modal
@@ -413,6 +414,12 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
         if (recorder.state !== 'inactive') recorder.stop();
         mediaRecorderRef.current = null;
       }
+      if (liveMicStreamRef.current) {
+        const handle = liveMicStreamRef.current;
+        liveMicStreamRef.current = null;
+        liveInterpretingRef.current = false;
+        void handle.stop();
+      }
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
       mediaStreamRef.current = null;
       recordedChunksRef.current = [];
@@ -605,23 +612,11 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
     }
   };
 
-  const handleDownloadSample = async () => {
-    setDownloadingSample(true);
-    try {
-      const filename = `meeting_${meeting.id}_sample.wav`;
-      const res = await downloadFromUrl(api.getSampleAudioUrl(meeting.id), filename);
-      if (res.cancelled) return;
-      if (res.ok) {
-        notify(res.path ? `测试 WAV 已保存至：${res.path}` : `已开始下载 ${filename}`, 'success');
-      } else {
-        notify(res.error || '下载测试音频失败', 'error');
-      }
-    } finally {
-      setDownloadingSample(false);
-    }
-  };
-
   const activeSpeaker = speakerName === '__custom__' ? customSpeaker.trim() || '发言人' : speakerName;
+  const activeSpeakerRef = useRef(activeSpeaker);
+  const autoTranslateRef = useRef(autoTranslate);
+  activeSpeakerRef.current = activeSpeaker;
+  autoTranslateRef.current = autoTranslate;
 
   const handleSendRealtime = async () => {
     const content = liveText.trim();
@@ -649,16 +644,58 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
     }
   };
 
-  const handleSimulateStream = async () => {
-    setSimulating(true);
+  const stopLiveInterpretation = async () => {
+    const handle = liveMicStreamRef.current;
+    liveMicStreamRef.current = null;
+    liveInterpretingRef.current = false;
+    setLiveInterpreting(false);
+    busyCallback.current?.(phaseRef.current !== 'idle');
+    if (handle) {
+      await handle.stop();
+    }
+  };
+
+  const toggleLiveInterpretation = async () => {
+    if (liveInterpreting) {
+      await stopLiveInterpretation();
+      notify('已停止准实时麦克风同传收音', 'info');
+      return;
+    }
+    if (audioOnly) {
+      notify('当前未配置语音识别引擎，请前往「后台管理 → 系统设置」配置云端 Whisper API 或本地离线模型', 'info');
+      return;
+    }
     try {
-      const added = await api.simulateRealtimeStream(meeting.id, autoTranslate);
-      onSegmentsAdded(added, false);
-      notify(`已模拟推送 ${added.length} 条实时同传语音片段`, 'success');
+      setLiveChunkCount(0);
+      const handle = await startWavChunkStream({
+        chunkDurationMs: 4000,
+        onChunk: async (wavBlob, offsetSec) => {
+          const res = await api.uploadLiveAudioChunk(meeting.id, wavBlob, {
+            speaker_name: activeSpeakerRef.current,
+            language: meeting.language || 'zh',
+            auto_translate: autoTranslateRef.current,
+            offset_sec: offsetSec,
+          });
+          if (!active.current) return;
+          if (res.status === 'transcribed' && res.segments.length > 0) {
+            setLiveChunkCount((c) => c + res.segments.length);
+            onSegmentsAdded(res.segments, false);
+          } else if (res.status === 'audio_only' || res.status === 'unavailable') {
+            await stopLiveInterpretation();
+            notify(res.message || '当前未配置可用 ASR 识别引擎，请检查系统设置', 'error');
+          }
+        },
+        onError: (err) => {
+          if (active.current) notify(`分片识别失败：${err.message}`, 'error');
+        },
+      });
+      liveMicStreamRef.current = handle;
+      liveInterpretingRef.current = true;
+      setLiveInterpreting(true);
+      busyCallback.current?.(true);
+      notify('已开启准实时同传收音，系统将每 4 秒分片识别并自动上屏', 'success');
     } catch (err) {
-      notify(`模拟流推送失败：${(err as Error).message}`, 'error');
-    } finally {
-      setSimulating(false);
+      notify(`无法开启麦克风同传收音：${(err as Error).message}`, 'error');
     }
   };
 
@@ -777,20 +814,6 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleDownloadSample}
-              disabled={downloadingSample}
-              className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 text-slate-600 hover:text-indigo-700 text-[11px] font-medium inline-flex items-center gap-1 transition-colors disabled:opacity-50"
-              title="下载一段可触发真实 3 段 VAD 切分的测试 WAV 音频"
-            >
-              {downloadingSample ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : (
-                <Download className="w-3 h-3" />
-              )}
-              测试 WAV
-            </button>
             <label className="flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer select-none"
               title="仅适用于上传新录音。重新识别当前录音时，如已有文字稿，会单独询问是否替换。">
               <input
@@ -1004,16 +1027,27 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
             </button>
 
             <button
-              onClick={handleSimulateStream}
-              disabled={simulating}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200/80 transition-colors disabled:opacity-50"
+              type="button"
+              onClick={() => void toggleLiveInterpretation()}
+              disabled={!settingsReady || !mediaRecorderSupported}
+              title={audioOnly ? '请先在系统设置配置云端或本地语音识别模型' : '每 4 秒采集麦克风分片自动识别并同步翻译'}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-50 ${
+                liveInterpreting
+                  ? 'bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100 animate-pulse'
+                  : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border-indigo-200/80'
+              }`}
             >
-              {simulating ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              {liveInterpreting ? (
+                <>
+                  <Square className="w-3 h-3 fill-current" />
+                  停止同传收音{liveChunkCount > 0 ? ` (${liveChunkCount})` : ''}
+                </>
               ) : (
-                <Sparkles className="w-3.5 h-3.5" />
+                <>
+                  <Mic className="w-3.5 h-3.5" />
+                  准实时同传收音
+                </>
               )}
-              一键模拟实时同传流
             </button>
           </div>
         </div>

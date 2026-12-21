@@ -1511,6 +1511,224 @@ def update_transcript_segment(
     return TranscriptSegmentRead.model_validate(segment)
 
 
+def transcribe_live_audio_chunk(
+    db: Session,
+    meeting: Meeting,
+    saved_chunk_path: Path,
+    filename: str,
+    content_type: Optional[str] = None,
+    speaker_name: str = "发言人",
+    language: Optional[str] = None,
+    auto_translate: bool = True,
+    offset_sec: Optional[float] = None,
+) -> dict[str, Any]:
+    """Recognize an incremental microphone audio chunk without overwriting meeting.audio_file_path."""
+    ext = normalize_audio_extension(filename, content_type)
+    if ext not in ALLOWED_AUDIO_EXTENSIONS:
+        raise ValueError("不支持的音频格式")
+    chunk_path = saved_chunk_path.resolve()
+    if not chunk_path.is_file() or not chunk_path.stat().st_size:
+        raise ValueError("音频分片为空")
+
+    metadata = inspect_audio_file(chunk_path, ext)
+    if ext == ".wav" and not metadata.energy_segments:
+        return {
+            "status": "no_speech",
+            "engine": "vad_skip",
+            "segments": [],
+            "message": "静音分片已跳过",
+            "duration_sec": metadata.duration_sec,
+        }
+
+    lang = (language or meeting.language or "zh").strip()
+    runtime = get_runtime_settings(db)
+    result = recognize(chunk_path, AUDIO_MEDIA_TYPES[ext], lang, metadata.duration_sec, runtime)
+    if result.status != "transcribed" or not result.segments:
+        return {
+            "status": result.status,
+            "engine": result.engine,
+            "segments": [],
+            "message": result.detail,
+            "duration_sec": metadata.duration_sec,
+        }
+
+    # Resolve monotonic time base from explicit offset_sec or existing meeting tail
+    last_row = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting.id)
+        .order_by(TranscriptSegment.seq_no.desc(), TranscriptSegment.id.desc())
+        .first()
+    )
+    tail_end = float(last_row.end_time) if last_row else 0.0
+    base_offset = max(float(offset_sec), tail_end) if offset_sec is not None else tail_end
+
+    clean_speaker = (speaker_name or "发言人").strip() or "发言人"
+    items: list[TranscriptSegmentCreate] = []
+    for seg in result.segments:
+        raw_text = str(seg.get("text") or "").strip()
+        if not raw_text:
+            continue
+        seg_start = round(base_offset + max(0.0, float(seg.get("start_time") or 0.0)), 2)
+        seg_end = round(
+            base_offset + max(float(seg.get("end_time") or 0.1), float(seg.get("start_time") or 0.0) + 0.1),
+            2,
+        )
+        items.append(
+            TranscriptSegmentCreate(
+                speaker_name=clean_speaker,
+                start_time=seg_start,
+                end_time=seg_end,
+                text=raw_text,
+                language=str(seg.get("language") or lang),
+                confidence=float(seg.get("confidence") or 0.0),
+                source="live_mic",
+            )
+        )
+
+    created = (
+        append_realtime_segments(
+            db,
+            meeting,
+            items,
+            default_source="live_mic",
+            auto_translate=auto_translate,
+        )
+        if items
+        else []
+    )
+    return {
+        "status": "transcribed" if created else "no_speech",
+        "engine": result.engine,
+        "segments": created,
+        "message": result.detail if created else "未识别到有效语音内容",
+        "duration_sec": metadata.duration_sec,
+    }
+
+
+def transcribe_audio_snippet(
+    db: Session,
+    saved_chunk_path: Path,
+    filename: str,
+    content_type: Optional[str] = None,
+    language: Optional[str] = "zh",
+) -> dict[str, Any]:
+    """Recognize a standalone audio snippet (e.g. for Voice Q&A input) without touching meeting records."""
+    ext = normalize_audio_extension(filename, content_type)
+    if ext not in ALLOWED_AUDIO_EXTENSIONS:
+        raise ValueError("不支持的音频格式")
+    chunk_path = saved_chunk_path.resolve()
+    if not chunk_path.is_file() or not chunk_path.stat().st_size:
+        raise ValueError("音频文件为空")
+
+    metadata = inspect_audio_file(chunk_path, ext)
+    runtime = get_runtime_settings(db)
+    lang = (language or runtime.get("default_language") or "zh").strip()
+    result = recognize(chunk_path, AUDIO_MEDIA_TYPES[ext], lang, metadata.duration_sec, runtime)
+    full_text = " ".join(str(seg.get("text") or "").strip() for seg in result.segments if seg.get("text")).strip()
+    return {
+        "status": result.status,
+        "engine": result.engine,
+        "text": full_text,
+        "segments": result.segments,
+        "message": result.detail,
+        "duration_sec": metadata.duration_sec,
+    }
+
+
+def batch_replace_speaker(
+    db: Session,
+    meeting: Meeting,
+    *,
+    to_speaker: str,
+    from_speaker: Optional[str] = None,
+    participant_id: Optional[int] = None,
+    segment_ids: Optional[list[int]] = None,
+) -> tuple[int, list[TranscriptSegmentRead]]:
+    """Batch reassign speaker_name and participant_id across matching segments in a meeting."""
+    target_name = (to_speaker or "").strip()
+    if not target_name:
+        raise ValueError("目标说话人名称不能为空")
+
+    query = db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting.id)
+    if segment_ids:
+        query = query.filter(TranscriptSegment.id.in_(segment_ids))
+    elif from_speaker is not None and from_speaker.strip():
+        query = query.filter(TranscriptSegment.speaker_name == from_speaker.strip())
+    else:
+        raise ValueError("请指定待替换的原说话人或目标片段列表")
+
+    rows = query.all()
+    if not rows:
+        return 0, list_meeting_transcripts(db, meeting.id)
+
+    resolved_pid = resolve_participant_id(db, meeting, target_name, participant_id)
+    for seg in rows:
+        seg.speaker_name = target_name
+        seg.participant_id = resolved_pid
+
+    meeting.updated_at = utc_now()
+    db.commit()
+    return len(rows), list_meeting_transcripts(db, meeting.id)
+
+
+def merge_segment_with_next(
+    db: Session,
+    meeting: Meeting,
+    seg_id: int,
+) -> list[TranscriptSegmentRead]:
+    """Merge a transcript segment with its immediately following segment and renumber seq_no."""
+    rows = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting.id)
+        .order_by(
+            TranscriptSegment.seq_no.asc(),
+            TranscriptSegment.start_time.asc(),
+            TranscriptSegment.id.asc(),
+        )
+        .all()
+    )
+    idx = next((i for i, row in enumerate(rows) if row.id == seg_id), None)
+    if idx is None:
+        raise LookupError(f"会议 ID={meeting.id} 下未找到转写片段 ID={seg_id}")
+    if idx >= len(rows) - 1:
+        raise ValueError("当前已是最后一条转写片段，无法向下合并")
+
+    curr = rows[idx]
+    nxt = rows[idx + 1]
+
+    def _join_texts(a: Optional[str], b: Optional[str]) -> str:
+        left = (a or "").strip()
+        right = (b or "").strip()
+        if not left:
+            return right
+        if not right:
+            return left
+        if re.search(r"[\u4e00-\u9fff]$", left) and re.search(r"^[\u4e00-\u9fff]", right):
+            return f"{left}{right}"
+        return f"{left} {right}"
+
+    curr.text = _join_texts(curr.text, nxt.text)
+    if curr.cleaned_text or nxt.cleaned_text:
+        curr.cleaned_text = _join_texts(curr.cleaned_text or curr.text, nxt.cleaned_text or nxt.text)
+    if curr.translated_text and nxt.translated_text:
+        curr.translated_text = _join_texts(curr.translated_text, nxt.translated_text)
+    else:
+        curr.translated_text = None
+    curr.end_time = round(max(float(curr.end_time), float(nxt.end_time)), 2)
+
+    db.delete(nxt)
+    db.flush()
+
+    remaining = [r for r in rows if r.id != nxt.id]
+    for new_seq, seg in enumerate(remaining, start=1):
+        if seg.seq_no != new_seq:
+            seg.seq_no = new_seq
+
+    meeting.updated_at = utc_now()
+    db.commit()
+    return list_meeting_transcripts(db, meeting.id)
+
+
 # ---------------------------------------------------------------------------
 # Subtitle & Transcript Exporters (SRT / TXT / JSON)
 # ---------------------------------------------------------------------------

@@ -12,23 +12,24 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
 | **客户访谈 (`interview`)** | B2B 客户调研、投研电话会、需求访谈 | 数据合规要求私有化、客户原话需精准留痕、跟进邮件耗时 | SQLite 本地私有化存储 + 客户痛点结构化提炼 + 一键中英双语跟进邮件草稿 |
 
 ### 1.2 核心功能需求（FR）
-1. **FR-1 语音转写与实时同传（ASR & Realtime）**
-   - 支持音频文件上传（WAV/MP3/M4A/OGG/WEBM/FLAC），纯标准库真实解析 WAV 时长与能量分段（无 ffmpeg 依赖崩溃风险）。
-   - 录音使用配置的本地 faster-whisper 或云端识别服务。未安装模型时只保存录音及分段信息，模拟发言由用户单独启动。
-   - 支持实时文本/语音片段推流（REST + WebSocket `/ws/meetings/{id}/transcript`）、一键模拟同传流、人工校对编辑、音频回放及 SRT/TXT/JSON 字幕导出。
+1. **FR-1 语音转写与准实时同传（ASR & Realtime）**
+   - 支持音频文件上传（WAV/MP3/M4A/OGG/WEBM/FLAC），纯标准库真实解析 WAV 时长与能量分段，并内置 3 份 16kHz 单声道真实中英文人声演示 WAV。
+   - 录音使用配置的本地 faster-whisper 或云端 OpenAI Whisper 识别服务；支持**准实时麦克风分片同传**（`POST /api/meetings/{id}/transcripts/live-chunk` + 静音门限跳过，不覆盖会议主录音）与独立语音提问转写（`POST /api/asr/transcribe-snippet`）。
+   - 支持实时文本/语音片段推流（REST + WebSocket `/ws/meetings/{id}/transcript`）、人工逐句校对（含参会人关联、起止时间微调、批量替换说话人、合并相邻片段）、单段与纪要译文内联校对、音频时间戳联动回放及 SRT/TXT/JSON 字幕导出。
 2. **FR-2 统一会议知识库与混合 RAG 检索（Knowledge & Hybrid RAG）**
    - 统一覆盖五大知识源：**项目资料**、**历史纪要**、**专业术语表**、**参会人档案**、**会议模板**。
+   - 支持真实二进制 `.pdf`（`pypdf` / `PyMuPDF`）与 `.docx`（`python-docx`）文件文本抽取入库，并支持将已发布会议纪要一键归档固化至知识库「历史纪要」（`POST /api/agent/meetings/{id}/minutes/archive-to-knowledge`，与已发布纪要自动去重避免双索引）。
    - 纯 Python 中英文混合分词 + 段落 overlap 智能切片 + **BM25 + TF-IDF 余弦向量混合打分**（可选 Embedding API 增强）。
-   - 支持文档文本录入、文件上传入库、术语别名维护、模板管理、统一检索调试与索引重建。
+   - 支持文档增删改查、文件上传入库、术语别名维护、智能术语挖掘、模板管理、统一检索调试与索引重建。
 3. **FR-3 大模型服务、提示词工程与纪要 Agent 编排（LLM & Agent）**
-   - 完整提示词库（摘要、章节、决议、待办、风险、双语翻译润色、SQL Agent、流式问答、邮件草稿）。
-   - 统一 LLM 客户端支持 OpenAI-compatible API（同步与真 SSE 流式），并具备**高质量离线启发式/规则降级引擎**。
-   - 封装并编排 9 大 Agent 工具并落库调用轨迹（`AgentRunLog`）：转写整理、只读会议数据 SQL Agent、术语修正、知识检索、纪要生成、待办抽取、双语翻译润色、流式语音会议问答（SSE）、跟进邮件草稿。
-   - 纪要支持多版本快照（`MinutesVersion`）、任意两版本 Unified Diff 对比与一键回滚。
+   - 完整提示词库（口语转写整理 `TRANSCRIPT_ORGANIZE_PROMPT`、上下文术语纠偏 `TERMINOLOGY_CORRECTION_PROMPT`、摘要、章节、决议、待办、风险、双语翻译润色、SQL Agent、流式问答、邮件草稿），均已打通真实 LLM 调用路径与高质量离线确定性降级引擎。
+   - 封装 9 大标准 OpenAI Function-Calling 工具 Schema（`GET /api/agent/tools`），落库全链路调用轨迹（`AgentRunLog`）；流式语音问答在配置 LLM 时采用最多两轮真实 Function-Calling 循环（`chat_with_tools`）自主编排 `search_meeting_transcripts`、`retrieve_knowledge`、`meeting_sql_agent`，离线自动切换规则路由。
+   - 纪要生成通过 `POST /api/agent/meetings/{id}/generate-minutes/stream` 推送真实 5 阶段 SSE 进度；纪要支持可视化结构化卡片双向同步编辑、多版本快照（`MinutesVersion`）、任意两版本 Unified Diff 对比与一键回滚。
+   - 跟进邮件草稿支持定制语气/补充说明、在线编辑保存（`PUT`）、删除（`DELETE`）、标准 RFC 5322 `.eml` 导出（含纯文本 + HTML 多部分体）与 `mailto:` 客户端唤起。
 4. **FR-4 现代会议工作台（Frontend Workbench）**
-   - 集成录音上传与播放器、实时字幕推流、双语左右对照、结构化/Markdown 纪要与版本控制、Agent 工具调用轨迹可视化、待办批量确认与悬浮 SSE 流式语音问答抽屉。
+   - 集成录音上传与准实时同传收音、沉浸式双语字幕大屏、左右双语对照与内联校对、可视化卡片/Markdown 纪要与版本控制、Agent 工具调用轨迹与 RAG 引用可视化、待办批量确认、会议元信息与参会人在线管理，以及悬浮麦克风直录 SSE 流式语音问答抽屉。
 5. **FR-5 企业级后台管理（Admin Console）**
-   - 仪表盘统计总览，以及组织、会议室、参会人、会议、纪要审核、待办管理、动态系统配置（LLM/ASR）7 大模块完整 CRUD。
+   - 仪表盘统计总览与多维图表分析，以及组织（含多跳循环父级防呆校验）、会议室（含排期冲突实时检测与 HTTP 409 强制保护）、参会人、会议、纪要（状态筛选与在线审校发布归档）、待办事项、**全局 Agent 运行审计（`GET /api/admin/agent-runs`）**、动态系统配置（LLM / Embedding / ASR 独立配置与三目标连通性检测、默认语言偏好）8 大模块完整治理与轻量分页。
 
 ### 1.3 非功能需求（NFR）
 - **离线能力**。带模型构建可使用 Whisper small 和 OPUS-MT 中英互译。无模型构建保留文字稿导入、规则提取与本地检索。词表参考与模型译文在界面中区分，详见[离线工作流](offline-workflow.md)。
@@ -103,7 +104,7 @@ flowchart LR
         FE1["会议列表 & 新建会议"]
         FE2["会议工作台: 转写/双语/纪要版本/待办/SSE问答"]
         FE3["知识库中心: 5源RAG调试 & CRUD"]
-        FE4["后台管理: 仪表盘 & 7大模块CRUD & 系统设置"]
+        FE4["后台管理: 仪表盘 & 8大模块CRUD & Agent审计 & 系统设置"]
     end
 
     subgraph BE["后端服务层 (FastAPI + Uvicorn + Pydantic v2)"]

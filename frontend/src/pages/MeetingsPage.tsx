@@ -56,6 +56,7 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   const [rooms, setRooms] = useState<MeetingRoom[]>([]);
   const [templates, setTemplates] = useState<MeetingTemplate[]>([]);
   const [participants, setParticipants] = useState<Participant[]>([]);
+  const [defaultLangs, setDefaultLangs] = useState({ language: 'zh', target_language: 'en' });
 
   const [sceneFilter, setSceneFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -64,6 +65,9 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   // Create Meeting Modal
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [onlyOrgScope, setOnlyOrgScope] = useState(false);
+  const [roomConflictMsg, setRoomConflictMsg] = useState('');
+  const [forceSchedule, setForceSchedule] = useState(false);
   const [form, setForm] = useState({
     title: '',
     scene_type: 'meeting',
@@ -80,13 +84,14 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   const loadData = async () => {
     setLoading(true);
     try {
-      const [mList, dash, oList, rList, tList, pList] = await Promise.all([
+      const [mList, dash, oList, rList, tList, pList, st] = await Promise.all([
         api.listMeetings(),
         api.getDashboard().catch(() => null),
         api.listOrganizations().catch(() => []),
         api.listRooms().catch(() => []),
         api.listTemplates().catch(() => []),
         api.listParticipants().catch(() => []),
+        api.getSettings().catch(() => null),
       ]);
       setMeetings(mList);
       setDashboard(dash);
@@ -94,6 +99,12 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
       setRooms(rList);
       setTemplates(tList);
       setParticipants(pList);
+      if (st) {
+        setDefaultLangs({
+          language: st.default_language || 'zh',
+          target_language: st.default_target_language || 'en',
+        });
+      }
     } catch (err) {
       notify(`加载会议列表失败：${(err as Error).message}`, 'error');
     } finally {
@@ -126,19 +137,79 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   }, [meetings, sceneFilter, statusFilter, keyword, roomMap, orgMap]);
 
   const openCreateModal = () => {
+    const firstOrgId = orgs[0]?.id;
+    const orgRooms = firstOrgId ? rooms.filter((r) => r.organization_id === firstOrgId) : rooms;
+    const orgParticipants = firstOrgId
+      ? participants.filter((p) => p.organization_id === firstOrgId)
+      : participants;
+    const defaultRoom = orgRooms[0] || rooms[0];
+    const defaultHost = orgParticipants[0] || participants[0];
+    const defaultAttendees = (orgParticipants.length > 0 ? orgParticipants : participants).slice(0, 3);
+    setRoomConflictMsg('');
+    setForceSchedule(false);
     setForm({
       title: '',
       scene_type: 'meeting',
-      language: 'zh',
-      target_language: 'en',
-      organization_id: orgs[0] ? String(orgs[0].id) : '',
-      room_id: rooms[0] ? String(rooms[0].id) : '',
+      language: defaultLangs.language,
+      target_language: defaultLangs.target_language,
+      organization_id: firstOrgId ? String(firstOrgId) : '',
+      room_id: defaultRoom ? String(defaultRoom.id) : '',
       template_id: templates[0] ? String(templates[0].id) : '',
-      host_id: participants[0] ? String(participants[0].id) : '',
+      host_id: defaultHost ? String(defaultHost.id) : '',
       scheduled_start: formatLocalDateTimeInput(new Date()),
-      participant_ids: participants.slice(0, 3).map((p) => p.id),
+      participant_ids: defaultAttendees.map((p) => p.id),
     });
     setCreateOpen(true);
+  };
+
+  const selectedOrgIdNum = form.organization_id ? Number(form.organization_id) : null;
+  const visibleRooms = useMemo(() => {
+    if (!selectedOrgIdNum) return rooms;
+    const sameOrg = rooms.filter((r) => r.organization_id === selectedOrgIdNum);
+    const others = rooms.filter((r) => r.organization_id !== selectedOrgIdNum);
+    return onlyOrgScope && sameOrg.length > 0 ? sameOrg : [...sameOrg, ...others];
+  }, [rooms, selectedOrgIdNum, onlyOrgScope]);
+
+  const visibleParticipants = useMemo(() => {
+    if (!selectedOrgIdNum) return participants;
+    const sameOrg = participants.filter((p) => p.organization_id === selectedOrgIdNum);
+    const others = participants.filter((p) => p.organization_id !== selectedOrgIdNum);
+    return onlyOrgScope && sameOrg.length > 0 ? sameOrg : [...sameOrg, ...others];
+  }, [participants, selectedOrgIdNum, onlyOrgScope]);
+
+  useEffect(() => {
+    if (!createOpen || !form.room_id || !form.scheduled_start) {
+      setRoomConflictMsg('');
+      return;
+    }
+    let cancelled = false;
+    api
+      .checkRoomConflict({
+        room_id: Number(form.room_id),
+        scheduled_start: new Date(form.scheduled_start).toISOString(),
+      })
+      .then((res) => {
+        if (!cancelled) setRoomConflictMsg(res.conflict ? res.message : '');
+      })
+      .catch(() => {
+        if (!cancelled) setRoomConflictMsg('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, form.room_id, form.scheduled_start]);
+
+  const handleOrgChange = (nextOrgId: string) => {
+    const orgNum = nextOrgId ? Number(nextOrgId) : null;
+    const orgRooms = orgNum ? rooms.filter((r) => r.organization_id === orgNum) : rooms;
+    const orgParts = orgNum ? participants.filter((p) => p.organization_id === orgNum) : participants;
+    setForm((prev) => ({
+      ...prev,
+      organization_id: nextOrgId,
+      room_id: orgRooms[0] ? String(orgRooms[0].id) : prev.room_id,
+      host_id: orgParts[0] ? String(orgParts[0].id) : prev.host_id,
+      participant_ids: orgParts.length > 0 ? orgParts.slice(0, 3).map((p) => p.id) : prev.participant_ids,
+    }));
   };
 
   useEffect(() => {
@@ -175,6 +246,7 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
         host_id: form.host_id ? Number(form.host_id) : null,
         scheduled_start: form.scheduled_start ? new Date(form.scheduled_start).toISOString() : undefined,
         participant_ids: form.participant_ids,
+        force_schedule: forceSchedule,
       });
       setCreateOpen(false);
       notify(`已创建会议「${created.title}」`, 'success');
@@ -544,7 +616,7 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
               <label className="block font-medium text-slate-700 mb-1">所属组织</label>
               <select
                 value={form.organization_id}
-                onChange={(e) => setForm({ ...form, organization_id: e.target.value })}
+                onChange={(e) => handleOrgChange(e.target.value)}
                 className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
               >
                 <option value="">不限组织</option>
@@ -563,8 +635,9 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
                 className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
               >
                 <option value="">线上会议 / 未分配</option>
-                {rooms.map((r) => (
+                {visibleRooms.map((r) => (
                   <option key={r.id} value={r.id}>
+                    {selectedOrgIdNum && r.organization_id === selectedOrgIdNum ? '★ ' : ''}
                     {r.name} · {r.location || `${r.capacity}人`}
                   </option>
                 ))}
@@ -572,7 +645,40 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {roomConflictMsg && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900 flex flex-wrap items-center justify-between gap-2">
+              <span>{roomConflictMsg}</span>
+              <label className="inline-flex items-center gap-1.5 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={forceSchedule}
+                  onChange={(e) => setForceSchedule(e.target.checked)}
+                  className="rounded border-amber-400 text-amber-600"
+                />
+                允许强制冲突预约
+              </label>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">主持人</label>
+              <select
+                aria-label="主持人"
+                value={form.host_id}
+                onChange={(e) => setForm({ ...form, host_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">未指定主持人</option>
+                {visibleParticipants.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {selectedOrgIdNum && p.organization_id === selectedOrgIdNum ? '★ ' : ''}
+                    {p.name}
+                    {p.role_title ? ` (${p.role_title})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
             <div>
               <label className="block font-medium text-slate-700 mb-1">会议纪要模板</label>
               <select
@@ -600,11 +706,24 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
           </div>
 
           <div>
-            <label className="block font-medium text-slate-700 mb-1.5">
-              参会人员多选（已选 {form.participant_ids.length} 人）
-            </label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="font-medium text-slate-700">
+                参会人员多选（已选 {form.participant_ids.length} 人）
+              </label>
+              {selectedOrgIdNum && (
+                <label className="inline-flex items-center gap-1 text-[11px] text-slate-500 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyOrgScope}
+                    onChange={(e) => setOnlyOrgScope(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600"
+                  />
+                  仅显示本组织成员与会议室
+                </label>
+              )}
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-40 overflow-y-auto p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-              {participants.map((p) => {
+              {visibleParticipants.map((p) => {
                 const checked = form.participant_ids.includes(p.id);
                 return (
                   <label

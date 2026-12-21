@@ -11,6 +11,10 @@ import {
   Maximize2,
   Eye,
   Code2,
+  Pencil,
+  Check,
+  X,
+  Save,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { Meeting, MinutesDocument, TranscriptSegment } from '../types';
@@ -41,10 +45,22 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   const [renderMarkdown, setRenderMarkdown] = useState(true);
   const [translating, setTranslating] = useState(false);
 
+  // Per-segment translation proofreading
+  const [editingSegId, setEditingSegId] = useState<number | null>(null);
+  const [segTransDraft, setSegTransDraft] = useState('');
+  const [savingSegTrans, setSavingSegTrans] = useState(false);
+
+  // Full minutes translation proofreading
+  const [editingMinutesTrans, setEditingMinutesTrans] = useState(false);
+  const [minutesTransDraft, setMinutesTransDraft] = useState('');
+  const [savingMinutesTrans, setSavingMinutesTrans] = useState(false);
+
   // Sync language selectors whenever switching meetings
   useEffect(() => {
     setSourceLang(meeting.language || 'zh');
     setTargetLang(meeting.target_language || 'en');
+    setEditingSegId(null);
+    setEditingMinutesTrans(false);
   }, [meeting.id, meeting.language, meeting.target_language]);
 
   const translatedCount = segments.filter((s) => Boolean(s.translated_text)).length;
@@ -71,6 +87,41 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
       notify(`翻译失败：${(err as Error).message}`, 'error');
     } finally {
       setTranslating(false);
+    }
+  };
+
+  const handleSaveSegTranslation = async (seg: TranscriptSegment) => {
+    setSavingSegTrans(true);
+    try {
+      await api.updateTranscript(meeting.id, seg.id, {
+        translated_text: segTransDraft.trim() || null,
+      });
+      setEditingSegId(null);
+      await onRefresh();
+      notify('单段译文校对已保存', 'success');
+    } catch (err) {
+      notify(`保存译文失败：${(err as Error).message}`, 'error');
+    } finally {
+      setSavingSegTrans(false);
+    }
+  };
+
+  const handleSaveMinutesTranslation = async () => {
+    if (!minutes) return;
+    setSavingMinutesTrans(true);
+    try {
+      await api.updateMeetingMinutes(meeting.id, {
+        translated_markdown: minutesTransDraft.trim() || null,
+        expected_version: minutes.current_version,
+        change_note: '人工校对双语纪要译文',
+      });
+      setEditingMinutesTrans(false);
+      await onRefresh();
+      notify('纪要双语译文已保存', 'success');
+    } catch (err) {
+      notify(`保存纪要译文失败：${(err as Error).message}`, 'error');
+    } finally {
+      setSavingMinutesTrans(false);
     }
   };
 
@@ -136,7 +187,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             </button>
           </div>
 
-          {viewMode === 'minutes' && (
+          {viewMode === 'minutes' && !editingMinutesTrans && (
             <button
               type="button"
               onClick={() => setRenderMarkdown((v) => !v)}
@@ -158,7 +209,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
           </button>
 
           <button
-            onClick={handleTranslate}
+            onClick={() => void handleTranslate()}
             disabled={translating || sourceLang === targetLang || (segments.length === 0 && !minutes)}
             className="h-9 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-2 shadow-sm transition-all disabled:opacity-50"
           >
@@ -174,8 +225,9 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
         )}
         {sourceLang === targetLang
           ? '请选择不同的源语言和目标语言。'
-          : '机器译文请对照原文核对人名、金额和日期。标有「词表参考」的内容只做了词语替换。'}
+          : '机器译文请对照原文核对人名、金额和日期，点击译文右上角「校对译文」可直接人工修订保存。标有「词表参考」的内容只做了词语替换。'}
       </p>
+
       {/* Transcripts Bilingual Cards */}
       {viewMode === 'transcripts' ? (
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-soft overflow-hidden">
@@ -194,6 +246,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             ) : (
               segments.map((seg) => {
                 const spColor = getSpeakerColor(seg.speaker_name || '未知');
+                const isEditing = editingSegId === seg.id;
                 return (
                   <div
                     key={seg.id}
@@ -221,21 +274,67 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                         <span className="text-[11px] font-medium text-indigo-600">
                           {targetLabel}
                         </span>
-                        {seg.translated_text && (
-                          <button
-                            onClick={() => void copyText(seg.translated_text || '', '译文')}
-                            className="text-slate-400 hover:text-indigo-600 p-1 rounded"
-                            title="复制译文"
-                          >
-                            <Copy className="w-3 h-3" />
-                          </button>
-                        )}
+                        <div className="flex items-center gap-1">
+                          {!isEditing && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSegId(seg.id);
+                                setSegTransDraft(seg.translated_text || '');
+                              }}
+                              className="text-slate-400 hover:text-indigo-600 px-1.5 py-0.5 rounded inline-flex items-center gap-1 text-[11px]"
+                              title="人工校对译文"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              校对译文
+                            </button>
+                          )}
+                          {seg.translated_text && !isEditing && (
+                            <button
+                              type="button"
+                              onClick={() => void copyText(seg.translated_text || '', '译文')}
+                              className="text-slate-400 hover:text-indigo-600 p-1 rounded"
+                              title="复制译文"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      {seg.translated_text ? (
+                      {isEditing ? (
+                        <div className="space-y-2">
+                          <textarea
+                            rows={2}
+                            aria-label="编辑译文"
+                            value={segTransDraft}
+                            onChange={(e) => setSegTransDraft(e.target.value)}
+                            placeholder="输入人工校对后的准确译文..."
+                            className="w-full p-2 rounded-lg border border-indigo-300 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                          />
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingSegId(null)}
+                              className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-600 hover:bg-slate-50 inline-flex items-center gap-1"
+                            >
+                              <X className="w-3 h-3" /> 取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingSegTrans}
+                              onClick={() => void handleSaveSegTranslation(seg)}
+                              className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              {savingSegTrans ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                              保存译文
+                            </button>
+                          </div>
+                        </div>
+                      ) : seg.translated_text ? (
                         <p className="text-sm text-slate-700 leading-relaxed">{seg.translated_text}</p>
                       ) : (
                         <p className="text-xs text-slate-400 italic">
-                          尚未翻译，点击右上角「AI 双语翻译与润色」生成参考译文
+                          尚未翻译，点击右上角「AI 双语翻译与润色」生成参考译文，或点击「校对译文」手动录入
                         </p>
                       )}
                     </div>
@@ -280,21 +379,64 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
           </div>
 
           <div className="bg-white rounded-2xl border border-indigo-200/80 shadow-soft flex flex-col overflow-hidden">
-            <div className="px-4 py-3 bg-indigo-50/60 border-b border-indigo-100 flex items-center justify-between">
+            <div className="px-4 py-3 bg-indigo-50/60 border-b border-indigo-100 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-indigo-800">
                 纪要双语译文（{targetLabel}）
               </span>
-              {minutes?.translated_markdown && (
-                <button
-                  onClick={() => void copyText(minutes.translated_markdown || '', '纪要译文')}
-                  className="text-xs text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1"
-                >
-                  <Copy className="w-3 h-3" /> 复制
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {minutes && !editingMinutesTrans && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMinutesTransDraft(minutes.translated_markdown || '');
+                      setEditingMinutesTrans(true);
+                    }}
+                    className="text-xs text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1 font-medium"
+                  >
+                    <Pencil className="w-3 h-3" /> 编辑纪要译文
+                  </button>
+                )}
+                {minutes?.translated_markdown && !editingMinutesTrans && (
+                  <button
+                    onClick={() => void copyText(minutes.translated_markdown || '', '纪要译文')}
+                    className="text-xs text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1"
+                  >
+                    <Copy className="w-3 h-3" /> 复制
+                  </button>
+                )}
+              </div>
             </div>
             <div className="p-4 max-h-[540px] overflow-y-auto">
-              {minutes?.translated_markdown ? (
+              {editingMinutesTrans ? (
+                <div className="space-y-2.5">
+                  <textarea
+                    rows={16}
+                    aria-label="编辑纪要译文"
+                    value={minutesTransDraft}
+                    onChange={(e) => setMinutesTransDraft(e.target.value)}
+                    placeholder="编辑完整的 Markdown 双语纪要译文..."
+                    className="w-full p-3 rounded-xl border border-indigo-300 font-mono text-xs leading-relaxed text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingMinutesTrans(false)}
+                      className="h-8 px-3 rounded-lg border border-slate-200 bg-white text-xs text-slate-600 hover:bg-slate-50"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingMinutesTrans}
+                      onClick={() => void handleSaveMinutesTranslation()}
+                      className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {savingMinutesTrans ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                      保存纪要译文
+                    </button>
+                  </div>
+                </div>
+              ) : minutes?.translated_markdown ? (
                 renderMarkdown ? (
                   <MarkdownRenderer content={minutes.translated_markdown} />
                 ) : (

@@ -492,6 +492,7 @@ class KnowledgeSearchResponse(BaseModel):
 class AgentRunLogRead(ORMBase):
     id: int
     meeting_id: Optional[int] = None
+    meeting_title: Optional[str] = None
     task_type: str
     status: str
     input_summary: str
@@ -510,6 +511,14 @@ class EmailDraftCreate(BaseModel):
     language: str = "zh"
     recipients: Optional[str] = None
     custom_note: Optional[str] = None
+
+
+class EmailDraftUpdate(BaseModel):
+    subject: Optional[str] = Field(default=None, min_length=1, max_length=300)
+    recipients: Optional[str] = None
+    body_markdown: Optional[str] = None
+    language: Optional[str] = None
+    status: Optional[str] = None
 
 
 class EmailDraftRead(ORMBase):
@@ -584,6 +593,7 @@ class MeetingBase(BaseModel):
 class MeetingCreate(MeetingBase):
     participant_ids: list[int] = Field(default_factory=list)
     participants: Optional[list[MeetingParticipantInput]] = None
+    force_schedule: bool = False
 
 
 class MeetingUpdate(BaseModel):
@@ -601,6 +611,7 @@ class MeetingUpdate(BaseModel):
     scheduled_start: Optional[MeetingStart] = None
     participant_ids: Optional[list[int]] = None
     participants: Optional[list[MeetingParticipantInput]] = None
+    force_schedule: bool = False
 
 
 class MeetingRead(ORMBase, MeetingBase):

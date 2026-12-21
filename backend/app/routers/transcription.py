@@ -40,6 +40,7 @@ from app.services.transcription_service import (
     AUDIO_MEDIA_TYPES,
     AudioConflict,
     append_realtime_segments,
+    batch_replace_speaker,
     compute_transcript_stats,
     export_transcripts_content,
     generate_sample_wav_bytes,
@@ -47,9 +48,12 @@ from app.services.transcription_service import (
     get_uploads_dir,
     import_dialogue_text,
     list_meeting_transcripts,
+    merge_segment_with_next,
     normalize_audio_extension,
     resolve_audio_file_path,
     simulate_realtime_stream,
+    transcribe_audio_snippet,
+    transcribe_live_audio_chunk,
     transcribe_uploaded_audio,
     update_transcript_segment,
     ws_manager,
@@ -123,6 +127,35 @@ class TranscriptStatsResponse(BaseModel):
     avg_confidence: float
     languages: list[LanguageStatItem]
     speakers: list[SpeakerStatItem]
+
+
+class LiveAudioChunkResponse(BaseModel):
+    status: str
+    engine: str
+    segments: list[TranscriptSegmentRead]
+    message: str
+    duration_sec: float = 0.0
+
+
+class AudioSnippetResponse(BaseModel):
+    status: str
+    engine: str
+    text: str
+    segments: list[dict[str, Any]] = Field(default_factory=list)
+    message: str
+    duration_sec: float = 0.0
+
+
+class BatchSpeakerReplaceRequest(BaseModel):
+    from_speaker: Optional[str] = None
+    to_speaker: str = Field(..., min_length=1, max_length=120)
+    participant_id: Optional[int] = None
+    segment_ids: Optional[list[int]] = None
+
+
+class BatchSpeakerReplaceResponse(BaseModel):
+    updated_count: int
+    segments: list[TranscriptSegmentRead]
 
 
 def _require_meeting(db: Session, meeting_id: int) -> Meeting:
@@ -260,6 +293,120 @@ async def upload_audio_and_transcribe(
 
     await ws_manager.broadcast_segments(meeting_id, result["segments"], result["replaced_existing"])
     return AudioUploadResponse(**result)
+
+
+@router.post(
+    "/api/meetings/{meeting_id}/transcripts/live-chunk",
+    response_model=LiveAudioChunkResponse,
+)
+async def upload_live_audio_chunk(
+    meeting_id: int,
+    file: UploadFile = File(...),
+    speaker_name: str = Form(default="发言人"),
+    language: Optional[str] = Form(default=None),
+    auto_translate: bool = Form(default=True),
+    offset_sec: Optional[float] = Form(default=None),
+    db: Session = Depends(get_db),
+) -> LiveAudioChunkResponse:
+    """Recognize an incremental microphone audio chunk for near-realtime simultaneous interpretation."""
+    await anyio.to_thread.run_sync(_require_meeting, db, meeting_id)
+    filename = file.filename or "live_chunk.wav"
+    ext = normalize_audio_extension(filename, file.content_type)
+    if ext not in ALLOWED_AUDIO_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"不支持的音频格式 '{ext}'")
+
+    uploads_dir = get_uploads_dir()
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = uploads_dir / f"tmp_live_{meeting_id}_{uuid.uuid4().hex[:12]}{ext}"
+    max_chunk_bytes = 25 * 1024 * 1024
+    total_bytes = 0
+    try:
+        with tmp_path.open("wb") as out_fh:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_chunk_bytes:
+                    raise HTTPException(status_code=413, detail="实时音频分片超过 25 MB 上限")
+                await anyio.to_thread.run_sync(out_fh.write, chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="上传的音频分片为空")
+
+        def _run_chunk() -> dict[str, Any]:
+            meeting = _require_meeting(db, meeting_id)
+            return transcribe_live_audio_chunk(
+                db=db,
+                meeting=meeting,
+                saved_chunk_path=tmp_path,
+                filename=filename,
+                content_type=file.content_type,
+                speaker_name=speaker_name,
+                language=language,
+                auto_translate=auto_translate,
+                offset_sec=offset_sec,
+            )
+
+        res = await anyio.to_thread.run_sync(_run_chunk)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    if res["segments"]:
+        await ws_manager.broadcast_segments(meeting_id, res["segments"], False)
+    return LiveAudioChunkResponse(**res)
+
+
+@router.post("/api/asr/transcribe-snippet", response_model=AudioSnippetResponse)
+async def transcribe_voice_snippet_api(
+    file: UploadFile = File(...),
+    language: Optional[str] = Form(default="zh"),
+    db: Session = Depends(get_db),
+) -> AudioSnippetResponse:
+    """Standalone speech-to-text endpoint for Voice Q&A microphone input."""
+    filename = file.filename or "voice_question.wav"
+    ext = normalize_audio_extension(filename, file.content_type)
+    if ext not in ALLOWED_AUDIO_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"不支持的音频格式 '{ext}'")
+
+    uploads_dir = get_uploads_dir()
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = uploads_dir / f"tmp_qa_{uuid.uuid4().hex[:12]}{ext}"
+    max_bytes = 25 * 1024 * 1024
+    total_bytes = 0
+    try:
+        with tmp_path.open("wb") as out_fh:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(status_code=413, detail="语音片段超过 25 MB 上限")
+                await anyio.to_thread.run_sync(out_fh.write, chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="上传的语音片段为空")
+
+        res = await anyio.to_thread.run_sync(
+            lambda: transcribe_audio_snippet(
+                db=db,
+                saved_chunk_path=tmp_path,
+                filename=filename,
+                content_type=file.content_type,
+                language=language,
+            )
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    return AudioSnippetResponse(**res)
 
 
 @router.post("/api/meetings/{meeting_id}/transcripts/retranscribe", response_model=AudioUploadResponse)
@@ -526,6 +673,48 @@ def delete_transcript_segment(
     meeting.updated_at = utc_now()
     db.commit()
     return {"deleted": True, "id": seg_id, "meeting_id": meeting_id}
+
+
+@router.post(
+    "/api/meetings/{meeting_id}/transcripts/batch-speaker",
+    response_model=BatchSpeakerReplaceResponse,
+)
+def batch_replace_meeting_speaker(
+    meeting_id: int,
+    payload: BatchSpeakerReplaceRequest,
+    db: Session = Depends(get_db),
+) -> BatchSpeakerReplaceResponse:
+    meeting = _require_meeting(db, meeting_id)
+    try:
+        updated_count, segments = batch_replace_speaker(
+            db=db,
+            meeting=meeting,
+            to_speaker=payload.to_speaker,
+            from_speaker=payload.from_speaker,
+            participant_id=payload.participant_id,
+            segment_ids=payload.segment_ids,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return BatchSpeakerReplaceResponse(updated_count=updated_count, segments=segments)
+
+
+@router.post(
+    "/api/meetings/{meeting_id}/transcripts/{seg_id}/merge-next",
+    response_model=list[TranscriptSegmentRead],
+)
+def merge_transcript_segment_next(
+    meeting_id: int,
+    seg_id: int,
+    db: Session = Depends(get_db),
+) -> list[TranscriptSegmentRead]:
+    meeting = _require_meeting(db, meeting_id)
+    try:
+        return merge_segment_with_next(db=db, meeting=meeting, seg_id=seg_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/api/meetings/{meeting_id}/audio")

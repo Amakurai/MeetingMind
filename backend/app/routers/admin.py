@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import and_, case, func, or_, text
@@ -46,6 +47,7 @@ from app.schemas.api_schemas import (
     ActionItemRead,
     ActionItemUpdate,
     AdminAnalyticsRead,
+    AgentRunLogRead,
     AgentRunTypeCountItem,
     DashboardStatsRead,
     DemoResetResponse,
@@ -761,6 +763,68 @@ def list_organizations(
     return [OrganizationRead.model_validate(r) for r in rows]
 
 
+def _validate_org_parent(db: Session, org_id: Optional[int], parent_id: Optional[int]) -> None:
+    """Validate that parent_id exists and introduces no ancestor cycle (A -> B -> ... -> A)."""
+    if parent_id is None:
+        return
+    if org_id is not None and parent_id == org_id:
+        raise HTTPException(status_code=400, detail="组织不能将自身设为上级组织")
+    parent = db.get(Organization, parent_id)
+    if parent is None:
+        raise HTTPException(status_code=400, detail=f"上级组织 ID={parent_id} 不存在")
+    if org_id is None:
+        return
+    visited: set[int] = {org_id}
+    curr: Optional[Organization] = parent
+    while curr is not None:
+        if curr.id in visited:
+            raise HTTPException(
+                status_code=400,
+                detail="不能将下级子组织设为上级组织（存在组织层级循环引用）",
+            )
+        visited.add(curr.id)
+        curr = db.get(Organization, curr.parent_id) if curr.parent_id is not None else None
+
+
+def _normalize_dt_naive(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _find_room_schedule_conflict(
+    db: Session,
+    *,
+    room_id: Optional[int],
+    scheduled_start: Optional[datetime],
+    duration_sec: float = 3600.0,
+    exclude_meeting_id: Optional[int] = None,
+) -> Optional[Meeting]:
+    """Return the first active overlapping meeting in the same room within [start, start + duration]."""
+    if room_id is None or scheduled_start is None:
+        return None
+    start = _normalize_dt_naive(scheduled_start)
+    slot_sec = max(float(duration_sec or 0.0), 3600.0)
+    end = start + timedelta(seconds=slot_sec)
+
+    query = db.query(Meeting).filter(
+        Meeting.room_id == room_id,
+        Meeting.scheduled_start.isnot(None),
+        Meeting.status.in_(("scheduled", "in_progress")),
+    )
+    if exclude_meeting_id is not None:
+        query = query.filter(Meeting.id != exclude_meeting_id)
+
+    for other in query.order_by(Meeting.scheduled_start.asc()).all():
+        if other.scheduled_start is None:
+            continue
+        other_start = _normalize_dt_naive(other.scheduled_start)
+        other_end = other_start + timedelta(seconds=max(float(other.audio_duration_sec or 0.0), 3600.0))
+        if other_start < end and start < other_end:
+            return other
+    return None
+
+
 @router.post(
     "/api/admin/organizations",
     response_model=OrganizationRead,
@@ -773,6 +837,7 @@ def create_organization(
     dup = db.query(Organization).filter(Organization.code == payload.code).first()
     if dup:
         raise HTTPException(status_code=400, detail=f"组织编码 '{payload.code}' 已存在")
+    _validate_org_parent(db, org_id=None, parent_id=payload.parent_id)
     org = Organization(**payload.model_dump())
     db.add(org)
     db.commit()
@@ -802,8 +867,8 @@ def update_organization(
         dup = db.query(Organization).filter(Organization.code == updates["code"]).first()
         if dup:
             raise HTTPException(status_code=400, detail=f"组织编码 '{updates['code']}' 已存在")
-    if updates.get("parent_id") == org_id:
-        raise HTTPException(status_code=400, detail="组织不能将自身设为上级组织")
+    if "parent_id" in updates:
+        _validate_org_parent(db, org_id=org_id, parent_id=updates.get("parent_id"))
     for k, v in updates.items():
         setattr(org, k, v)
     org.updated_at = utc_now()
@@ -868,6 +933,35 @@ def create_room(payload: MeetingRoomCreate, db: Session = Depends(get_db)) -> Me
         .first()
     )
     return _serialize_room(room)
+
+
+@router.get("/api/admin/rooms/check-conflict")
+def check_room_schedule_conflict(
+    room_id: int = Query(...),
+    scheduled_start: datetime = Query(...),
+    duration_min: int = Query(default=60, ge=15, le=480),
+    exclude_meeting_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    conflict = _find_room_schedule_conflict(
+        db,
+        room_id=room_id,
+        scheduled_start=scheduled_start,
+        duration_sec=float(duration_min * 60),
+        exclude_meeting_id=exclude_meeting_id,
+    )
+    if conflict is None:
+        return {"conflict": False, "conflicting_meeting": None, "message": "该会议室时段可用"}
+    return {
+        "conflict": True,
+        "conflicting_meeting": {
+            "id": conflict.id,
+            "title": conflict.title,
+            "status": conflict.status,
+            "scheduled_start": conflict.scheduled_start.isoformat() if conflict.scheduled_start else None,
+        },
+        "message": f"会议室排期冲突：该时段已安排会议《{conflict.title}》",
+    }
 
 
 @router.get("/api/admin/rooms/{room_id}", response_model=MeetingRoomRead)
@@ -1047,9 +1141,26 @@ def list_meetings(
     status_code=status.HTTP_201_CREATED,
 )
 def create_meeting(payload: MeetingCreate, db: Session = Depends(get_db)) -> MeetingRead:
-    data = payload.model_dump(exclude={"participant_ids", "participants"})
+    data = payload.model_dump(exclude={"participant_ids", "participants", "force_schedule"})
+    explicit_start = "scheduled_start" in payload.model_fields_set and data.get("scheduled_start") is not None
     if data.get("scheduled_start") is None:
         data["scheduled_start"] = utc_now()
+    if (
+        explicit_start
+        and not payload.force_schedule
+        and data.get("room_id") is not None
+        and data.get("status", "scheduled") in {"scheduled", "in_progress"}
+    ):
+        conflict = _find_room_schedule_conflict(
+            db,
+            room_id=data.get("room_id"),
+            scheduled_start=data.get("scheduled_start"),
+        )
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"会议室排期冲突：该时段已安排会议《{conflict.title}》（如需强制预约请勾选允许冲突预约或更换时段/会议室）",
+            )
     meeting = Meeting(**data)
     db.add(meeting)
     db.flush()
@@ -1083,7 +1194,33 @@ def update_meeting(
     meeting = db.get(Meeting, meeting_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="会议不存在")
-    updates = payload.model_dump(exclude_unset=True, exclude={"participant_ids", "participants"})
+    updates = payload.model_dump(
+        exclude_unset=True,
+        exclude={"participant_ids", "participants", "force_schedule"},
+    )
+    next_room_id = updates.get("room_id", meeting.room_id)
+    next_start = updates.get("scheduled_start", meeting.scheduled_start)
+    next_status = updates.get("status", meeting.status)
+    schedule_touched = any(k in payload.model_fields_set for k in ("room_id", "scheduled_start"))
+    if (
+        schedule_touched
+        and not payload.force_schedule
+        and next_room_id is not None
+        and next_start is not None
+        and next_status in {"scheduled", "in_progress"}
+    ):
+        conflict = _find_room_schedule_conflict(
+            db,
+            room_id=next_room_id,
+            scheduled_start=next_start,
+            duration_sec=float(updates.get("audio_duration_sec", meeting.audio_duration_sec) or 3600.0),
+            exclude_meeting_id=meeting_id,
+        )
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"会议室排期冲突：该时段已安排会议《{conflict.title}》（如需强制调整请勾选允许冲突或更换时段/会议室）",
+            )
     for k, v in updates.items():
         setattr(meeting, k, v)
     meeting.updated_at = utc_now()
@@ -1505,6 +1642,47 @@ def delete_action_item(item_id: int, db: Session = Depends(get_db)) -> dict[str,
     db.delete(item)
     db.commit()
     return {"deleted": True, "id": item_id}
+
+
+# ---------------------------------------------------------------------------
+# Global Agent Audit Run Logs
+# ---------------------------------------------------------------------------
+@router.get("/api/admin/agent-runs", response_model=list[AgentRunLogRead])
+def list_admin_agent_runs(
+    task_type: Optional[str] = Query(default=None),
+    run_status: Optional[str] = Query(default=None, alias="status"),
+    meeting_id: Optional[int] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> list[AgentRunLogRead]:
+    query = db.query(AgentRunLog).options(joinedload(AgentRunLog.meeting))
+    if task_type:
+        query = query.filter(AgentRunLog.task_type == task_type)
+    if run_status:
+        query = query.filter(AgentRunLog.status == run_status)
+    if meeting_id is not None:
+        query = query.filter(AgentRunLog.meeting_id == meeting_id)
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                AgentRunLog.task_type.ilike(like),
+                AgentRunLog.input_summary.ilike(like),
+                AgentRunLog.output_summary.ilike(like),
+            )
+        )
+    rows = (
+        query.order_by(AgentRunLog.created_at.desc(), AgentRunLog.id.desc())
+        .limit(limit)
+        .all()
+    )
+    results: list[AgentRunLogRead] = []
+    for row in rows:
+        item = AgentRunLogRead.model_validate(row)
+        item.meeting_title = row.meeting.title if row.meeting else None
+        results.append(item)
+    return results
 
 
 # ---------------------------------------------------------------------------

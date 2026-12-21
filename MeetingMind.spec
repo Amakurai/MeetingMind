@@ -102,6 +102,9 @@ hiddenimports = [
     "httpx",
     "httpcore",
     "certifi",
+    "markdown_it",
+    "pypdf",
+    "docx",
     # Desktop shell (pywebview + pythonnet + clr_loader + pystray + Pillow + pywin32)
     "webview",
     "webview.platforms.edgechromium",

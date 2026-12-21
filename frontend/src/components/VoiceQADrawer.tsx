@@ -22,6 +22,7 @@ import { api } from '../api/client';
 import type { QACitation, QAMessage, SqlExample, SqlResultData, ToolTrace } from '../types';
 import { RAG_SOURCE_META } from '../utils/format';
 import { copyToClipboard, saveTextFile } from '../utils/desktop';
+import { createSingleShotVoiceRecorder, type SingleShotRecorderHandle } from '../utils/wavRecorder';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { useToast } from './Toast';
 
@@ -30,6 +31,7 @@ interface VoiceQADrawerProps {
   onClose: () => void;
   meetingId: number;
   meetingTitle: string;
+  meetingLanguage?: string;
 }
 
 const DEFAULT_QUICK_CHIPS = [
@@ -44,7 +46,9 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   onClose,
   meetingId,
   meetingTitle,
+  meetingLanguage = 'zh',
 }) => {
+  const speechBcp47 = meetingLanguage === 'en' ? 'en-US' : meetingLanguage === 'ja' ? 'ja-JP' : 'zh-CN';
   const { notify } = useToast();
   const [messages, setMessages] = useState<QAMessage[]>([]);
   const [sqlExamples, setSqlExamples] = useState<SqlExample[]>([]);
@@ -52,18 +56,26 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   const [streaming, setStreaming] = useState(false);
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [listening, setListening] = useState(false);
+  const [voiceTranscribing, setVoiceTranscribing] = useState(false);
+  const [autoSendVoice, setAutoSendVoice] = useState(true);
 
   const ttsEnabledRef = useRef(ttsEnabled);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const voiceRecorderRef = useRef<SingleShotRecorderHandle | null>(null);
 
+  const micSupported =
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia);
   const speechSupported =
     typeof window !== 'undefined' &&
     Boolean(
       (window as unknown as Record<string, unknown>).SpeechRecognition ||
         (window as unknown as Record<string, unknown>).webkitSpeechRecognition
     );
+  const voiceAvailable = micSupported || speechSupported;
   const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
 
   useEffect(() => {
@@ -114,6 +126,14 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
           // ignore
         }
       }
+      if (voiceRecorderRef.current) {
+        try {
+          voiceRecorderRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        voiceRecorderRef.current = null;
+      }
     };
   }, [ttsSupported]);
 
@@ -122,7 +142,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text.replace(/[#*`]/g, ''));
-      utter.lang = 'zh-CN';
+      utter.lang = speechBcp47;
       utter.rate = 1.05;
       window.speechSynthesis.speak(utter);
     } catch {
@@ -263,14 +283,9 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     ).catch(handleError);
   };
 
-  const toggleVoiceInput = () => {
+  const startBrowserSpeechFallback = () => {
     if (!speechSupported) {
-      notify('当前运行环境不支持在线语音识别，请直接输入文本提问', 'info');
-      return;
-    }
-    if (listening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setListening(false);
+      notify('当前环境未配置后端 ASR 且浏览器不支持在线语音识别，请前往系统设置配置 ASR 或直接输入文字提问', 'info');
       return;
     }
     const Ctor = ((window as unknown as Record<string, unknown>).SpeechRecognition ||
@@ -286,7 +301,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     };
     try {
       const rec = new Ctor();
-      rec.lang = 'zh-CN';
+      rec.lang = speechBcp47;
       rec.continuous = false;
       rec.interimResults = true;
       rec.onresult = (e) => {
@@ -299,7 +314,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
       rec.onerror = (e) => {
         setListening(false);
         if (e?.error === 'network' || e?.error === 'service-not-allowed') {
-          notify('离线环境暂不支持在线语音识别，请直接输入文本提问', 'info');
+          notify('离线环境暂不支持浏览器在线语音识别，请在系统设置配置本地/云端 ASR', 'info');
         }
       };
       rec.onend = () => setListening(false);
@@ -310,6 +325,61 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
       setListening(false);
       notify('无法启动语音识别，请直接输入文本提问', 'info');
     }
+  };
+
+  const toggleVoiceInput = async () => {
+    if (voiceTranscribing) return;
+    if (listening && voiceRecorderRef.current) {
+      const handle = voiceRecorderRef.current;
+      voiceRecorderRef.current = null;
+      setListening(false);
+      setVoiceTranscribing(true);
+      try {
+        const wavBlob = await handle.stop();
+        if (!wavBlob) {
+          notify('录音时间过短，未捕获到有效语音', 'info');
+          return;
+        }
+        const res = await api.transcribeAudioSnippet(wavBlob, meetingLanguage || 'zh');
+        if (res.status === 'transcribed' && res.text.trim()) {
+          const recognized = res.text.trim();
+          setInput(recognized);
+          if (autoSendVoice && !streaming) {
+            void handleAsk(recognized);
+          } else {
+            notify('语音提问已识别，确认后按 Enter 发送', 'success');
+          }
+        } else if (res.status === 'audio_only' || res.status === 'unavailable') {
+          notify(res.message || '后端 ASR 未配置，尝试使用系统语音识别或请直接输入文本', 'info');
+        } else {
+          notify('未识别到清晰语音，请靠近麦克风重试', 'info');
+        }
+      } catch (err) {
+        notify(`语音识别失败：${(err as Error).message}`, 'error');
+      } finally {
+        setVoiceTranscribing(false);
+      }
+      return;
+    }
+
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+
+    if (micSupported) {
+      try {
+        const handle = await createSingleShotVoiceRecorder();
+        voiceRecorderRef.current = handle;
+        setListening(true);
+        notify('正在录音提问，讲完后再次点击麦克风按钮自动识别', 'info');
+        return;
+      } catch {
+        // Fall through to browser speech recognition if mic recorder init failed
+      }
+    }
+    startBrowserSpeechFallback();
   };
 
   if (!open) return null;
@@ -632,52 +702,81 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
         )}
 
         {/* Input Bar */}
-        <div className="p-3.5 border-t border-slate-200 bg-white flex items-center gap-2">
-          {speechSupported && (
-            <button
-              type="button"
-              onClick={toggleVoiceInput}
-              title="在线语音提问（需网络）"
-              className={`h-10 w-10 rounded-xl border flex items-center justify-center shrink-0 transition-colors ${
-                listening
-                  ? 'bg-rose-50 border-rose-300 text-rose-600 animate-pulse'
-                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-indigo-50 hover:text-indigo-600'
-              }`}
-            >
-              {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            </button>
+        <div className="p-3.5 border-t border-slate-200 bg-white space-y-2">
+          {voiceAvailable && (
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span>
+                {voiceTranscribing
+                  ? '正在通过后端 ASR 识别语音提问...'
+                  : listening
+                    ? '正在录音，讲完后再次点击左侧麦克风按钮结束并识别'
+                    : '支持麦克风录音提问（兼容桌面端与离线 Whisper）'}
+              </span>
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoSendVoice}
+                  onChange={(e) => setAutoSendVoice(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                识别后自动发送
+              </label>
+            </div>
           )}
+          <div className="flex items-center gap-2">
+            {voiceAvailable && (
+              <button
+                type="button"
+                onClick={() => void toggleVoiceInput()}
+                disabled={voiceTranscribing}
+                title={listening ? '点击结束录音并识别提问' : '点击录制语音提问'}
+                className={`h-10 w-10 rounded-xl border flex items-center justify-center shrink-0 transition-colors disabled:opacity-50 ${
+                  listening
+                    ? 'bg-rose-50 border-rose-300 text-rose-600 animate-pulse'
+                    : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-indigo-50 hover:text-indigo-600'
+                }`}
+              >
+                {voiceTranscribing ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                ) : listening ? (
+                  <MicOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
+              </button>
+            )}
 
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleAsk();
-              }
-            }}
-            placeholder="提问会议结论、待办统计或知识库资料，Enter 发送..."
-            className="flex-1 h-10 px-3.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-400"
-          />
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleAsk();
+                }
+              }}
+              placeholder="提问会议结论、待办统计或知识库资料，Enter 发送..."
+              className="flex-1 h-10 px-3.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-400"
+            />
 
-          {streaming ? (
-            <button
-              onClick={stopStreaming}
-              className="h-10 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0"
-            >
-              <StopCircle className="w-4 h-4" /> 停止
-            </button>
-          ) : (
-            <button
-              onClick={() => void handleAsk()}
-              disabled={!input.trim()}
-              className="h-10 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-            >
-              <Send className="w-3.5 h-3.5" /> 提问
-            </button>
-          )}
+            {streaming ? (
+              <button
+                onClick={stopStreaming}
+                className="h-10 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0"
+              >
+                <StopCircle className="w-4 h-4" /> 停止
+              </button>
+            ) : (
+              <button
+                onClick={() => void handleAsk()}
+                disabled={!input.trim()}
+                className="h-10 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" /> 提问
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

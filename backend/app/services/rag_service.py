@@ -768,8 +768,15 @@ class HybridKnowledgeIndex:
                         )
                     )
 
-            # 2b. Published MinutesDocument -> historical_minutes
+            # 2b. Published MinutesDocument -> historical_minutes (skip meetings already archived in knowledge_documents)
+            archived_meeting_ids = {
+                d.meeting_id
+                for d in docs
+                if d.category == "historical_minutes" and d.meeting_id is not None
+            }
             for mdoc in published_minutes:
+                if mdoc.meeting_id in archived_meeting_ids:
+                    continue
                 entity_counts["historical_minutes"] += 1
                 meeting = mdoc.meeting
                 org_id = meeting.organization_id if meeting else None

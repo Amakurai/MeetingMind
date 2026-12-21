@@ -21,12 +21,20 @@ import {
   ChevronDown,
   ChevronUp,
   Columns2,
+  Archive,
+  Plus,
+  Trash2,
+  LayoutGrid,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AgentRunLog,
   MeetingTemplate,
+  MinutesDecision,
   MinutesDocument,
+  MinutesRisk,
+  MinutesSection,
   MinutesVersion,
   MinutesVersionDiff,
   QACitation,
@@ -84,6 +92,71 @@ const TOOL_LABELS: Record<string, string> = {
   meeting_sql_agent: 'SQL 数据查询',
 };
 
+interface EditableSection {
+  title: string;
+  timestamp: string;
+  summary: string;
+  pointsText: string;
+}
+
+interface EditableDecision {
+  decision: string;
+  owner: string;
+  timestamp: string;
+}
+
+interface EditableRisk {
+  risk: string;
+  severity: string;
+  mitigation: string;
+}
+
+function buildMarkdownFromStructured(
+  title: string,
+  summary: string,
+  sections: MinutesSection[],
+  decisions: MinutesDecision[],
+  risks: MinutesRisk[]
+): string {
+  const lines: string[] = [`# ${title}`, '', '## 执行摘要', summary || '暂无摘要。', ''];
+  if (sections.length > 0) {
+    lines.push('## 核心议题与章节要点');
+    sections.forEach((sec) => {
+      const ts = sec.timestamp ? ` \`(${sec.timestamp})\`` : '';
+      lines.push(`### ${sec.title || '议题'}${ts}`);
+      if (sec.summary) lines.push(`> ${sec.summary}`);
+      (sec.points || []).forEach((pt) => {
+        if (pt.trim()) lines.push(`- ${pt.trim()}`);
+      });
+      lines.push('');
+    });
+  }
+  lines.push('## 关键决议事项');
+  if (decisions.length > 0) {
+    decisions.forEach((d, idx) => {
+      const meta = [d.owner ? `确认人：${d.owner}` : '', d.timestamp ? `时间：${d.timestamp}` : '']
+        .filter(Boolean)
+        .join('，');
+      lines.push(`${idx + 1}. ${d.decision || ''}${meta ? `（${meta}）` : ''}`);
+    });
+  } else {
+    lines.push('- 文字稿中未识别到明确决议。');
+  }
+  lines.push('');
+  lines.push('## 风险点与阻塞项');
+  if (risks.length > 0) {
+    risks.forEach((r) => {
+      const sev = (r.severity || 'medium').toUpperCase();
+      const mit = r.mitigation ? ` | 建议措施：${r.mitigation}` : '';
+      lines.push(`- **[${sev}]** ${r.risk || ''}${mit}`);
+    });
+  } else {
+    lines.push('- 文字稿中未识别到明确风险。');
+  }
+  lines.push('');
+  return `${lines.join('\n').trim()}\n`;
+}
+
 export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   meetingId,
   meetingTitle,
@@ -133,6 +206,17 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   const [draft, setDraft] = useState<MinutesDraft | null>(null);
   const [editorName, setEditorName] = useState('产品经理');
   const [saving, setSaving] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+
+  // Visual Structured Card Editor state
+  const [structuredEditing, setStructuredEditing] = useState(false);
+  const [cardTitle, setCardTitle] = useState('');
+  const [cardSummary, setCardSummary] = useState('');
+  const [cardStatus, setCardStatus] = useState('draft');
+  const [cardSections, setCardSections] = useState<EditableSection[]>([]);
+  const [cardDecisions, setCardDecisions] = useState<EditableDecision[]>([]);
+  const [cardRisks, setCardRisks] = useState<EditableRisk[]>([]);
+  const [cardChangeNote, setCardChangeNote] = useState('');
 
   // Version Diff & Rollback
   const [diffV1, setDiffV1] = useState<number>(1);
@@ -362,6 +446,130 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
     }
   };
 
+  const handleArchiveToKnowledge = async () => {
+    if (!minutes) return;
+    setArchiving(true);
+    try {
+      const kbDoc = await api.archiveMinutesToKnowledge(meetingId);
+      const latest = await api.getMeetingMinutes(meetingId);
+      if (latest) await onRefresh(latest);
+      notify(`纪要已发布并归档至知识库「历史纪要」（文档：${kbDoc.title}）`, 'success');
+    } catch (err) {
+      notify(`归档至知识库失败：${(err as Error).message}`, 'error');
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const openStructuredCardEditor = () => {
+    if (!minutes) return;
+    setCardTitle(minutes.title || `${meetingTitle} - 会议纪要`);
+    setCardSummary(minutes.summary || '');
+    setCardStatus(minutes.status || 'draft');
+    setCardSections(
+      sections.map((s) => ({
+        title: s.title || '',
+        timestamp: s.timestamp || '',
+        summary: s.summary || '',
+        pointsText: (s.points || []).join('\n'),
+      }))
+    );
+    setCardDecisions(
+      decisions.map((item) => {
+        if (typeof item === 'string') {
+          return { decision: item, owner: '', timestamp: '' };
+        }
+        const d = item as MinutesDecision;
+        return {
+          decision: d.decision || d.content || d.title || '',
+          owner: d.owner || '',
+          timestamp: d.timestamp || '',
+        };
+      })
+    );
+    setCardRisks(
+      risks.map((item) => {
+        if (typeof item === 'string') {
+          return { risk: item, severity: 'medium', mitigation: '' };
+        }
+        const r = item as MinutesRisk;
+        return {
+          risk: r.risk || r.content || r.title || '',
+          severity: (r.severity || 'medium').toLowerCase(),
+          mitigation: r.mitigation || '',
+        };
+      })
+    );
+    setCardChangeNote('');
+    setStructuredEditing(true);
+  };
+
+  const handleSaveStructuredCards = async () => {
+    if (!minutes) return;
+    const nextTitle = cardTitle.trim() || `${meetingTitle} - 会议纪要`;
+    const nextSummary = cardSummary.trim();
+    const normSections: MinutesSection[] = cardSections
+      .map((s) => ({
+        title: s.title.trim(),
+        timestamp: s.timestamp.trim() || undefined,
+        summary: s.summary.trim() || undefined,
+        points: s.pointsText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean),
+      }))
+      .filter((s) => s.title || (s.points && s.points.length > 0) || s.summary);
+
+    const normDecisions: MinutesDecision[] = cardDecisions
+      .map((d) => ({
+        decision: d.decision.trim(),
+        owner: d.owner.trim() || undefined,
+        timestamp: d.timestamp.trim() || undefined,
+      }))
+      .filter((d) => d.decision);
+
+    const normRisks: MinutesRisk[] = cardRisks
+      .map((r) => ({
+        risk: r.risk.trim(),
+        severity: r.severity || 'medium',
+        mitigation: r.mitigation.trim() || undefined,
+      }))
+      .filter((r) => r.risk);
+
+    const syncedMarkdown = buildMarkdownFromStructured(
+      nextTitle,
+      nextSummary,
+      normSections,
+      normDecisions,
+      normRisks
+    );
+
+    onWritingChange?.(true);
+    setSaving(true);
+    try {
+      const updated = await api.updateMeetingMinutes(meetingId, {
+        title: nextTitle,
+        summary: nextSummary,
+        sections_json: normSections,
+        decisions_json: normDecisions,
+        risks_json: normRisks,
+        markdown_content: syncedMarkdown,
+        status: cardStatus,
+        expected_version: minutes.current_version,
+        change_note: cardChangeNote.trim() || '可视化结构化卡片修订并同步 Markdown',
+        created_by: editorName.trim() || '人工编辑',
+      });
+      setStructuredEditing(false);
+      await onRefresh(updated);
+      notify(`结构化纪要已保存为新版本 v${updated.current_version}（Markdown 已双向同步）`, 'success');
+    } catch (err) {
+      await onWriteError('保存结构化纪要失败', err);
+    } finally {
+      onWritingChange?.(false);
+      setSaving(false);
+    }
+  };
+
   const handleExportMd = async () => {
     if (!minutes) return;
     setExportingMd(true);
@@ -567,6 +775,17 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
               >
                 <Printer className="w-3.5 h-3.5" /> 打印版 HTML 报告
               </button>
+
+              <button
+                type="button"
+                onClick={() => void handleArchiveToKnowledge()}
+                disabled={writePending || isDirty || archiving}
+                title="发布当前纪要并沉淀到知识库「历史纪要」用于跨会议 RAG 检索"
+                className="disabled:opacity-50 h-9 px-3 rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                {archiving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                归档至知识库
+              </button>
             </>
           )}
 
@@ -704,21 +923,323 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                 立即运行纪要 Agent
               </button>
             </div>
+          ) : mode === 'structured' && minutes && structuredEditing ? (
+            /* Visual Structured Card Editor with Bidirectional Markdown Sync */
+            <div className="p-5 space-y-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                    <LayoutGrid className="w-4 h-4 text-indigo-600" />
+                    结构化纪要卡片编辑（保存时自动双向同步 Markdown）
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    增删改章节议题、决议事项与风险阻塞项，保存后自动生成新版本 v{minutes.current_version + 1}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStructuredEditing(false)}
+                    className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 inline-flex items-center gap-1"
+                  >
+                    <X className="w-3.5 h-3.5" /> 取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={writePending}
+                    onClick={() => void handleSaveStructuredCards()}
+                    className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    保存结构化新版本 (v{minutes.current_version + 1})
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">纪要标题</label>
+                  <input
+                    type="text"
+                    aria-label="结构化纪要标题"
+                    value={cardTitle}
+                    onChange={(e) => setCardTitle(e.target.value)}
+                    className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">文档状态</label>
+                  <select
+                    aria-label="结构化纪要状态"
+                    value={cardStatus}
+                    onChange={(e) => setCardStatus(e.target.value)}
+                    className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white"
+                  >
+                    <option value="draft">草稿 (Draft)</option>
+                    <option value="reviewed">已审校 (Reviewed)</option>
+                    <option value="published">已发布 (Published)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">执行摘要</label>
+                <textarea
+                  rows={3}
+                  aria-label="结构化执行摘要"
+                  value={cardSummary}
+                  onChange={(e) => setCardSummary(e.target.value)}
+                  className="w-full p-2.5 rounded-lg border border-slate-200"
+                />
+              </div>
+
+              {/* Editable Sections */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-700">章节议题 ({cardSections.length})</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCardSections((prev) => [
+                        ...prev,
+                        { title: `议题 ${prev.length + 1}`, timestamp: '', summary: '', pointsText: '' },
+                      ])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3" /> 添加章节
+                  </button>
+                </div>
+                {cardSections.map((sec, idx) => (
+                  <div key={idx} className="rounded-xl border border-slate-200 p-3 bg-slate-50/50 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="章节标题"
+                        value={sec.title}
+                        onChange={(e) =>
+                          setCardSections((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, title: e.target.value } : item))
+                          )
+                        }
+                        className="flex-1 h-8 px-2.5 rounded-lg border border-slate-200 bg-white font-medium"
+                      />
+                      <input
+                        type="text"
+                        placeholder="时间范围如 00:00-05:00"
+                        value={sec.timestamp}
+                        onChange={(e) =>
+                          setCardSections((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, timestamp: e.target.value } : item))
+                          )
+                        }
+                        className="w-36 h-8 px-2.5 rounded-lg border border-slate-200 bg-white font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setCardSections((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        title="删除章节"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="章节核心小结（可选）"
+                      value={sec.summary}
+                      onChange={(e) =>
+                        setCardSections((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, summary: e.target.value } : item))
+                        )
+                      }
+                      className="w-full h-8 px-2.5 rounded-lg border border-slate-200 bg-white"
+                    />
+                    <textarea
+                      rows={3}
+                      placeholder="每行输入一条议题要点..."
+                      value={sec.pointsText}
+                      onChange={(e) =>
+                        setCardSections((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, pointsText: e.target.value } : item))
+                        )
+                      }
+                      className="w-full p-2 rounded-lg border border-slate-200 bg-white"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {/* Editable Decisions & Risks */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/30 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-emerald-800">核心决议 ({cardDecisions.length})</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCardDecisions((prev) => [...prev, { decision: '', owner: '', timestamp: '' }])
+                      }
+                      className="px-2 py-0.5 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-medium inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3 h-3" /> 添加决议
+                    </button>
+                  </div>
+                  {cardDecisions.map((d, idx) => (
+                    <div key={idx} className="bg-white rounded-lg p-2 border border-emerald-200/70 space-y-1.5">
+                      <div className="flex items-start gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="输入决议内容..."
+                          value={d.decision}
+                          onChange={(e) =>
+                            setCardDecisions((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, decision: e.target.value } : item))
+                            )
+                          }
+                          className="flex-1 h-7 px-2 rounded border border-slate-200"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setCardDecisions((prev) => prev.filter((_, i) => i !== idx))}
+                          className="p-1 text-slate-400 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="确认人"
+                          value={d.owner}
+                          onChange={(e) =>
+                            setCardDecisions((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, owner: e.target.value } : item))
+                            )
+                          }
+                          className="flex-1 h-7 px-2 rounded border border-slate-200 text-[11px]"
+                        />
+                        <input
+                          type="text"
+                          placeholder="时间点"
+                          value={d.timestamp}
+                          onChange={(e) =>
+                            setCardDecisions((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, timestamp: e.target.value } : item))
+                            )
+                          }
+                          className="w-24 h-7 px-2 rounded border border-slate-200 font-mono text-[11px]"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-xl border border-amber-200 bg-amber-50/30 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-amber-800">风险阻塞项 ({cardRisks.length})</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCardRisks((prev) => [...prev, { risk: '', severity: 'medium', mitigation: '' }])
+                      }
+                      className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-800 font-medium inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3 h-3" /> 添加风险
+                    </button>
+                  </div>
+                  {cardRisks.map((r, idx) => (
+                    <div key={idx} className="bg-white rounded-lg p-2 border border-amber-200/70 space-y-1.5">
+                      <div className="flex items-start gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="输入风险点描述..."
+                          value={r.risk}
+                          onChange={(e) =>
+                            setCardRisks((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, risk: e.target.value } : item))
+                            )
+                          }
+                          className="flex-1 h-7 px-2 rounded border border-slate-200"
+                        />
+                        <select
+                          value={r.severity}
+                          onChange={(e) =>
+                            setCardRisks((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, severity: e.target.value } : item))
+                            )
+                          }
+                          className="h-7 px-1.5 rounded border border-slate-200 bg-white text-[11px]"
+                        >
+                          <option value="high">高</option>
+                          <option value="medium">中</option>
+                          <option value="low">低</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => setCardRisks((prev) => prev.filter((_, i) => i !== idx))}
+                          className="p-1 text-slate-400 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        placeholder="缓解建议 / 应对措施（可选）"
+                        value={r.mitigation}
+                        onChange={(e) =>
+                          setCardRisks((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, mitigation: e.target.value } : item))
+                          )
+                        }
+                        className="w-full h-7 px-2 rounded border border-slate-200 text-[11px]"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                <input
+                  type="text"
+                  value={cardChangeNote}
+                  onChange={(e) => setCardChangeNote(e.target.value)}
+                  placeholder="填写本次结构化修订说明（可选）"
+                  className="flex-1 min-w-[200px] h-9 px-3 rounded-lg border border-slate-200"
+                />
+                <input
+                  type="text"
+                  value={editorName}
+                  onChange={(e) => setEditorName(e.target.value)}
+                  placeholder="修订人"
+                  className="w-28 h-9 px-3 rounded-lg border border-slate-200"
+                />
+              </div>
+            </div>
           ) : mode === 'structured' && minutes ? (
             <div className="p-5 space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex items-start justify-between gap-4">
+              <div className="border-b border-slate-100 pb-3 flex flex-wrap items-start justify-between gap-4">
                 <div>
                   <h3 className="text-lg font-bold text-slate-900">{minutes.title}</h3>
                   <p className="text-xs text-slate-400 mt-1">
                     更新于 {formatDateTime(minutes.updated_at)} · 当前版本 v{minutes.current_version}
                   </p>
                 </div>
-                <button
-                  onClick={() => setMode('markdown')}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 text-xs font-medium inline-flex items-center gap-1 shrink-0"
-                >
-                  <Edit3 className="w-3.5 h-3.5" /> 人工编辑并保存新版本
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={openStructuredCardEditor}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 text-xs font-medium inline-flex items-center gap-1"
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" /> 可视化编辑卡片
+                  </button>
+                  <button
+                    onClick={() => setMode('markdown')}
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 text-xs font-medium inline-flex items-center gap-1"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" /> 人工编辑并保存新版本
+                  </button>
+                </div>
               </div>
 
               {/* Executive Summary */}

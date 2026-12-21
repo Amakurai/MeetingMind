@@ -12,20 +12,22 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, Optional
 
 import anyio
+import httpx
 from markdown_it import MarkdownIt
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
-from app.core.config import desktop_time, utc_now
+from app.core.config import desktop_time, get_runtime_settings, utc_now
 from app.models.entities import (
     ActionItem,
     AgentRunLog,
     EmailDraft,
     GlossaryTerm,
+    KnowledgeDocument,
     Meeting,
     MeetingParticipant,
     MeetingTemplate,
@@ -34,6 +36,7 @@ from app.models.entities import (
     Participant,
     TranscriptSegment,
 )
+from app.services.asr_service import bundled_model, canonical_mode
 from app.services.llm_service import format_timestamp, get_llm_config, llm_service
 from app.services.minutes_content import apply_text_revision, summary_span
 from app.services.rag_service import (
@@ -61,6 +64,132 @@ TOOL_LABELS: dict[str, str] = {
     "intent_router": "问答意图路由",
     "transcript_search": "会议转写溯源检索",
 }
+
+AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_meeting_transcripts",
+            "description": "在当前会议的带时间戳转写片段中检索与问题最相关的发言原话、说话人与时间点。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "检索关键词或问题要点"},
+                    "top_k": {"type": "integer", "description": "返回片段数，默认 5", "default": 5},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "retrieve_knowledge",
+            "description": "在五大知识源（项目资料、历史纪要、专业术语表、参会人信息、会议模板）中执行混合 RAG 检索。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "知识库检索查询词"},
+                    "top_k": {"type": "integer", "description": "返回命中条数，默认 6", "default": 6},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "meeting_sql_agent",
+            "description": "执行严格只读 SELECT 查询统计会议、待办事项、参会人、会议室、组织、术语或运行日志等结构化数据。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "自然语言统计或清单查询问题"},
+                },
+                "required": ["question"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "organize_transcript",
+            "description": "整理会议转写文本，去除口语填充词、修正标点并顺滑语病。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "merge_adjacent": {"type": "boolean", "description": "是否合并相邻同说话人碎句", "default": True},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "correct_terminology",
+            "description": "基于专业术语表和上下文语境纠正转写文本中的专业名词误识别或同音错字。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_minutes",
+            "description": "编排整理、纠偏、RAG 检索并生成带版本号的结构化会议纪要与 Markdown 报告。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "integer", "description": "会议模板 ID"},
+                    "language": {"type": "string", "description": "目标纪要语言（zh / en）"},
+                    "custom_instructions": {"type": "string", "description": "额外生成要求"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_action_items",
+            "description": "从会议转写与纪要中抽取带负责人、截止日期与优先级的待办事项清单。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "translate_and_polish",
+            "description": "结合术语表对会议转写和纪要全文执行双语翻译与专业润色。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_language": {"type": "string", "description": "源语言"},
+                    "target_language": {"type": "string", "description": "目标语言"},
+                    "include_minutes": {"type": "boolean", "default": True},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_email_draft",
+            "description": "基于会议纪要摘要、关键决议、待办清单与风险项起草可发送的跟进邮件草稿。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "language": {"type": "string", "enum": ["zh", "en", "bilingual"], "default": "zh"},
+                    "recipients": {"type": "string", "description": "收件人邮箱列表"},
+                    "custom_note": {"type": "string", "description": "补充语气或重点说明"},
+                },
+            },
+        },
+    },
+]
+
+
+def get_agent_tool_schemas() -> list[dict[str, Any]]:
+    """Return registered OpenAI-compatible function-calling schemas for all MeetingMind Agent tools."""
+    return [dict(item) for item in AGENT_TOOL_SCHEMAS]
 
 ALLOWED_TABLES: frozenset[str] = frozenset(
     {
@@ -865,11 +994,40 @@ def _organize_transcript_core(
         kept = list(segments)
 
     updated_count = 0
+    llm_cfg = get_llm_config(db)
+    pre_cleaned: list[tuple[TranscriptSegment, str, str]] = []
     for idx, seg in enumerate(kept, 1):
         if seg.seq_no != idx:
             seg.seq_no = idx
         base = (seg.cleaned_text or seg.text or "").strip()
         cleaned = _clean_spoken_text(base)
+        pre_cleaned.append((seg, base, cleaned))
+
+    if llm_cfg.is_configured and pre_cleaned:
+        meeting_lang = (meeting.language or "zh").strip()
+
+        def _polish_one(item: tuple[TranscriptSegment, str, str]) -> str:
+            seg_obj, _base_txt, rule_cleaned = item
+            if len(rule_cleaned) < 4:
+                return rule_cleaned
+            llm_cleaned = llm_service.organize_utterance(
+                db=None,
+                speaker_name=seg_obj.speaker_name,
+                raw_text=rule_cleaned,
+                language=seg_obj.language or meeting_lang,
+                llm_config=llm_cfg,
+            )
+            return llm_cleaned or rule_cleaned
+
+        if len(pre_cleaned) > 1:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                polished_texts = list(pool.map(_polish_one, pre_cleaned))
+        else:
+            polished_texts = [_polish_one(pre_cleaned[0])]
+    else:
+        polished_texts = [cleaned for _, _, cleaned in pre_cleaned]
+
+    for (seg, base, _rule_cleaned), cleaned in zip(pre_cleaned, polished_texts, strict=True):
         if cleaned != (seg.cleaned_text or ""):
             if cleaned != base:
                 seg.translated_text = None
@@ -1181,6 +1339,92 @@ def _correct_terminology_core(
             seg.translated_text = None
             updated_segments += 1
 
+    # Secondary contextual LLM pass using TERMINOLOGY_CORRECTION_PROMPT when external LLM is configured
+    llm_cfg = get_llm_config(db)
+    if llm_cfg.is_configured and terms:
+        glossary_dicts = [
+            {
+                "source_term": (t.source_term or "").strip(),
+                "target_term": (t.target_term or "").strip(),
+                "aliases": (t.aliases or "").strip(),
+            }
+            for t in terms
+            if (t.source_term or "").strip()
+        ]
+        target_by_source = {g["source_term"].lower(): g["target_term"] for g in glossary_dicts}
+        meeting_lang = (meeting.language or "zh").strip()
+        work_segs = [
+            (seg, (seg.cleaned_text or seg.text or "").strip())
+            for seg in segments
+            if (seg.cleaned_text or seg.text or "").strip()
+        ]
+
+        def _llm_term_check(item: tuple[TranscriptSegment, str]) -> Optional[dict[str, Any]]:
+            seg_obj, txt = item
+            return llm_service.correct_terminology_with_llm(
+                db=None,
+                text=txt,
+                glossary_terms=glossary_dicts,
+                language=seg_obj.language or meeting_lang,
+                llm_config=llm_cfg,
+            )
+
+        if len(work_segs) > 1:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                llm_results = list(pool.map(_llm_term_check, work_segs))
+        elif work_segs:
+            llm_results = [_llm_term_check(work_segs[0])]
+        else:
+            llm_results = []
+
+        touched_ids = {d["segment_id"] for d in diffs}
+        for (seg, before_txt), llm_res in zip(work_segs, llm_results, strict=True):
+            if not llm_res:
+                continue
+            corrected_txt = str(llm_res.get("corrected_text") or "").strip()
+            reps = llm_res.get("replacements") or []
+            if not corrected_txt or corrected_txt == before_txt:
+                continue
+            seg.cleaned_text = corrected_txt
+            seg.translated_text = None
+            if seg.id not in touched_ids:
+                updated_segments += 1
+                touched_ids.add(seg.id)
+            if reps:
+                for rep in reps:
+                    term_name = rep.get("term") or rep.get("corrected") or ""
+                    diffs.append(
+                        {
+                            "segment_id": seg.id,
+                            "seq_no": seg.seq_no,
+                            "speaker_name": seg.speaker_name,
+                            "matched_alias": rep.get("original") or "",
+                            "source_term": term_name,
+                            "target_term": target_by_source.get(term_name.lower(), ""),
+                            "term": term_name,
+                            "before": rep.get("original") or "",
+                            "after": rep.get("corrected") or term_name,
+                            "original": before_txt,
+                            "corrected": corrected_txt,
+                        }
+                    )
+            else:
+                diffs.append(
+                    {
+                        "segment_id": seg.id,
+                        "seq_no": seg.seq_no,
+                        "speaker_name": seg.speaker_name,
+                        "matched_alias": before_txt[:40],
+                        "source_term": "LLM 上下文术语纠偏",
+                        "target_term": "",
+                        "term": "LLM 上下文术语纠偏",
+                        "before": before_txt[:40],
+                        "after": corrected_txt[:40],
+                        "original": before_txt,
+                        "corrected": corrected_txt,
+                    }
+                )
+
     return segments, diffs, updated_segments
 
 
@@ -1423,12 +1667,13 @@ def generate_minutes(
     extract_actions: bool = True,
     change_note: str | None = None,
     expected_version: int | None = None,
+    on_step: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     try:
         with db.no_autoflush:
             return _generate_minutes(
                 db, meeting_id, template_id, language, custom_instructions,
-                extract_actions, change_note, expected_version,
+                extract_actions, change_note, expected_version, on_step=on_step,
             )
     except Exception:
         db.rollback()
@@ -1444,7 +1689,15 @@ def _generate_minutes(
     extract_actions: bool,
     change_note: str | None,
     expected_version: int | None,
+    on_step: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
+    def _emit_step(idx: int, trace: dict[str, Any]) -> None:
+        if on_step is not None:
+            try:
+                on_step(idx, trace)
+            except Exception:
+                pass
+
     meeting = _require_meeting(db, meeting_id)
     lang = (language or meeting.language or "zh").strip().lower()
     traces: list[dict[str, Any]] = []
@@ -1464,51 +1717,55 @@ def _generate_minutes(
         )
 
     # Step 1: Organize Transcript
+    _emit_step(0, _make_trace(1, "organize_transcript", "正在执行转写口语整理与顺滑...", 1, status="running"))
     t1 = time.perf_counter()
     # Full generation must leave speaker boundaries, source text and timecodes intact.
     segments, updated_cnt, _ = _organize_transcript_core(db, meeting, merge_adjacent=False)
     if not any((s.cleaned_text or s.text or "").strip() for s in segments):
         raise ValueError("尚无文字稿，请先识别录音、导入文字稿或添加发言，再生成纪要。")
-    traces.append(
-        _make_trace(
-            1,
-            "organize_transcript",
-            f"清理口语填充词并修复标点（{len(segments)} 条，优化 {updated_cnt} 条）",
-            int((time.perf_counter() - t1) * 1000),
-        )
+    tr1 = _make_trace(
+        1,
+        "organize_transcript",
+        f"清理口语填充词并修复标点（{len(segments)} 条，优化 {updated_cnt} 条）",
+        int((time.perf_counter() - t1) * 1000),
     )
+    traces.append(tr1)
+    _emit_step(0, tr1)
 
     # Step 2: Terminology Correction
+    _emit_step(1, _make_trace(2, "correct_terminology", "正在对照术语表执行专业名词纠偏...", 1, status="running"))
     t2 = time.perf_counter()
     segments, term_diffs, term_seg_cnt = _correct_terminology_core(db, meeting)
-    traces.append(
-        _make_trace(
-            2,
-            "correct_terminology",
-            f"命中并修正 {len(term_diffs)} 处专业术语别名（涉及 {term_seg_cnt} 条转写）"
-            if term_diffs
-            else "未发现与术语表匹配的待纠正别名",
-            int((time.perf_counter() - t2) * 1000),
-            detail={"corrected_count": len(term_diffs)},
-        )
+    tr2 = _make_trace(
+        2,
+        "correct_terminology",
+        f"命中并修正 {len(term_diffs)} 处专业术语别名（涉及 {term_seg_cnt} 条转写）"
+        if term_diffs
+        else "未发现与术语表匹配的待纠正别名",
+        int((time.perf_counter() - t2) * 1000),
+        detail={"corrected_count": len(term_diffs)},
     )
+    traces.append(tr2)
+    _emit_step(1, tr2)
 
     # Step 3: Hybrid RAG Knowledge Retrieval
+    _emit_step(2, _make_trace(3, "retrieve_knowledge", "正在检索五大知识源构建 RAG 上下文...", 1, status="running"))
     t3 = time.perf_counter()
     seg_dicts = [_segment_to_dict(s) for s in segments]
     rag_query = f"{meeting.title} " + " ".join((s["cleaned_text"] or s["text"])[:80] for s in seg_dicts[:6])
     rag_res = retrieve_knowledge(db, meeting_id, query_text=rag_query, top_k=8, log_run=False)
-    traces.append(
-        _make_trace(
-            3,
-            "retrieve_knowledge",
-            f"检索 5 大知识源命中 {rag_res['total_hits']} 条高相关上下文",
-            int((time.perf_counter() - t3) * 1000),
-            detail={"hits": rag_res["total_hits"]},
-        )
+    tr3 = _make_trace(
+        3,
+        "retrieve_knowledge",
+        f"检索 5 大知识源命中 {rag_res['total_hits']} 条高相关上下文",
+        int((time.perf_counter() - t3) * 1000),
+        detail={"hits": rag_res["total_hits"]},
     )
+    traces.append(tr3)
+    _emit_step(2, tr3)
 
     # Step 4: Generate Structured Minutes (Summary / Sections / Decisions / Risks / Markdown)
+    _emit_step(3, _make_trace(4, "generate_minutes", "正在生成执行摘要、章节议题、决议与风险点...", 1, status="running"))
     t4 = time.perf_counter()
     participants_dicts = _meeting_participants_as_dicts(meeting)
     participant_names = [p["name"] for p in participants_dicts]
@@ -1611,6 +1868,17 @@ def _generate_minutes(
 
     # Step 5: finish all inference first. Save transcript cleanup, actions, document,
     # snapshot and run log together, including when this is the first version.
+    _emit_step(
+        3,
+        _make_trace(
+            4,
+            "generate_minutes",
+            f"已生成摘要、{len(sections)} 章节、{len(decisions)} 决议与 {len(risks)} 风险",
+            int((time.perf_counter() - t4) * 1000),
+        ),
+    )
+    if extract_actions:
+        _emit_step(4, _make_trace(5, "extract_action_items", "正在抽取行动待办事项与责任人...", 1, status="running"))
     t5 = time.perf_counter()
     proposed = _propose_action_items(db, meeting, lang) if extract_actions else []
     _begin_meeting_write(db, meeting, expected_version)
@@ -1713,16 +1981,18 @@ def _generate_minutes(
     )
     db.add(version_snapshot)
 
-    traces.append(
-        _make_trace(
-            4,
-            "generate_minutes",
-            f"生成摘要、{len(sections)} 章节、{len(decisions)} 决议与 {len(risks)} 风险，写入版本 v{next_version}",
-            int((time.perf_counter() - t4) * 1000),
-        )
+    tr4 = _make_trace(
+        4,
+        "generate_minutes",
+        f"生成摘要、{len(sections)} 章节、{len(decisions)} 决议与 {len(risks)} 风险，写入版本 v{next_version}",
+        int((time.perf_counter() - t4) * 1000),
     )
+    traces.append(tr4)
     if act_trace:
         traces.append(act_trace)
+        _emit_step(4, act_trace)
+    else:
+        _emit_step(4, _make_trace(5, "extract_action_items", "已跳过待办抽取", 1, status="completed"))
 
     out_summary = (
         f"全流程纪要 Agent 完成：生成纪要 v{next_version}（{len(sections)} 章节/{len(decisions)} 决议/{len(risks)} 风险），"
@@ -1995,95 +2265,270 @@ async def stream_voice_qa(
     traces: list[dict[str, Any]] = []
     step_no = 1
 
-    # 1. Intent Routing
-    t0 = time.perf_counter()
-    use_sql = include_sql and _should_trigger_sql(question)
-    route_desc = (
-        "触发：转写检索"
-        + (" + 混合 RAG 知识检索" if include_rag else "")
-        + (" + 只读 SQL Agent" if use_sql else "")
-    )
-    tr_route = _make_trace(step_no, "intent_router", route_desc, int((time.perf_counter() - t0) * 1000))
-    traces.append(tr_route)
-    step_no += 1
-    yield {"event": "trace", "data": tr_route}
-
-    # 2. Meeting Transcript Search
-    t1 = time.perf_counter()
-    transcript_hits = await anyio.to_thread.run_sync(
-        _search_meeting_transcripts, snapshot["segments"], question, 5
-    )
-    tr_trans = _make_trace(
-        step_no,
-        "transcript_search",
-        f"匹配到 {len(transcript_hits)} 条带时间戳发言片段",
-        int((time.perf_counter() - t1) * 1000),
-    )
-    traces.append(tr_trans)
-    step_no += 1
-    yield {"event": "trace", "data": tr_trans}
-
-    # 3. Hybrid RAG Knowledge Retrieval (offloaded off event loop)
+    # 1. Autonomous LLM Function-Calling Planning (when configured) or Deterministic Intent Routing
+    transcript_hits: list[dict[str, Any]] = []
     rag_hits: list[dict[str, Any]] = []
     rag_context_text = ""
-    if include_rag:
-        t2 = time.perf_counter()
-        rag_res = await anyio.to_thread.run_sync(
-            lambda: retrieve_knowledge(db, meeting_id, query_text=question, top_k=6, log_run=False)
-        )
-        rag_hits = rag_res["citations"]
-        rag_context_text = rag_res["context_text"]
-        tr_rag = _make_trace(
-            step_no,
-            "retrieve_knowledge",
-            f"检索知识库命中 {len(rag_hits)} 条参考资料",
-            int((time.perf_counter() - t2) * 1000),
-        )
-        traces.append(tr_rag)
-        step_no += 1
-        yield {"event": "trace", "data": tr_rag}
-
-    # 4. Optional Read-Only SQL Agent (offloaded off event loop)
     sql_result_payload: Optional[dict[str, Any]] = None
     sql_context_text = ""
-    if use_sql:
-        t3 = time.perf_counter()
-        try:
-            sql_res = await anyio.to_thread.run_sync(
-                lambda: meeting_sql_agent(db, question=question, meeting_id=meeting_id)
-            )
-            sql_result_payload = {
-                "sql": sql_res["sql"],
-                "columns": sql_res["columns"],
-                "rows": sql_res["rows"],
-                "row_count": sql_res["row_count"],
-                "summary": sql_res["summary"],
+
+    qa_tool_names = {"search_meeting_transcripts"}
+    if include_rag:
+        qa_tool_names.add("retrieve_knowledge")
+    if include_sql:
+        qa_tool_names.add("meeting_sql_agent")
+    qa_tools = [t for t in AGENT_TOOL_SCHEMAS if t["function"]["name"] in qa_tool_names]
+
+    used_llm_tool_calling = False
+    if snapshot["llm_config"].is_configured and qa_tools:
+        t_plan = time.perf_counter()
+        plan_messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    f"你是 MeetingMind 智能会议问答 Agent（当前会议：{meeting_title}，ID={meeting_id}）。"
+                    "请根据用户问题自主决定调用哪些只读工具收集证据："
+                    "询问会议发言细节调用 search_meeting_transcripts；"
+                    "涉及术语、项目背景、历史纪要或参会人背景调用 retrieve_knowledge；"
+                    "涉及跨会议统计、数量分布、排行榜、待办筛选清单或会议室/组织查询调用 meeting_sql_agent。"
+                ),
             }
-            sql_context_text = f"SQL: {sql_res['sql']}\nSummary: {sql_res['summary']}\nRows: {json.dumps(sql_res['rows'][:10], ensure_ascii=False)}"
-            tr_sql = _make_trace(
-                step_no,
-                "meeting_sql_agent",
-                f"执行只读 SELECT 返回 {sql_res['row_count']} 行",
-                int((time.perf_counter() - t3) * 1000),
+        ]
+        for turn in (history or [])[-4:]:
+            role = turn.get("role")
+            content = str(turn.get("content") or "").strip()
+            if role in {"user", "assistant"} and content:
+                plan_messages.append({"role": role, "content": content[:500]})
+        plan_messages.append({"role": "user", "content": question})
+
+        executed_keys: set[tuple[str, str]] = set()
+        for round_idx in range(2):
+            plan = await anyio.to_thread.run_sync(
+                lambda msgs=list(plan_messages): llm_service.chat_with_tools(
+                    messages=msgs,
+                    tools=qa_tools,
+                    db=None,
+                    llm_config=snapshot["llm_config"],
+                )
             )
-            traces.append(tr_sql)
-            step_no += 1
-            yield {"event": "trace", "data": tr_sql}
-            yield {"event": "sql_result", "data": sql_result_payload}
-        except SqlSafetyError as sec_err:
-            tr_sql = _make_trace(
-                step_no,
-                "meeting_sql_agent",
-                str(sec_err),
-                int((time.perf_counter() - t3) * 1000),
-                status="blocked",
+            if plan is None:
+                break
+            used_llm_tool_calling = True
+            tool_calls = plan.get("tool_calls") or []
+            if round_idx == 0:
+                planned_names = [tc["name"] for tc in tool_calls]
+                route_desc = (
+                    f"[LLM Function-Calling] 自主调度工具：{' + '.join(planned_names)}"
+                    if planned_names
+                    else "[LLM Function-Calling] 直接基于当前上下文作答"
+                )
+                tr_route = _make_trace(
+                    step_no,
+                    "intent_router",
+                    route_desc,
+                    int((time.perf_counter() - t_plan) * 1000),
+                    detail={"mode": "function_calling", "tools": planned_names},
+                )
+                traces.append(tr_route)
+                step_no += 1
+                yield {"event": "trace", "data": tr_route}
+
+            if not tool_calls:
+                break
+
+            plan_messages.append(plan["raw_message"])
+            any_new_exec = False
+            for tc in tool_calls:
+                fn_name = tc["name"]
+                fn_args = tc.get("arguments") or {}
+                call_key = (fn_name, json.dumps(fn_args, ensure_ascii=False, sort_keys=True))
+                if call_key in executed_keys:
+                    plan_messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": "该查询已在上一轮执行。"}
+                    )
+                    continue
+                executed_keys.add(call_key)
+                any_new_exec = True
+
+                if fn_name == "search_meeting_transcripts":
+                    t_tool = time.perf_counter()
+                    q_arg = str(fn_args.get("query") or question)
+                    k_arg = max(1, min(10, int(fn_args.get("top_k") or 5)))
+                    hits = await anyio.to_thread.run_sync(
+                        _search_meeting_transcripts, snapshot["segments"], q_arg, k_arg
+                    )
+                    transcript_hits = hits
+                    tr_t = _make_trace(
+                        step_no,
+                        "transcript_search",
+                        f"[Tool-Call] 检索转写命中 {len(hits)} 条带时间戳片段（query={q_arg[:30]}）",
+                        int((time.perf_counter() - t_tool) * 1000),
+                    )
+                    traces.append(tr_t)
+                    step_no += 1
+                    yield {"event": "trace", "data": tr_t}
+                    tool_out = "\n".join(f"[{h['timestamp']}] {h['speaker']}: {h['snippet']}" for h in hits) or "无匹配转写"
+                    plan_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_out[:1800]})
+
+                elif fn_name == "retrieve_knowledge" and include_rag:
+                    t_tool = time.perf_counter()
+                    q_arg = str(fn_args.get("query") or question)
+                    k_arg = max(1, min(12, int(fn_args.get("top_k") or 6)))
+                    rag_res = await anyio.to_thread.run_sync(
+                        lambda qv=q_arg, kv=k_arg: retrieve_knowledge(
+                            db, meeting_id, query_text=qv, top_k=kv, log_run=False
+                        )
+                    )
+                    rag_hits = rag_res["citations"]
+                    rag_context_text = rag_res["context_text"]
+                    tr_r = _make_trace(
+                        step_no,
+                        "retrieve_knowledge",
+                        f"[Tool-Call] 检索知识库命中 {len(rag_hits)} 条资料（query={q_arg[:30]}）",
+                        int((time.perf_counter() - t_tool) * 1000),
+                    )
+                    traces.append(tr_r)
+                    step_no += 1
+                    yield {"event": "trace", "data": tr_r}
+                    plan_messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": (rag_context_text or "无匹配资料")[:1800]}
+                    )
+
+                elif fn_name == "meeting_sql_agent" and include_sql:
+                    t_tool = time.perf_counter()
+                    q_arg = str(fn_args.get("question") or question)
+                    try:
+                        sql_res = await anyio.to_thread.run_sync(
+                            lambda qv=q_arg: meeting_sql_agent(db, question=qv, meeting_id=meeting_id)
+                        )
+                        sql_result_payload = {
+                            "sql": sql_res["sql"],
+                            "columns": sql_res["columns"],
+                            "rows": sql_res["rows"],
+                            "row_count": sql_res["row_count"],
+                            "summary": sql_res["summary"],
+                        }
+                        sql_context_text = (
+                            f"SQL: {sql_res['sql']}\nSummary: {sql_res['summary']}\n"
+                            f"Rows: {json.dumps(sql_res['rows'][:10], ensure_ascii=False)}"
+                        )
+                        tr_s = _make_trace(
+                            step_no,
+                            "meeting_sql_agent",
+                            f"[Tool-Call] 执行只读 SELECT 返回 {sql_res['row_count']} 行",
+                            int((time.perf_counter() - t_tool) * 1000),
+                        )
+                        traces.append(tr_s)
+                        step_no += 1
+                        yield {"event": "trace", "data": tr_s}
+                        yield {"event": "sql_result", "data": sql_result_payload}
+                        plan_messages.append(
+                            {"role": "tool", "tool_call_id": tc["id"], "content": sql_context_text[:1800]}
+                        )
+                    except SqlSafetyError as sec_err:
+                        tr_s = _make_trace(
+                            step_no,
+                            "meeting_sql_agent",
+                            str(sec_err),
+                            int((time.perf_counter() - t_tool) * 1000),
+                            status="blocked",
+                        )
+                        traces.append(tr_s)
+                        step_no += 1
+                        yield {"event": "trace", "data": tr_s}
+                        sql_context_text = str(sec_err)
+                        plan_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(sec_err)})
+                    except Exception as exc:
+                        logger.warning("SQL Tool-Call inside QA failed: %s", exc)
+                        plan_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": f"SQL 查询失败：{exc}"})
+            if not any_new_exec:
+                break
+
+    if not used_llm_tool_calling:
+        t0 = time.perf_counter()
+        use_sql = include_sql and _should_trigger_sql(question)
+        route_desc = (
+            "触发：转写检索"
+            + (" + 混合 RAG 知识检索" if include_rag else "")
+            + (" + 只读 SQL Agent" if use_sql else "")
+        )
+        tr_route = _make_trace(step_no, "intent_router", route_desc, int((time.perf_counter() - t0) * 1000))
+        traces.append(tr_route)
+        step_no += 1
+        yield {"event": "trace", "data": tr_route}
+
+        # 2. Meeting Transcript Search
+        t1 = time.perf_counter()
+        transcript_hits = await anyio.to_thread.run_sync(
+            _search_meeting_transcripts, snapshot["segments"], question, 5
+        )
+        tr_trans = _make_trace(
+            step_no,
+            "transcript_search",
+            f"匹配到 {len(transcript_hits)} 条带时间戳发言片段",
+            int((time.perf_counter() - t1) * 1000),
+        )
+        traces.append(tr_trans)
+        step_no += 1
+        yield {"event": "trace", "data": tr_trans}
+
+        # 3. Hybrid RAG Knowledge Retrieval (offloaded off event loop)
+        if include_rag:
+            t2 = time.perf_counter()
+            rag_res = await anyio.to_thread.run_sync(
+                lambda: retrieve_knowledge(db, meeting_id, query_text=question, top_k=6, log_run=False)
             )
-            traces.append(tr_sql)
+            rag_hits = rag_res["citations"]
+            rag_context_text = rag_res["context_text"]
+            tr_rag = _make_trace(
+                step_no,
+                "retrieve_knowledge",
+                f"检索知识库命中 {len(rag_hits)} 条参考资料",
+                int((time.perf_counter() - t2) * 1000),
+            )
+            traces.append(tr_rag)
             step_no += 1
-            yield {"event": "trace", "data": tr_sql}
-            sql_context_text = str(sec_err)
-        except Exception as exc:
-            logger.warning("SQL Agent inside QA failed: %s", exc)
+            yield {"event": "trace", "data": tr_rag}
+
+        # 4. Optional Read-Only SQL Agent (offloaded off event loop)
+        if use_sql:
+            t3 = time.perf_counter()
+            try:
+                sql_res = await anyio.to_thread.run_sync(
+                    lambda: meeting_sql_agent(db, question=question, meeting_id=meeting_id)
+                )
+                sql_result_payload = {
+                    "sql": sql_res["sql"],
+                    "columns": sql_res["columns"],
+                    "rows": sql_res["rows"],
+                    "row_count": sql_res["row_count"],
+                    "summary": sql_res["summary"],
+                }
+                sql_context_text = f"SQL: {sql_res['sql']}\nSummary: {sql_res['summary']}\nRows: {json.dumps(sql_res['rows'][:10], ensure_ascii=False)}"
+                tr_sql = _make_trace(
+                    step_no,
+                    "meeting_sql_agent",
+                    f"执行只读 SELECT 返回 {sql_res['row_count']} 行",
+                    int((time.perf_counter() - t3) * 1000),
+                )
+                traces.append(tr_sql)
+                step_no += 1
+                yield {"event": "trace", "data": tr_sql}
+                yield {"event": "sql_result", "data": sql_result_payload}
+            except SqlSafetyError as sec_err:
+                tr_sql = _make_trace(
+                    step_no,
+                    "meeting_sql_agent",
+                    str(sec_err),
+                    int((time.perf_counter() - t3) * 1000),
+                    status="blocked",
+                )
+                traces.append(tr_sql)
+                step_no += 1
+                yield {"event": "trace", "data": tr_sql}
+                sql_context_text = str(sec_err)
+            except Exception as exc:
+                logger.warning("SQL Agent inside QA failed: %s", exc)
 
     # 5. Emit Combined Citations
     combined_citations: list[dict[str, Any]] = list(transcript_hits[:4])
@@ -2582,14 +3027,240 @@ def test_llm_connection(
     llm_base_url: str | None = None,
     llm_api_key: str | None = None,
     llm_model: str | None = None,
+    target: str = "llm",
+    embedding_base_url: str | None = None,
+    embedding_api_key: str | None = None,
+    embedding_model: str | None = None,
+    asr_mode: str | None = None,
+    asr_base_url: str | None = None,
+    asr_api_key: str | None = None,
+    asr_model: str | None = None,
 ) -> dict[str, Any]:
-    """Test external LLM connectivity or report built-in offline NLP engine readiness."""
-    return llm_service.test_connection(
-        db=db,
-        llm_base_url=llm_base_url,
-        llm_api_key=llm_api_key,
-        llm_model=llm_model,
+    """Test connectivity/readiness for external LLM, Embedding vector model, or ASR speech service."""
+    tgt = (target or "llm").strip().lower()
+    if tgt == "llm":
+        return llm_service.test_connection(
+            db=db,
+            llm_base_url=llm_base_url,
+            llm_api_key=llm_api_key,
+            llm_model=llm_model,
+        )
+
+    runtime = get_runtime_settings(db)
+    t0 = time.perf_counter()
+
+    if tgt == "embedding":
+        eff_base = (
+            (embedding_base_url if embedding_base_url is not None else runtime.get("embedding_base_url"))
+            or (llm_base_url if llm_base_url is not None else runtime.get("llm_base_url"))
+            or "https://api.openai.com/v1"
+        ).strip().rstrip("/")
+        eff_key = (
+            embedding_api_key if embedding_api_key is not None else runtime.get("embedding_api_key", "")
+        ).strip()
+        if not eff_key and eff_base == (runtime.get("llm_base_url") or "").strip().rstrip("/"):
+            eff_key = (runtime.get("llm_api_key") or "").strip()
+        eff_model = (
+            (embedding_model if embedding_model is not None else runtime.get("embedding_model"))
+            or "text-embedding-3-small"
+        ).strip()
+        if not eff_key:
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": True,
+                "mode": "hybrid_bm25_tfidf",
+                "model": "Local BM25 + Char-Ngram TF-IDF",
+                "base_url": eff_base,
+                "latency_ms": latency_ms,
+                "message": "未配置 Embedding API Key，当前已启用内置稀疏混合检索（BM25 + 字符 N-gram TF-IDF）",
+            }
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(
+                    f"{eff_base}/embeddings",
+                    headers={"Authorization": f"Bearer {eff_key}", "Content-Type": "application/json"},
+                    json={"model": eff_model, "input": ["MeetingMind connectivity probe"]},
+                )
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            if 200 <= resp.status_code < 300:
+                payload = resp.json()
+                dim = len(payload.get("data", [{}])[0].get("embedding") or [])
+                return {
+                    "ok": True,
+                    "mode": "external_embedding",
+                    "model": eff_model,
+                    "base_url": eff_base,
+                    "latency_ms": latency_ms,
+                    "message": f"Embedding 向量服务连通正常（{eff_model}，维度 {dim}，耗时 {latency_ms}ms）",
+                }
+            return {
+                "ok": False,
+                "mode": "external_embedding",
+                "model": eff_model,
+                "base_url": eff_base,
+                "latency_ms": latency_ms,
+                "message": f"Embedding 接口返回 HTTP {resp.status_code}：{resp.text[:160].strip() or '请检查模型和凭据'}",
+            }
+        except Exception as exc:
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "mode": "external_embedding",
+                "model": eff_model,
+                "base_url": eff_base,
+                "latency_ms": latency_ms,
+                "message": f"无法连接 Embedding 服务（{exc}）；RAG 检索时将自动降级为内置 BM25 + TF-IDF",
+            }
+
+    if tgt == "asr":
+        merged = dict(runtime)
+        if asr_mode is not None:
+            merged["asr_mode"] = asr_mode
+        if asr_base_url is not None:
+            merged["asr_base_url"] = asr_base_url
+        if asr_api_key is not None:
+            merged["asr_api_key"] = asr_api_key
+        if asr_model is not None:
+            merged["asr_model"] = asr_model
+        mode = canonical_mode(merged)
+        eff_base = (merged.get("asr_base_url") or merged.get("llm_base_url") or "https://api.openai.com/v1").strip().rstrip("/")
+        eff_model = (merged.get("asr_model") or "whisper-1").strip()
+        if mode == "openai_whisper":
+            eff_key = (merged.get("asr_api_key") or "").strip()
+            if not eff_key and eff_base == (merged.get("llm_base_url") or "").strip().rstrip("/"):
+                eff_key = (merged.get("llm_api_key") or "").strip()
+            if not eff_key:
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                return {
+                    "ok": False,
+                    "mode": "openai_whisper",
+                    "model": eff_model,
+                    "base_url": eff_base,
+                    "latency_ms": latency_ms,
+                    "message": "云端语音识别模式缺少 ASR API Key，请填写后重试。",
+                }
+            try:
+                with httpx.Client(timeout=8.0) as client:
+                    resp = client.get(f"{eff_base}/models", headers={"Authorization": f"Bearer {eff_key}"})
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                if 200 <= resp.status_code < 300:
+                    return {
+                        "ok": True,
+                        "mode": "openai_whisper",
+                        "model": eff_model,
+                        "base_url": eff_base,
+                        "latency_ms": latency_ms,
+                        "message": f"云端语音识别服务连通正常（{eff_model}，耗时 {latency_ms}ms）",
+                    }
+                return {
+                    "ok": False,
+                    "mode": "openai_whisper",
+                    "model": eff_model,
+                    "base_url": eff_base,
+                    "latency_ms": latency_ms,
+                    "message": f"云端语音服务返回 HTTP {resp.status_code}，请核对 Base URL 与 API Key。",
+                }
+            except Exception as exc:
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                return {
+                    "ok": False,
+                    "mode": "openai_whisper",
+                    "model": eff_model,
+                    "base_url": eff_base,
+                    "latency_ms": latency_ms,
+                    "message": f"无法连接云端语音识别服务（{exc}）",
+                }
+
+        model_dir = bundled_model()
+        has_fw = False
+        try:
+            import faster_whisper  # noqa: F401
+            has_fw = True
+        except ImportError:
+            has_fw = False
+        latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        if has_fw and (model_dir is not None or mode == "faster_whisper"):
+            return {
+                "ok": True,
+                "mode": "faster_whisper",
+                "model": str(model_dir) if model_dir else eff_model,
+                "base_url": "local",
+                "latency_ms": latency_ms,
+                "message": "本地 faster-whisper 离线语音识别引擎已就绪",
+            }
+        return {
+            "ok": False,
+            "mode": "local_energy_vad",
+            "model": eff_model,
+            "base_url": "local",
+            "latency_ms": latency_ms,
+            "message": "当前环境未检测到本地 faster-whisper 模型文件，请切换为云端 Whisper API 或运行 scripts/prepare_offline_model.py 准备离线模型。",
+        }
+
+    return {
+        "ok": False,
+        "mode": tgt,
+        "model": "",
+        "base_url": "",
+        "latency_ms": 1,
+        "message": f"不支持的连通性检测目标：{target}",
+    }
+
+
+def archive_minutes_to_knowledge(db: Session, meeting_id: int) -> KnowledgeDocument:
+    """Upsert a meeting's current minutes document into knowledge_documents (category='historical_minutes')."""
+    meeting = _require_meeting(db, meeting_id)
+    doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
+    if not doc:
+        raise LookupError(f"会议 #{meeting_id} 尚未生成纪要文档，无法归档至知识库")
+
+    content = (doc.markdown_content or "").strip() or (doc.summary or "").strip()
+    if not content:
+        raise ValueError("当前纪要内容为空，无法归档至知识库")
+
+    existing = (
+        db.query(KnowledgeDocument)
+        .filter(
+            KnowledgeDocument.meeting_id == meeting_id,
+            KnowledgeDocument.category == "historical_minutes",
+        )
+        .first()
     )
+    now = utc_now()
+    tags_parts = ["历史纪要", f"v{doc.current_version}"]
+    if meeting.scene_type:
+        tags_parts.append(meeting.scene_type)
+    tags_str = ",".join(dict.fromkeys(tags_parts))
+
+    if existing is not None:
+        existing.title = doc.title[:300]
+        existing.organization_id = meeting.organization_id
+        existing.content = content
+        existing.tags = tags_str
+        existing.updated_at = now
+        target_doc = existing
+    else:
+        target_doc = KnowledgeDocument(
+            title=doc.title[:300],
+            category="historical_minutes",
+            organization_id=meeting.organization_id,
+            meeting_id=meeting_id,
+            content=content,
+            tags=tags_str,
+            source_filename=f"meeting_{meeting_id}_minutes_v{doc.current_version}.md",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(target_doc)
+
+    if doc.status != "published":
+        doc.status = "published"
+        doc.updated_at = now
+
+    db.commit()
+    db.refresh(target_doc)
+    invalidate_rag_cache()
+    return target_doc
 
 
 def quick_translate_text(
@@ -2636,21 +3307,28 @@ def _parse_json_list_safe(raw: str | None) -> list[Any]:
 def prefers_saved_markdown(db: Session, doc: MinutesDocument) -> bool:
     """A body-only revision must not be shadowed by its older structured extract.
 
-    Compare immutable snapshots in SQLite so old databases and rollbacks work
-    without a migration or loading every version into the application.
+    Compare against the earliest snapshot sharing the current structured fields so
+    structured card edits and rollbacks cleanly restore structured rendering while
+    manual Markdown-only revisions keep prefer_markdown=True.
     """
     if not any(_parse_json_list_safe(raw) for raw in (doc.sections_json, doc.decisions_json, doc.risks_json)):
         return bool(doc.markdown_content)
     if doc.current_version <= 1:
         return False
-    return db.query(MinutesVersion.id).filter(
-        MinutesVersion.minutes_id == doc.id,
-        MinutesVersion.version_number < doc.current_version,
-        MinutesVersion.markdown_content != doc.markdown_content,
-        MinutesVersion.sections_json == doc.sections_json,
-        MinutesVersion.decisions_json == doc.decisions_json,
-        MinutesVersion.risks_json == doc.risks_json,
-    ).first() is not None
+    earliest = (
+        db.query(MinutesVersion)
+        .filter(
+            MinutesVersion.minutes_id == doc.id,
+            MinutesVersion.sections_json == doc.sections_json,
+            MinutesVersion.decisions_json == doc.decisions_json,
+            MinutesVersion.risks_json == doc.risks_json,
+        )
+        .order_by(MinutesVersion.version_number.asc())
+        .first()
+    )
+    if earliest is None or earliest.version_number >= doc.current_version:
+        return False
+    return earliest.markdown_content != doc.markdown_content
 
 
 def export_minutes_report(

@@ -29,6 +29,8 @@ from app.prompts.templates import (
     SECTIONS_PROMPT,
     SQL_AGENT_PROMPT,
     SUMMARY_PROMPT,
+    TERMINOLOGY_CORRECTION_PROMPT,
+    TRANSCRIPT_ORGANIZE_PROMPT,
     TRANSLATION_POLISH_PROMPT,
     render_prompt,
 )
@@ -1015,6 +1017,166 @@ class LLMService:
                 yield text[idx : idx + step]
                 if delay_sec > 0:
                     await asyncio.sleep(delay_sec)
+
+    # --- OpenAI-Compatible Function Calling / Tool Orchestration ---
+    def chat_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        db: Session | None = None,
+        llm_config: LLMConfig | None = None,
+        timeout: float = 15.0,
+    ) -> Optional[dict[str, Any]]:
+        """Invoke an OpenAI-compatible model with tool schemas; return parsed tool_calls or None on fallback."""
+        cfg = llm_config if llm_config is not None else get_llm_config(db)
+        if not cfg.is_configured or not tools:
+            return None
+        url = f"{cfg.base_url}/chat/completions"
+        payload = {
+            "model": cfg.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": 0.0,
+            "max_tokens": 1024,
+        }
+        try:
+            client = self._get_sync_client()
+            resp = client.post(url, headers=self._headers(cfg), json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            message = data["choices"][0]["message"]
+        except Exception as exc:
+            logger.warning("LLM tool-calling API unavailable (%s); falling back to heuristic routing.", exc)
+            return None
+
+        raw_calls = message.get("tool_calls") or []
+        parsed_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(raw_calls):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            fn_name = str(fn.get("name") or "").strip()
+            if not fn_name:
+                continue
+            raw_args = fn.get("arguments")
+            parsed_args: dict[str, Any] = {}
+            if isinstance(raw_args, dict):
+                parsed_args = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                except Exception:
+                    parsed_args = {}
+            parsed_calls.append(
+                {
+                    "id": str(tc.get("id") or f"call_{idx + 1}"),
+                    "name": fn_name,
+                    "arguments": parsed_args,
+                }
+            )
+        return {
+            "tool_calls": parsed_calls,
+            "content": str(message.get("content") or "").strip(),
+            "raw_message": message,
+        }
+
+    # --- Transcript Smoothing & Contextual Terminology Correction (Online LLM + Offline None) ---
+    def organize_utterance(
+        self,
+        db: Session | None,
+        speaker_name: str,
+        raw_text: str,
+        language: str = "zh",
+        llm_config: LLMConfig | None = None,
+    ) -> Optional[str]:
+        """Use TRANSCRIPT_ORGANIZE_PROMPT when an external LLM is configured; return None offline."""
+        cfg = llm_config if llm_config is not None else get_llm_config(db)
+        text = (raw_text or "").strip()
+        if not cfg.is_configured or len(text) < 4:
+            return None
+        sys_p, usr_p = render_prompt(
+            TRANSCRIPT_ORGANIZE_PROMPT,
+            language=language or "zh",
+            speaker_name=speaker_name or "发言人",
+            raw_text=text[:1500],
+        )
+        llm_out = self.chat_completion_sync(
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+            db=db,
+            temperature=0.1,
+            max_tokens=600,
+            llm_config=cfg,
+        )
+        if not llm_out:
+            return None
+        cleaned = llm_out.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'", "“", "「"}:
+            cleaned = cleaned[1:-1].strip()
+        return cleaned or None
+
+    def correct_terminology_with_llm(
+        self,
+        db: Session | None,
+        text: str,
+        glossary_terms: list[dict[str, Any]],
+        language: str = "zh",
+        llm_config: LLMConfig | None = None,
+    ) -> Optional[dict[str, Any]]:
+        """Use TERMINOLOGY_CORRECTION_PROMPT to fix contextual homophones when an LLM is configured."""
+        cfg = llm_config if llm_config is not None else get_llm_config(db)
+        clean_text = (text or "").strip()
+        if not cfg.is_configured or not clean_text or not glossary_terms:
+            return None
+        glossary_lines = []
+        for g in glossary_terms[:60]:
+            src = str(g.get("source_term") or "").strip()
+            tgt = str(g.get("target_term") or "").strip()
+            aliases = str(g.get("aliases") or "").strip()
+            if not src:
+                continue
+            entry = src
+            if tgt:
+                entry += f" ({tgt})"
+            if aliases:
+                entry += f" | 常见误识别: {aliases}"
+            glossary_lines.append(f"- {entry}")
+        if not glossary_lines:
+            return None
+
+        sys_p, usr_p = render_prompt(
+            TERMINOLOGY_CORRECTION_PROMPT,
+            language=language or "zh",
+            glossary="\n".join(glossary_lines),
+            text=clean_text[:1500],
+        )
+        llm_out = self.chat_completion_sync(
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+            db=db,
+            temperature=0.0,
+            max_tokens=800,
+            llm_config=cfg,
+        )
+        parsed = extract_json_payload(llm_out or "")
+        if not isinstance(parsed, dict):
+            return None
+        corrected = str(parsed.get("corrected_text") or "").strip()
+        raw_reps = parsed.get("replacements")
+        replacements: list[dict[str, str]] = []
+        if isinstance(raw_reps, list):
+            for rep in raw_reps:
+                if not isinstance(rep, dict):
+                    continue
+                orig = str(rep.get("original") or "").strip()
+                corr = str(rep.get("corrected") or "").strip()
+                term = str(rep.get("term") or corr).strip()
+                if orig and corr and orig != corr:
+                    replacements.append({"original": orig, "corrected": corr, "term": term})
+        if not corrected:
+            return None
+        return {"corrected_text": corrected, "replacements": replacements}
 
     # -----------------------------------------------------------------------
     # High-Level Task Methods (Online LLM -> Seamless Offline NLP Engine)
