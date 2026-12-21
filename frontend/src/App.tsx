@@ -256,6 +256,7 @@ function AppShell() {
         <AdminPage
           initialModule={adminModule}
           onOpenMeeting={(id, tab) => void handleOpenMeeting(id, tab)}
+          onMeetingUpdated={handleMeetingLoaded}
           onMeetingDeleted={handleMeetingDeleted}
           onHealthChanged={() => checkHealth(false)}
         />

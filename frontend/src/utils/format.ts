@@ -44,6 +44,13 @@ export function formatLocalDateTimeInput(date: Date = new Date()): string {
   )}:${pad(date.getMinutes())}`;
 }
 
+export function formatApiDateTimeInput(iso?: string | null): string {
+  if (!iso) return '';
+  const d = parseApiTime(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return formatLocalDateTimeInput(d);
+}
+
 export function parseTimestampToSeconds(raw: string | number | null | undefined): number | null {
   if (raw == null) return null;
   if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;

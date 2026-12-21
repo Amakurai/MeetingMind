@@ -44,6 +44,9 @@ export const Modal: React.FC<ModalProps> = ({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className={`w-full ${SIZE_MAP[size]} bg-white rounded-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[88vh] overflow-hidden mm-dialog-enter`}
         onClick={(e) => e.stopPropagation()}
       >

@@ -33,6 +33,7 @@ import type {
   DashboardStats,
   Meeting,
   MeetingRoom,
+  MeetingTemplate,
   MinutesDocument,
   Organization,
   Participant,
@@ -41,7 +42,9 @@ import type {
 } from '../types';
 import {
   ACTION_STATUS_META,
+  formatApiDateTimeInput,
   formatDateTime,
+  formatLocalDateTimeInput,
   formatSeconds,
   MEETING_STATUS_META,
   MINUTES_STATUS_META,
@@ -100,6 +103,7 @@ export type AdminModule =
 interface AdminPageProps {
   initialModule?: AdminModule;
   onOpenMeeting: (meetingId: number, tab?: WorkbenchTab) => void;
+  onMeetingUpdated?: (meeting: Meeting) => void;
   onMeetingDeleted?: (meetingId: number) => void;
   onHealthChanged?: () => void;
 }
@@ -134,6 +138,7 @@ const STATUS_BAR: Record<string, string> = {
 export const AdminPage: React.FC<AdminPageProps> = ({
   initialModule = 'organizations',
   onOpenMeeting,
+  onMeetingUpdated,
   onMeetingDeleted,
   onHealthChanged,
 }) => {
@@ -165,6 +170,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [rooms, setRooms] = useState<MeetingRoom[]>([]);
   const [participants, setParticipants] = useState<Participant[]>([]);
+  const [templates, setTemplates] = useState<MeetingTemplate[]>([]);
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [minutesList, setMinutesList] = useState<MinutesDocument[]>([]);
   const [actionItems, setActionItems] = useState<ActionItem[]>([]);
@@ -213,6 +219,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     organization_id: '',
   });
 
+  const [meetingModal, setMeetingModal] = useState<{ open: boolean; item: Meeting | null }>({ open: false, item: null });
+  const [meetingForm, setMeetingForm] = useState({
+    title: '',
+    scene_type: 'meeting',
+    status: 'scheduled',
+    language: 'zh',
+    target_language: 'en',
+    organization_id: '',
+    room_id: '',
+    template_id: '',
+    host_id: '',
+    scheduled_start: '',
+    participant_ids: [] as number[],
+  });
+
   const [actModal, setActModal] = useState<{ open: boolean; item: ActionItem | null }>({ open: false, item: null });
   const [actForm, setActForm] = useState({
     meeting_id: '',
@@ -227,12 +248,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [dash, ana, o, r, p, m, min, act, st] = await Promise.all([
+      const [dash, ana, o, r, p, tpls, m, min, act, st] = await Promise.all([
         api.getDashboard().catch(() => null),
         api.getAdminAnalytics().catch(() => null),
         api.listOrganizations().catch(() => []),
         api.listRooms().catch(() => []),
         api.listParticipants().catch(() => []),
+        api.listTemplates().catch(() => []),
         api.listMeetings().catch(() => []),
         api.listAdminMinutes().catch(() => []),
         api.listActionItems().catch(() => []),
@@ -243,6 +265,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setOrgs(o);
       setRooms(r);
       setParticipants(p);
+      setTemplates(tpls);
       setMeetings(m);
       setMinutesList(min);
       setActionItems(act);
@@ -264,6 +287,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   }, []);
 
   const orgMap = useMemo(() => new Map(orgs.map((o) => [o.id, o.name])), [orgs]);
+  const roomMap = useMemo(() => new Map(rooms.map((r) => [r.id, r.name])), [rooms]);
+  const participantMap = useMemo(() => new Map(participants.map((p) => [p.id, p.name])), [participants]);
   const meetingMap = useMemo(() => new Map(meetings.map((m) => [m.id, m.title])), [meetings]);
 
   const kw = keyword.trim().toLowerCase();
@@ -310,9 +335,17 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       meetings.filter((m) => {
         if (meetingStatusFilter !== 'all' && m.status !== meetingStatusFilter) return false;
         if (!kw) return true;
-        return m.title.toLowerCase().includes(kw);
+        const orgName = m.organization_name || (m.organization_id ? orgMap.get(m.organization_id) : '') || '';
+        const roomName = m.room_name || (m.room_id ? roomMap.get(m.room_id) : '') || '';
+        const hostName = m.host_name || (m.host_id ? participantMap.get(m.host_id) : '') || '';
+        return (
+          m.title.toLowerCase().includes(kw) ||
+          orgName.toLowerCase().includes(kw) ||
+          roomName.toLowerCase().includes(kw) ||
+          hostName.toLowerCase().includes(kw)
+        );
       }),
-    [meetings, kw, meetingStatusFilter]
+    [meetings, kw, meetingStatusFilter, orgMap, roomMap, participantMap]
   );
 
   const filteredMinutes = useMemo(
@@ -503,6 +536,97 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       notify('已删除参会人', 'info');
     } catch (e) {
       notify((e as Error).message, 'error');
+    }
+  };
+
+  // --- Meeting Handlers ---
+  const extractMeetingParticipantIds = (item?: Meeting | null): number[] => {
+    if (!item) return [];
+    if (Array.isArray(item.participant_ids) && item.participant_ids.length > 0) {
+      return Array.from(new Set(item.participant_ids));
+    }
+    const ids = (item.participants || [])
+      .map((p) => p.participant_id ?? p.participant?.id)
+      .filter((id): id is number => typeof id === 'number');
+    return Array.from(new Set(ids));
+  };
+
+  const openMeeting = (item?: Meeting) => {
+    setMeetingModal({ open: true, item: item || null });
+    if (item) {
+      setMeetingForm({
+        title: item.title || '',
+        scene_type: item.scene_type || 'meeting',
+        status: item.status || 'scheduled',
+        language: item.language || 'zh',
+        target_language: item.target_language || 'en',
+        organization_id: item.organization_id ? String(item.organization_id) : '',
+        room_id: item.room_id ? String(item.room_id) : '',
+        template_id: item.template_id ? String(item.template_id) : '',
+        host_id: item.host_id ? String(item.host_id) : '',
+        scheduled_start: formatApiDateTimeInput(item.scheduled_start),
+        participant_ids: extractMeetingParticipantIds(item),
+      });
+    } else {
+      setMeetingForm({
+        title: '',
+        scene_type: 'meeting',
+        status: 'scheduled',
+        language: 'zh',
+        target_language: 'en',
+        organization_id: orgs[0] ? String(orgs[0].id) : '',
+        room_id: rooms[0] ? String(rooms[0].id) : '',
+        template_id: templates[0] ? String(templates[0].id) : '',
+        host_id: participants[0] ? String(participants[0].id) : '',
+        scheduled_start: formatLocalDateTimeInput(new Date()),
+        participant_ids: participants.slice(0, 3).map((p) => p.id),
+      });
+    }
+  };
+
+  const toggleMeetingParticipant = (pid: number) => {
+    setMeetingForm((prev) => ({
+      ...prev,
+      participant_ids: prev.participant_ids.includes(pid)
+        ? prev.participant_ids.filter((id) => id !== pid)
+        : [...prev.participant_ids, pid],
+    }));
+  };
+
+  const saveMeeting = async () => {
+    const title = meetingForm.title.trim();
+    if (!title) return notify('请填写会议标题', 'error');
+    const parsedStart = meetingForm.scheduled_start ? new Date(meetingForm.scheduled_start) : null;
+    const scheduledIso =
+      parsedStart && !Number.isNaN(parsedStart.getTime()) ? parsedStart.toISOString() : null;
+    setSaving(true);
+    try {
+      const payload = {
+        title,
+        scene_type: meetingForm.scene_type,
+        status: meetingForm.status,
+        language: meetingForm.language,
+        target_language: meetingForm.target_language,
+        organization_id: meetingForm.organization_id ? Number(meetingForm.organization_id) : null,
+        room_id: meetingForm.room_id ? Number(meetingForm.room_id) : null,
+        template_id: meetingForm.template_id ? Number(meetingForm.template_id) : null,
+        host_id: meetingForm.host_id ? Number(meetingForm.host_id) : null,
+        scheduled_start: meetingModal.item ? scheduledIso : scheduledIso ?? undefined,
+        participant_ids: meetingForm.participant_ids,
+      };
+      if (meetingModal.item) {
+        const updated = await api.updateMeeting(meetingModal.item.id, payload);
+        onMeetingUpdated?.(updated);
+      } else {
+        await api.createMeeting(payload);
+      }
+      setMeetingModal({ open: false, item: null });
+      await loadAll();
+      notify(meetingModal.item ? '会议信息已更新' : '会议创建成功', 'success');
+    } catch (e) {
+      notify((e as Error).message, 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -999,6 +1123,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   <Plus className="w-3.5 h-3.5" /> 新增参会人
                 </button>
               )}
+              {module === 'meetings' && (
+                <button
+                  onClick={() => openMeeting()}
+                  className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" /> 新增会议
+                </button>
+              )}
               {module === 'action_items' && (
                 <>
                   <button
@@ -1185,7 +1317,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   <th className="py-2.5 px-4">语言方向</th>
                   <th className="py-2.5 px-4">状态切换</th>
                   <th className="py-2.5 px-4">开始时间</th>
-                  <th className="py-2.5 px-4 text-right w-32">操作</th>
+                  <th className="py-2.5 px-4 text-right w-44">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1200,9 +1332,22 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   filteredMeetings.map((m) => {
                     const scene = SCENE_META[m.scene_type] || SCENE_META.meeting;
                     const st = MEETING_STATUS_META[m.status] || MEETING_STATUS_META.scheduled;
+                    const metaParts = [
+                      m.organization_name || (m.organization_id ? orgMap.get(m.organization_id) : ''),
+                      m.room_name || (m.room_id ? roomMap.get(m.room_id) : ''),
+                      m.host_name || (m.host_id ? participantMap.get(m.host_id) : ''),
+                      m.participants && m.participants.length > 0 ? `${m.participants.length} 人参会` : '',
+                    ].filter(Boolean);
                     return (
                       <tr key={m.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-4 font-semibold text-slate-900">{m.title}</td>
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-slate-900">{m.title}</div>
+                          {metaParts.length > 0 && (
+                            <div className="text-[11px] text-slate-400 mt-0.5 truncate max-w-md">
+                              {metaParts.join(' · ')}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-3 px-4">
                           <span className={`px-2 py-0.5 rounded-full text-[11px] border ${scene.bg} ${scene.color} ${scene.border}`}>
                             {scene.label}
@@ -1216,7 +1361,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             value={m.status}
                             onChange={async (e) => {
                               try {
-                                await api.updateMeeting(m.id, { status: e.target.value });
+                                const updated = await api.updateMeeting(m.id, { status: e.target.value });
+                                onMeetingUpdated?.(updated);
                                 await loadAll();
                                 notify('会议状态已更新', 'success');
                               } catch (err) {
@@ -1232,12 +1378,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           </select>
                         </td>
                         <td className="py-3 px-4 text-slate-500">{formatDateTime(m.scheduled_start || m.created_at)}</td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
                           <button
                             onClick={() => onOpenMeeting(m.id, 'transcript')}
                             className="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px] font-medium inline-flex items-center gap-1 mr-1"
                           >
                             工作台 <ExternalLink className="w-3 h-3" />
+                          </button>
+                          <button
+                            onClick={() => openMeeting(m)}
+                            title="编辑会议"
+                            aria-label={`编辑会议 ${m.title}`}
+                            className="p-1.5 text-slate-400 hover:text-indigo-600 mr-0.5"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
                           </button>
                           <button
                             onClick={async () => {
@@ -1257,6 +1411,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                 notify(`删除失败：${(err as Error).message}`, 'error');
                               }
                             }}
+                            title="删除会议"
+                            aria-label={`删除会议 ${m.title}`}
                             className="p-1.5 text-slate-400 hover:text-rose-600"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -1809,6 +1965,244 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               <label className="block font-medium text-slate-700 mb-1">专长领域</label>
               <input type="text" value={partForm.expertise} onChange={(e) => setPartForm({ ...partForm, expertise: e.target.value })} placeholder="例如：大模型推理, RAG" className="w-full h-9 px-3 rounded-lg border border-slate-200" />
             </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Meeting Modal */}
+      <Modal
+        open={meetingModal.open}
+        onClose={() => setMeetingModal({ open: false, item: null })}
+        size="lg"
+        title={meetingModal.item ? '编辑会议信息' : '新增会议'}
+        subtitle="配置会议场景、状态、语言方向、组织、会议室、纪要模板、主持人与参会人员"
+        footer={
+          <>
+            <button
+              onClick={() => setMeetingModal({ open: false, item: null })}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs"
+            >
+              取消
+            </button>
+            <button
+              onClick={saveMeeting}
+              disabled={saving}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              保存会议
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3.5 text-xs">
+          <div>
+            <label htmlFor="admin-meeting-title" className="block font-medium text-slate-700 mb-1">
+              会议标题 *
+            </label>
+            <input
+              id="admin-meeting-title"
+              type="text"
+              value={meetingForm.title}
+              onChange={(e) => setMeetingForm({ ...meetingForm, title: e.target.value })}
+              placeholder="例如：Q4 产品与研发架构评审会"
+              className="w-full h-9 px-3 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <label htmlFor="admin-meeting-scene" className="block font-medium text-slate-700 mb-1">
+                适用场景
+              </label>
+              <select
+                id="admin-meeting-scene"
+                value={meetingForm.scene_type}
+                onChange={(e) => setMeetingForm({ ...meetingForm, scene_type: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="meeting">项目会议</option>
+                <option value="classroom">高校课堂</option>
+                <option value="interview">客户访谈</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="admin-meeting-status" className="block font-medium text-slate-700 mb-1">
+                会议状态
+              </label>
+              <select
+                id="admin-meeting-status"
+                value={meetingForm.status}
+                onChange={(e) => setMeetingForm({ ...meetingForm, status: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="scheduled">待开始</option>
+                <option value="in_progress">进行中</option>
+                <option value="completed">已完成</option>
+                <option value="archived">已归档</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="admin-meeting-lang" className="block font-medium text-slate-700 mb-1">
+                源语言
+              </label>
+              <select
+                id="admin-meeting-lang"
+                value={meetingForm.language}
+                onChange={(e) => setMeetingForm({ ...meetingForm, language: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="zh">中文 (ZH)</option>
+                <option value="en">English (EN)</option>
+                <option value="ja">日本語 (JA)</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="admin-meeting-target-lang" className="block font-medium text-slate-700 mb-1">
+                目标翻译语言
+              </label>
+              <select
+                id="admin-meeting-target-lang"
+                value={meetingForm.target_language}
+                onChange={(e) => setMeetingForm({ ...meetingForm, target_language: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="en">English (EN)</option>
+                <option value="zh">中文 (ZH)</option>
+                <option value="ja">日本語 (JA)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="admin-meeting-org" className="block font-medium text-slate-700 mb-1">
+                所属组织
+              </label>
+              <select
+                id="admin-meeting-org"
+                value={meetingForm.organization_id}
+                onChange={(e) => setMeetingForm({ ...meetingForm, organization_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">不限组织</option>
+                {orgs.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.name} ({o.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="admin-meeting-room" className="block font-medium text-slate-700 mb-1">
+                会议室
+              </label>
+              <select
+                id="admin-meeting-room"
+                value={meetingForm.room_id}
+                onChange={(e) => setMeetingForm({ ...meetingForm, room_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">线上会议 / 未分配</option>
+                {rooms.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} · {r.location || `${r.capacity}人`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="admin-meeting-template" className="block font-medium text-slate-700 mb-1">
+                会议纪要模板
+              </label>
+              <select
+                id="admin-meeting-template"
+                value={meetingForm.template_id}
+                onChange={(e) => setMeetingForm({ ...meetingForm, template_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">自动匹配默认模板</option>
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="admin-meeting-host" className="block font-medium text-slate-700 mb-1">
+                主持人
+              </label>
+              <select
+                id="admin-meeting-host"
+                value={meetingForm.host_id}
+                onChange={(e) => setMeetingForm({ ...meetingForm, host_id: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              >
+                <option value="">未指定</option>
+                {participants.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                    {p.role_title ? ` (${p.role_title})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="admin-meeting-start" className="block font-medium text-slate-700 mb-1">
+                会议开始时间
+              </label>
+              <input
+                id="admin-meeting-start"
+                type="datetime-local"
+                value={meetingForm.scheduled_start}
+                onChange={(e) => setMeetingForm({ ...meetingForm, scheduled_start: e.target.value })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="font-medium text-slate-700 mb-1.5">
+              参会人员多选（已选 {meetingForm.participant_ids.length} 人）
+            </div>
+            {participants.length === 0 ? (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-400">
+                暂无可选参会人，可先在「参会人管理」中新增
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-40 overflow-y-auto p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                {participants.map((p) => {
+                  const checked = meetingForm.participant_ids.includes(p.id);
+                  return (
+                    <label
+                      key={p.id}
+                      className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer transition-colors ${
+                        checked
+                          ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
+                          : 'bg-white border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleMeetingParticipant(p.id)}
+                        className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-medium truncate">{p.name}</div>
+                        <div className="text-[10px] text-slate-500 truncate">
+                          {p.role_title || p.department || '参会人'}
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </Modal>
