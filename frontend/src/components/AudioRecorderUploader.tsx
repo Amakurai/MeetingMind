@@ -16,12 +16,13 @@ import {
   Square,
   Circle,
 } from 'lucide-react';
-import { api } from '../api/client';
-import type { Meeting, TranscriptSegment } from '../types';
+import { api, ApiError } from '../api/client';
+import type { AudioUploadResult, Meeting, SystemSettings, TranscriptSegment } from '../types';
 import { formatSeconds } from '../utils/format';
 import { downloadFromUrl } from '../utils/desktop';
 import { Modal } from './Modal';
 import { useToast } from './Toast';
+import { useConfirm } from './ConfirmDialog';
 
 export interface AudioSeekRequest {
   time: number;
@@ -33,7 +34,8 @@ interface AudioRecorderUploaderProps {
   speakers: string[];
   seekRequest?: AudioSeekRequest | null;
   onSegmentsAdded: (newSegments?: TranscriptSegment[], replace?: boolean) => void;
-  onMeetingUpdated: () => void;
+  onMeetingUpdated: () => void | Promise<void>;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -113,16 +115,16 @@ async function blobToUploadableAudioFile(blob: Blob): Promise<File> {
     now.getHours()
   )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 
-  // Attempt client-side conversion to 16kHz PCM WAV so offline Python wave VAD works accurately
+  // Decode only short clips. Long compressed recordings can expand to gigabytes of PCM.
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (AudioCtx && blob.size > 0 && blob.size < 40 * 1024 * 1024) {
+  if (AudioCtx && blob.size > 0 && blob.size < 4 * 1024 * 1024) {
     let ctx: AudioContext | null = null;
     try {
       ctx = new AudioCtx();
       const arrayBuf = await blob.arrayBuffer();
-      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+      const decoded = await ctx.decodeAudioData(arrayBuf);
       const wavBlob = encodeMonoWav(decoded);
       return new File([wavBlob], `mic_recording_${stamp}.wav`, { type: 'audio/wav' });
     } catch {
@@ -140,14 +142,18 @@ async function blobToUploadableAudioFile(blob: Blob): Promise<File> {
   });
 }
 
+type AudioPhase = 'idle' | 'permission' | 'recording' | 'encoding' | 'uploading' | 'pending';
+
 export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   meeting,
   speakers,
   seekRequest,
   onSegmentsAdded,
   onMeetingUpdated,
+  onBusyChange,
 }) => {
   const { notify } = useToast();
+  const confirm = useConfirm();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioBoxRef = useRef<HTMLDivElement | null>(null);
@@ -162,21 +168,52 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const recordTimerRef = useRef<number | null>(null);
 
   const [dragging, setDragging] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const phaseRef = useRef<AudioPhase>('idle');
+  const [phase, setPhase] = useState<AudioPhase>('idle');
+  const recording = phase === 'recording';
+  const uploading = phase === 'uploading' || phase === 'encoding';
+  const active = useRef(false);
+  const submitRecording = useRef(false);
+  const permissionRequest = useRef(0);
+  const busyCallback = useRef(onBusyChange);
+  busyCallback.current = onBusyChange;
+  const updatePhase = (next: AudioPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+    busyCallback.current?.(next !== 'idle');
+  };
+  const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [settingsFailed, setSettingsFailed] = useState(false);
+  const [settingsAttempt, setSettingsAttempt] = useState(0);
+  const [outcome, setOutcome] = useState<AudioUploadResult | null>(null);
+  const [pendingAudio, setPendingAudio] = useState<File | null>(null);
+  const [pendingUrl, setPendingUrl] = useState('');
+  const isCloud = settings?.asr_mode === 'openai_whisper';
+  const cloudUrl = (settings?.asr_base_url || settings?.llm_base_url || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+  const expectedTarget = isCloud ? 'openai_whisper|' + cloudUrl : settings?.asr_mode;
+  const audioOnly = settings?.asr_mode === 'local' && !settings.has_offline_model;
+  const settingsReady = !!settings && ['local', 'faster_whisper', 'openai_whisper'].includes(settings.asr_mode);
+  const canSelectFile = phase === 'idle' && settingsReady;
+  const modeLabel = !settings ? (settingsFailed ? '未能读取语音设置' : '正在读取语音设置…')
+    : !settingsReady ? '语音模式无法识别，请前往系统设置重新选择'
+    : isCloud ? '云端识别 · 录音将发送至 ' + cloudUrl
+    : audioOnly ? '本地保存与分段 · 暂无识别模型，可导入文字稿'
+    : '本地 Whisper 识别 · 录音保存在本机';
   const [downloadingSample, setDownloadingSample] = useState(false);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [audioVersion, setAudioVersion] = useState(0);
   const [audioHighlighted, setAudioHighlighted] = useState(false);
 
   // Local Microphone Recording state
-  const [recording, setRecording] = useState(false);
   const [recordElapsedSec, setRecordElapsedSec] = useState(0);
 
   const [speakerName, setSpeakerName] = useState(speakers[0] || '主持人');
   const [customSpeaker, setCustomSpeaker] = useState('');
   const [liveText, setLiveText] = useState('');
+  const [interimText, setInterimText] = useState('');
   const [autoTranslate, setAutoTranslate] = useState(true);
   const [sendingLive, setSendingLive] = useState(false);
+  const sendingRef = useRef(false);
   const [simulating, setSimulating] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
 
@@ -200,6 +237,25 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
       (window as unknown as Record<string, unknown>).SpeechRecognition ||
         (window as unknown as Record<string, unknown>).webkitSpeechRecognition
     );
+
+  useEffect(() => {
+    let current = true;
+    setSettings(null);
+    setSettingsFailed(false);
+    api.getSettings().then((value) => {
+      if (current) setSettings(value);
+    }).catch(() => {
+      if (current) setSettingsFailed(true);
+    });
+    return () => { current = false; };
+  }, [meeting.id, settingsAttempt]);
+
+  useEffect(() => {
+    if (!pendingAudio) return;
+    const url = URL.createObjectURL(pendingAudio);
+    setPendingUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [pendingAudio]);
 
   // Keep latest callback ref for WebSocket handlers (no stale closures)
   useEffect(() => {
@@ -253,6 +309,7 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
 
   // Connect WebSocket with bounded exponential backoff auto-reconnect
   useEffect(() => {
+    active.current = true;
     let closedByCleanup = false;
     let heartbeat: number | undefined;
     let reconnectTimer: number | undefined;
@@ -270,6 +327,7 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
             ws.close();
             return;
           }
+          if (reconnectAttempts > 0) onSegmentsAddedRef.current();
           reconnectAttempts = 0;
           setWsConnected(true);
           heartbeat = window.setInterval(() => {
@@ -280,13 +338,15 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
         };
 
         ws.onmessage = (evt) => {
+          if (closedByCleanup || wsRef.current !== ws) return;
           try {
             const msg = JSON.parse(evt.data);
             if (msg.type === 'pong') return;
             if (msg.type === 'transcript' || msg.type === 'segment' || msg.segment || msg.id) {
               const seg = (msg.segment ?? msg.data ?? msg) as TranscriptSegment;
+              if (seg?.meeting_id != null && seg.meeting_id !== meeting.id) return;
               if (seg && seg.text) {
-                onSegmentsAddedRef.current([seg], false);
+                onSegmentsAddedRef.current([seg], msg.replace_existing === true);
               } else {
                 onSegmentsAddedRef.current();
               }
@@ -297,6 +357,7 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
         };
 
         ws.onclose = () => {
+          if (closedByCleanup || wsRef.current !== ws) return;
           setWsConnected(false);
           if (heartbeat) {
             window.clearInterval(heartbeat);
@@ -321,6 +382,9 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
 
     return () => {
       closedByCleanup = true;
+      active.current = false;
+      submitRecording.current = false;
+      busyCallback.current?.(false);
       if (heartbeat) window.clearInterval(heartbeat);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (wsRef.current) {
@@ -328,8 +392,11 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
         wsRef.current = null;
       }
       if (recognitionRef.current) {
+        const recognition = recognitionRef.current;
+        recognitionRef.current = null;
+        recognition.onresult = recognition.onerror = recognition.onend = null;
         try {
-          recognitionRef.current.stop();
+          recognition.stop();
         } catch {
           // ignore
         }
@@ -338,41 +405,87 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
         window.clearInterval(recordTimerRef.current);
         recordTimerRef.current = null;
       }
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        try {
-          mediaRecorderRef.current.stop();
-        } catch {
-          // ignore
-        }
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.onstop = null;
+        recorder.ondataavailable = null;
+        recorder.onerror = null;
+        if (recorder.state !== 'inactive') recorder.stop();
+        mediaRecorderRef.current = null;
       }
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((tr) => tr.stop());
-        mediaStreamRef.current = null;
-      }
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+      recordedChunksRef.current = [];
     };
   }, [meeting.id]);
 
-  const handleFileUpload = async (file: File) => {
-    setUploading(true);
+  const processAudio = async (file: File | null, recorded = false) => {
+    if (!active.current || !settingsReady) return;
+    if (phaseRef.current !== 'idle' && !(recorded && ['encoding', 'pending'].includes(phaseRef.current))) return;
+    updatePhase('uploading');
+    let keepRecording = Boolean(file && recorded);
     try {
-      const res = await api.uploadAudio(meeting.id, file, {
-        language: meeting.language || 'zh',
-        speaker_hints: speakers.join(','),
-        replace_existing: replaceExisting,
-      });
-      setAudioVersion((v) => v + 1);
-      onSegmentsAdded(res.segments, replaceExisting);
-      onMeetingUpdated();
-      notify(
-        `音频「${file.name}」转写完成，共生成 ${res.segments.length} 条带时间戳片段${
-          res.audio_duration_sec ? `（时长 ${formatSeconds(res.audio_duration_sec)}）` : ''
-        }`,
-        'success'
-      );
+      let replace = replaceExisting && !audioOnly;
+      let expectedUpdatedAt: string | undefined;
+      if (!file) {
+        // Manual edits and live captions don't always refresh the meeting summary.
+        const current = await api.getMeeting(meeting.id);
+        if (!active.current) return;
+        if (!current.audio_file_path || current.audio_file_path !== meeting.audio_file_path) {
+          throw new ApiError(409, '当前录音已变更，请刷新后重新确认。');
+        }
+        expectedUpdatedAt = current.updated_at;
+        replace = (current.transcript_count ?? 0) > 0;
+      }
+      if (file && meeting.audio_file_path) {
+        const ok = await confirm({
+          title: '替换当前会议录音？',
+          message: '每场会议只保留一份录音。替换会移除原录音。' + (replace
+            ? '识别成功后还会覆盖原文字稿。' : '原文字稿会保留，时间戳可能与新录音不符。'),
+          confirmText: '确认替换录音',
+          cancelText: '保留原录音',
+          tone: 'warning',
+        });
+        if (!ok || !active.current) return;
+      } else if (replace) {
+        const ok = await confirm({
+          title: '覆盖原文字稿？',
+          message: '识别出有效发言后将替换整份文字稿，包括人工校对内容。取消或识别失败会保留原稿。',
+          confirmText: '识别并替换',
+          tone: 'warning',
+        });
+        if (!ok || !active.current) return;
+      }
+      const res = file
+        ? await api.uploadAudio(meeting.id, file, {
+            language: meeting.language || 'zh',
+            replace_existing: replace,
+            expected_audio: meeting.audio_file_path,
+            expected_asr_target: expectedTarget,
+          })
+        : await api.retranscribeAudio(meeting.id, replace, meeting.audio_file_path, expectedTarget, expectedUpdatedAt);
+      if (!active.current) return;
+      keepRecording = false;
+      setPendingAudio(null);
+      setOutcome(res);
+      if (file) setAudioVersion((v) => v + 1);
+      if (res.segments.length) onSegmentsAdded(res.segments, res.replaced_existing);
+      notify(res.message, res.status === 'transcribed' ? 'success' : 'info');
+      try {
+        await onMeetingUpdated();
+      } catch {
+        if (active.current) notify('录音已保存，会议详情刷新失败，请重新打开会议', 'info');
+      }
     } catch (err) {
-      notify(`音频上传转写失败：${(err as Error).message}`, 'error');
+      if (active.current) {
+        if (err instanceof ApiError && err.status === 409) setSettingsAttempt((n) => n + 1);
+        notify(`录音处理失败：${(err as Error).message}`, 'error');
+      }
     } finally {
-      setUploading(false);
+      if (active.current) {
+        if (keepRecording) setPendingAudio(file);
+        updatePhase(keepRecording ? 'pending' : 'idle');
+      }
     }
   };
 
@@ -388,14 +501,21 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   };
 
   const startLocalRecording = async () => {
+    if (!settingsReady) return;
     if (!mediaRecorderSupported) {
       notify('当前运行环境不支持本地麦克风录音，请直接拖拽上传音频文件', 'info');
       return;
     }
-    if (uploading || recording) return;
-
+    if (phaseRef.current !== 'idle') return;
+    updatePhase('permission');
+    const requestId = ++permissionRequest.current;
+    submitRecording.current = false;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!active.current || requestId !== permissionRequest.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
       recordedChunksRef.current = [];
 
@@ -416,35 +536,46 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
       };
 
       recorder.onstop = async () => {
+        if (!active.current || recorder !== mediaRecorderRef.current) return;
+        mediaRecorderRef.current = null;
         stopMediaTracks();
-        setRecording(false);
         const chunks = recordedChunksRef.current;
         recordedChunksRef.current = [];
-        if (chunks.length === 0) {
+        if (!chunks.length) {
+          updatePhase('idle');
           notify('未捕获到有效音频数据', 'info');
           return;
         }
+        updatePhase('encoding');
         const rawBlob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
         const audioFile = await blobToUploadableAudioFile(rawBlob);
-        await handleFileUpload(audioFile);
+        if (!active.current) return;
+        if (submitRecording.current) {
+          await processAudio(audioFile, true);
+        } else {
+          setPendingAudio(audioFile);
+          updatePhase('pending');
+          notify('录音意外中断，可保存已录制的部分或重新上传', 'info');
+        }
       };
 
       recorder.onerror = () => {
+        submitRecording.current = false;
         stopMediaTracks();
-        setRecording(false);
-        notify('本地录音出现异常，已自动停止', 'error');
+        // MediaRecorder dispatches the last dataavailable and stop after error.
       };
 
       recorder.start(500);
-      setRecording(true);
+      updatePhase('recording');
       setRecordElapsedSec(0);
       recordTimerRef.current = window.setInterval(() => {
         setRecordElapsedSec((s) => s + 1);
       }, 1000);
-      notify('已开启本地麦克风录音，点击“停止并转写”即可自动生成时间轴', 'info');
+      notify('麦克风录音已开始，点击停止后保存', 'info');
     } catch (err) {
+      if (!active.current || requestId !== permissionRequest.current) return;
       stopMediaTracks();
-      setRecording(false);
+      updatePhase('idle');
       const msg = (err as Error).name === 'NotAllowedError'
         ? '未授予麦克风权限，请在系统隐私设置中允许访问麦克风'
         : (err as Error).name === 'NotFoundError'
@@ -457,10 +588,20 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const stopLocalRecording = () => {
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== 'inactive') {
+      submitRecording.current = true;
+      updatePhase('encoding');
       rec.stop();
-    } else {
-      stopMediaTracks();
-      setRecording(false);
+    }
+  };
+
+  const discardPending = async () => {
+    if (await confirm({
+      title: '丢弃未保存的录音？',
+      message: '这段录音还没有写入会议。请先另存需要的音频。',
+      confirmText: '丢弃录音',
+    })) {
+      setPendingAudio(null);
+      updatePhase('idle');
     }
   };
 
@@ -482,39 +623,28 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
 
   const activeSpeaker = speakerName === '__custom__' ? customSpeaker.trim() || '发言人' : speakerName;
 
-  const handleSendRealtime = async (textOverride?: string) => {
-    const content = (textOverride ?? liveText).trim();
-    if (!content) return;
-
+  const handleSendRealtime = async () => {
+    const content = liveText.trim();
+    if (!content || sendingRef.current) return;
+    sendingRef.current = true;
     setSendingLive(true);
     try {
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'transcript',
-            speaker_name: activeSpeaker,
-            text: content,
-            language: meeting.language || 'zh',
-            source: listening ? 'web_speech' : 'realtime',
-            auto_translate: autoTranslate,
-          })
-        );
-        if (!textOverride) setLiveText('');
-      } else {
-        const added = await api.pushRealtimeTranscript(meeting.id, {
-          speaker_name: activeSpeaker,
-          text: content,
-          language: meeting.language || 'zh',
-          source: listening ? 'web_speech' : 'realtime',
-          auto_translate: autoTranslate,
-        });
-        onSegmentsAdded(added, false);
-        if (!textOverride) setLiveText('');
-      }
-      notify(autoTranslate ? '实时发言已写入并同步生成双语译文' : '实时发言已写入转写流', 'success');
+      // Wait for a committed HTTP response. WebSocket broadcasts remain idempotent by row ID.
+      const added = await api.pushRealtimeTranscript(meeting.id, {
+        speaker_name: activeSpeaker,
+        text: content,
+        language: meeting.language || 'zh',
+        source: listening ? 'web_speech' : 'realtime',
+        auto_translate: autoTranslate,
+      });
+      if (!active.current) return;
+      onSegmentsAdded(added, false);
+      setLiveText((current) => current === liveText ? '' : current);
+      notify(added.some((seg) => seg.translated_text) ? '已保存发言和译文' : '已保存发言', 'success');
     } catch (err) {
-      notify(`发送失败：${(err as Error).message}`, 'error');
+      if (active.current) notify(`发送失败：${(err as Error).message}`, 'error');
     } finally {
+      sendingRef.current = false;
       setSendingLive(false);
     }
   };
@@ -577,23 +707,30 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
       rec.continuous = true;
       rec.interimResults = true;
 
+      let firstUncommitted = 0;
+      setInterimText('');
       rec.onresult = (event) => {
-        const startIdx = typeof event.resultIndex === 'number' ? event.resultIndex : 0;
+        if (!active.current || recognitionRef.current !== rec) return;
         let finalTranscript = '';
         let interim = '';
-        for (let i = startIdx; i < event.results.length; i++) {
+        // Results before this point are already part of the user's editable text.
+        for (let i = firstUncommitted; i < event.results.length; i++) {
           const item = event.results[i];
-          if (item.isFinal) finalTranscript += item[0].transcript;
-          else interim += item[0].transcript;
+          if (item.isFinal) {
+            finalTranscript += item[0].transcript;
+            firstUncommitted = i + 1;
+          } else interim += item[0].transcript;
         }
+        setInterimText(interim);
         if (finalTranscript.trim()) {
           setLiveText((prev) => (prev ? `${prev} ${finalTranscript.trim()}` : finalTranscript.trim()));
-        } else if (interim) {
-          setLiveText((prev) => (prev ? prev : interim));
         }
       };
 
       rec.onerror = (e) => {
+        if (recognitionRef.current !== rec) return;
+        recognitionRef.current = null;
+        setInterimText('');
         setListening(false);
         const hint =
           e.error === 'network' || e.error === 'service-not-allowed'
@@ -603,6 +740,9 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
       };
 
       rec.onend = () => {
+        if (recognitionRef.current !== rec) return;
+        recognitionRef.current = null;
+        setInterimText('');
         setListening(false);
       };
 
@@ -629,7 +769,11 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-slate-900">本地录音与音频转写</h3>
-              <p className="text-[11px] text-slate-500">支持本地麦克风录制及 WAV / MP3 / M4A / WebM</p>
+              <p className={`text-[11px] break-all ${isCloud ? 'text-amber-700' : 'text-slate-500'}`}>{modeLabel}</p>
+              {settingsFailed && (
+                <button type="button" onClick={() => setSettingsAttempt((n) => n + 1)}
+                  className="text-xs text-indigo-700 underline">重新加载语音设置</button>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -647,10 +791,12 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
               )}
               测试 WAV
             </button>
-            <label className="flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer select-none">
+            <label className="flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer select-none"
+              title="仅适用于上传新录音。重新识别当前录音时，如已有文字稿，会单独询问是否替换。">
               <input
                 type="checkbox"
                 checked={replaceExisting}
+                disabled={!canSelectFile || audioOnly}
                 onChange={(e) => setReplaceExisting(e.target.checked)}
                 className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
               />
@@ -663,13 +809,19 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
         <div className="flex flex-col sm:flex-row items-stretch gap-2">
           <button
             type="button"
-            onClick={recording ? stopLocalRecording : () => void startLocalRecording()}
-            disabled={uploading || (!mediaRecorderSupported && !recording)}
+            onClick={() => {
+              if (phase === 'permission') {
+                ++permissionRequest.current;
+                updatePhase('idle');
+              } else if (recording) stopLocalRecording();
+              else void startLocalRecording();
+            }}
+            disabled={uploading || phase === 'pending' || (phase === 'idle' && (!settingsReady || !mediaRecorderSupported))}
             title={
               mediaRecorderSupported
                 ? recording
-                  ? '停止录音并自动上传转写'
-                  : '使用本机麦克风离线录音并自动转写'
+                  ? '停止录音并保存'
+                  : '使用本机麦克风录音'
                 : '当前环境不支持本地录音'
             }
             className={`sm:w-36 shrink-0 rounded-xl border px-3 py-2.5 flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all disabled:opacity-50 ${
@@ -685,14 +837,14 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
                   <span className="font-mono font-semibold">{formatSeconds(recordElapsedSec)}</span>
                 </div>
                 <span className="inline-flex items-center gap-1 text-[11px] text-rose-600">
-                  <Square className="w-3 h-3 fill-current" /> 停止并转写
+                  <Square className="w-3 h-3 fill-current" /> 停止并保存
                 </span>
               </>
             ) : (
               <>
                 <Mic className="w-5 h-5 text-indigo-600" />
-                <span>本地录音</span>
-                <span className="text-[10px] text-indigo-500 font-normal">离线直录转写</span>
+                <span>{phase === 'permission' ? '取消等待授权' : '本地录音'}</span>
+                <span className="text-[10px] text-indigo-500 font-normal">麦克风录制</span>
               </>
             )}
           </button>
@@ -700,16 +852,25 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              setDragging(true);
+              if (phase === 'idle') setDragging(true);
             }}
             onDragLeave={() => setDragging(false)}
             onDrop={(e) => {
               e.preventDefault();
               setDragging(false);
               const file = e.dataTransfer.files?.[0];
-              if (file) void handleFileUpload(file);
+              if (file && canSelectFile) void processAudio(file);
             }}
-            onClick={() => !uploading && !recording && fileInputRef.current?.click()}
+            role="button"
+            tabIndex={canSelectFile ? 0 : -1}
+            aria-disabled={!canSelectFile}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                if (canSelectFile) fileInputRef.current?.click();
+              }
+            }}
+            onClick={() => canSelectFile && fileInputRef.current?.click()}
             className={`flex-1 border-2 border-dashed rounded-xl px-3.5 py-3 text-center cursor-pointer transition-all flex items-center justify-center ${
               dragging
                 ? 'border-indigo-500 bg-indigo-50/70'
@@ -719,18 +880,19 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
             <input
               ref={fileInputRef}
               type="file"
+              disabled={!canSelectFile}
               accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
-                if (file) void handleFileUpload(file);
+                if (file) void processAudio(file);
                 e.target.value = '';
               }}
             />
             {uploading ? (
               <div className="flex items-center justify-center gap-2 text-indigo-600 py-1">
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span className="text-xs font-medium">正在上传音频并执行智能语音转写...</span>
+                <span className="text-xs font-medium">{phase === 'encoding' ? '正在整理录音…' : '正在处理音频，长录音需要更多时间…'}</span>
               </div>
             ) : (
               <div className="flex flex-col items-center gap-0.5">
@@ -738,11 +900,30 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
                 <div className="text-xs font-medium text-slate-700">
                   拖拽音频到此处，或 <span className="text-indigo-600 underline">选择文件</span>
                 </div>
-                <div className="text-[10px] text-slate-400">自动解析时长与能量分段写入时间轴</div>
+                <div className="text-[10px] text-slate-500">WAV / MP3 / M4A / WebM / OGG / FLAC</div>
               </div>
             )}
           </div>
         </div>
+
+        {pendingAudio && phase === 'pending' && (
+          <div role="alert" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-900 space-y-2">
+            <p>新录音尚未写入会议。可先另存原音，或重试上传。</p>
+            <div className="flex flex-wrap gap-4 font-medium">
+              <a href={pendingUrl} download={pendingAudio.name} className="underline">另存录音</a>
+              <button type="button" disabled={!settingsReady} onClick={() => void processAudio(pendingAudio, true)}>重试上传</button>
+              <button type="button" onClick={() => void discardPending()} className="text-rose-700">丢弃</button>
+            </div>
+          </div>
+        )}
+
+        {outcome && outcome.status !== 'transcribed' && (
+          <div role="status" className="rounded-xl bg-amber-50 p-3 text-xs leading-relaxed text-amber-900">
+            {outcome.message}
+            {outcome.energy_segment_count > 0 && ` 检测到 ${outcome.energy_segment_count} 个有声时段。`}
+            {' '}原文字稿未改动。
+          </div>
+        )}
 
         {meeting.audio_file_path && (
           <div
@@ -772,6 +953,19 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
               className="w-full h-8"
               src={`${api.getAudioUrl(meeting.id)}?v=${audioVersion}`}
             />
+            <div className="mt-2 flex flex-wrap gap-3 text-xs font-medium text-indigo-700">
+              <button type="button" onClick={() => void processAudio(null)}
+                disabled={!canSelectFile || audioOnly}
+                title={audioOnly ? '请先在系统设置配置识别引擎' : '已有文字稿时会先询问是否替换，不会重复追加'}
+                className="hover:underline disabled:opacity-50">
+                重新识别当前录音
+              </button>
+              <button type="button" className="hover:underline" onClick={async () => {
+                const ext = meeting.audio_file_path?.split('.').pop() || 'wav';
+                const saved = await downloadFromUrl(api.getAudioUrl(meeting.id), `meeting_${meeting.id}.${ext}`);
+                if (!saved.ok && !saved.cancelled) notify(saved.error || '录音另存失败', 'error');
+              }}>另存当前录音</button>
+            </div>
           </div>
         )}
       </div>
@@ -854,7 +1048,7 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
               value={liveText}
               onChange={(e) => setLiveText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleSendRealtime();
                 }
@@ -886,11 +1080,12 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
               className="h-9 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-50"
             >
               {sendingLive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-              推流写入
+              保存发言
             </button>
           </div>
         </div>
 
+        {interimText && <p className="text-xs text-slate-500 break-words" role="status">听写预览 · {interimText}</p>}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-0.5">
           <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-medium text-indigo-700">
             <input

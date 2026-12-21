@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from typing import Any, Optional
+from datetime import datetime, timezone
+from typing import Annotated, Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, computed_field, field_validator
 
 
 def _safe_json_loads(raw: str | None, default: Any) -> Any:
@@ -238,6 +238,8 @@ class MinutesDocumentCreate(BaseModel):
 
 
 class MinutesDocumentUpdate(BaseModel):
+    expected_version: Optional[int] = Field(default=None, ge=0)
+    draft_base_version: Optional[int] = Field(default=None, ge=1)
     title: Optional[str] = None
     summary: Optional[str] = None
     sections_json: Optional[str] = None
@@ -262,6 +264,8 @@ class MinutesDocumentUpdate(BaseModel):
 
 class MinutesDocumentRead(ORMBase):
     id: int
+    prefer_markdown: bool = False
+    markdown_has_summary: bool = False
     meeting_id: int
     title: str
     current_version: int
@@ -556,6 +560,14 @@ class MeetingParticipantRead(ORMBase):
     participant: Optional[ParticipantRead] = None
 
 
+def _normalize_start(value: datetime) -> datetime:
+    # Normalize *before* writing SQLite's timezone-naive DateTime column.
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+
+
+MeetingStart = Annotated[datetime, AfterValidator(_normalize_start)]
+
+
 class MeetingBase(BaseModel):
     title: str = Field(..., min_length=1, max_length=300)
     scene_type: str = "meeting"
@@ -566,7 +578,7 @@ class MeetingBase(BaseModel):
     room_id: Optional[int] = None
     template_id: Optional[int] = None
     host_id: Optional[int] = None
-    scheduled_start: Optional[datetime] = None
+    scheduled_start: Optional[MeetingStart] = None
 
 
 class MeetingCreate(MeetingBase):
@@ -586,7 +598,7 @@ class MeetingUpdate(BaseModel):
     host_id: Optional[int] = None
     audio_file_path: Optional[str] = None
     audio_duration_sec: Optional[float] = None
-    scheduled_start: Optional[datetime] = None
+    scheduled_start: Optional[MeetingStart] = None
     participant_ids: Optional[list[int]] = None
     participants: Optional[list[MeetingParticipantInput]] = None
 
@@ -654,6 +666,7 @@ class SystemSettingsRead(BaseModel):
     has_llm_api_key: bool = False
     has_embedding_api_key: bool = False
     has_asr_api_key: bool = False
+    has_offline_model: bool = False
     extra: dict[str, str] = Field(default_factory=dict)
 
 

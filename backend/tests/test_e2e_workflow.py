@@ -206,7 +206,7 @@ def test_full_end_to_end_meeting_lifecycle(
     assert meeting_resp.status_code == 201, meeting_resp.text
     meeting_id = meeting_resp.json()["id"]
 
-    # 3. Upload real WAV audio -> verify transcription & audio playback
+    # 3. WAV tones yield energy intervals, not words. Verify audio playback.
     wav_resp = client.post(
         f"/api/meetings/{meeting_id}/transcripts/upload-audio",
         files={"file": ("e2e_meeting.wav", sample_wav_bytes, "audio/wav")},
@@ -218,7 +218,8 @@ def test_full_end_to_end_meeting_lifecycle(
     )
     assert wav_resp.status_code == 200, wav_resp.text
     wav_data = wav_resp.json()
-    assert wav_data["segment_count"] >= 1
+    assert wav_data["energy_segment_count"] == 3
+    assert wav_data["segment_count"] == 0 and wav_data["status"] == "audio_only"
     assert wav_data["audio_duration_sec"] > 2.5
 
     audio_play = client.get(f"/api/meetings/{meeting_id}/audio")
@@ -597,7 +598,8 @@ def test_round2_new_capabilities_closed_loop(seeded_client: TestClient) -> None:
         data={"language": "zh", "replace_existing": "true"},
     )
     assert upload_r.status_code == 200, upload_r.text
-    assert upload_r.json()["segment_count"] == 3
+    assert upload_r.json()["energy_segment_count"] == 3
+    assert upload_r.json()["segments"] == []
 
     # 2. Batch dialogue text import with auto_translate=True
     raw_dialogue = (
@@ -623,7 +625,7 @@ def test_round2_new_capabilities_closed_loop(seeded_client: TestClient) -> None:
     stats_r = seeded_client.get(f"/api/meetings/{mid}/transcripts/stats")
     assert stats_r.status_code == 200, stats_r.text
     st = stats_r.json()
-    assert st["total_segments"] == 6
+    assert st["total_segments"] == len(imported) == 3
     assert st["total_duration_sec"] > 0
     assert len(st["speakers"]) >= 3
     ratios = [sp["duration_ratio"] for sp in st["speakers"]]

@@ -1,0 +1,9 @@
+# Optional CPU speech engine for the source checkout and offline Windows build.
+# faster-whisper 1.2.1 passes metadata_errors to PyAV, removed in newer PyAV.
+faster-whisper==1.2.1
+av==16.1.0
+huggingface-hub>=0.25,<1
+opencc-python-reimplemented==0.1.7
+sentencepiece==0.2.1
+ctranslate2==4.9.4
+certifi>=2024.2.2

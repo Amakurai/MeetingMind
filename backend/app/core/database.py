@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
-from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -102,14 +102,27 @@ def _ensure_performance_indexes(target_engine: Engine) -> None:
         logger.warning("Skipping optional index check due to: %s", exc)
 
 
-def init_db(bind_engine: Engine | None = None) -> None:
-    """Create all ORM tables and ensure performance indexes exist."""
+def init_db(
+    bind_engine: Engine | None = None,
+    *,
+    on_create: Callable[[Connection], None] | None = None,
+) -> None:
+    """Ensure the schema exists and initialize only databases that had no tables."""
     ensure_data_dirs()
     # Import entities so SQLAlchemy metadata registers all 15 tables
     import app.models.entities  # noqa: F401
 
     target_engine = bind_engine or engine
-    Base.metadata.create_all(bind=target_engine)
+    with target_engine.begin() as conn:
+        # sqlite3 legacy transaction mode skips BEGIN for both SELECT and DDL.
+        # Serialize first launches and roll back the schema too if seeding fails.
+        if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        # An existing schema may be intentionally empty or from an older release.
+        is_new = not inspect(conn).get_table_names()
+        Base.metadata.create_all(bind=conn)
+        if is_new and on_create is not None:
+            on_create(conn)
     _ensure_performance_indexes(target_engine)
 
 

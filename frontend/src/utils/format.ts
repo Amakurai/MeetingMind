@@ -12,9 +12,18 @@ export function formatSeconds(sec?: number | null): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+// SQLite stores UTC timestamps without a suffix. A calendar date such as
+// a task's due date has no offset and must never move across a day boundary.
+function parseApiTime(raw: string): Date {
+  const value = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return new Date(value + 'T00:00:00');
+  const naive = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value);
+  return new Date(naive ? value.replace(' ', 'T') + 'Z' : value);
+}
+
 export function formatDateTime(iso?: string | null): string {
   if (!iso) return '—';
-  const d = new Date(iso);
+  const d = parseApiTime(iso);
   if (Number.isNaN(d.getTime())) return iso;
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -22,7 +31,7 @@ export function formatDateTime(iso?: string | null): string {
 
 export function formatDate(iso?: string | null): string {
   if (!iso) return '—';
-  const d = new Date(iso);
+  const d = parseApiTime(iso);
   if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;

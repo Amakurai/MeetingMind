@@ -91,8 +91,12 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
         source: 'realtime',
         auto_translate: autoTranslate,
       });
-      setText('');
-      await onRefresh();
+      setText((current) => current === text ? '' : current);
+      try {
+        await onRefresh();
+      } catch {
+        notify('发言已保存，请重新打开字幕查看最新内容', 'info');
+      }
     } catch (err) {
       notify(`发送实时发言失败：${(err as Error).message}`, 'error');
     } finally {

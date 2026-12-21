@@ -509,7 +509,57 @@ def _wait_for_server_health(port: int, server_thread: threading.Thread, timeout_
     raise TimeoutError(f"等待本地服务启动超时（{timeout_sec:.0f}s，最后错误: {last_error}）")
 
 
-def _run_smoke_test(port: int, smoke_out: str | None, logger: logging.Logger) -> int:
+def _check_offline_workflow(client: Any, base: str, audio: Path, language: str) -> dict[str, Any]:
+    """Exercise the installed runtime using a real clip in a disposable workspace."""
+    meeting = client.post(f"{base}/api/meetings", json={
+        "title": "Offline recognition smoke test", "language": language,
+    }).raise_for_status().json()
+    url = f"{base}/api/meetings/{meeting['id']}"
+    with audio.open("rb") as handle:
+        upload = client.post(
+            f"{url}/transcripts/upload-audio", files={"file": (audio.name, handle)}, timeout=300,
+        ).raise_for_status().json()
+    if upload["status"] != "transcribed" or upload["engine"] != "faster_whisper":
+        raise RuntimeError(upload["message"])
+    transcript = client.get(f"{url}/transcripts").raise_for_status().json()
+    if not transcript or transcript != upload["segments"]:
+        raise RuntimeError("Offline transcript did not persist")
+    agent = f"{base}/api/agent/meetings/{meeting['id']}"
+    doc = client.post(f"{agent}/generate-minutes", json={}, timeout=60).raise_for_status().json()["minutes"]
+    saved = client.get(f"{agent}/minutes").raise_for_status().json()
+    if not saved["markdown_content"] or doc["markdown_content"] != saved["markdown_content"]:
+        raise RuntimeError("Minutes did not persist")
+    result = {
+        "engine": upload["engine"], "language": language, "segments": len(transcript),
+        "audio_seconds": upload["audio_duration_sec"], "minutes_version": saved["current_version"],
+    }
+    from app.services.offline_translation import model_path
+    target = "en" if language.lower().startswith("zh") else "zh"
+    if model_path(language, target) is not None:
+        translation = client.post(f"{agent}/translate", json={
+            "source_language": language, "target_language": target,
+        }, timeout=300).raise_for_status().json()
+        rows = client.get(f"{url}/transcripts").raise_for_status().json()
+        translated = client.get(f"{agent}/minutes").raise_for_status().json()["translated_markdown"]
+        if (len(rows) != len(transcript) or not translated or translated != translation["translated_markdown"]
+                or "[词表参考]" in translated or any(
+                    not row["translated_text"] or "[词表参考]" in row["translated_text"] for row in rows
+                )):
+            raise RuntimeError("Bundled translation did not persist or used glossary fallback")
+        result["translation"] = f"{language}-{target}"
+        result["translated_segments"] = len(rows)
+    for fmt in ("md", "html"):
+        export = client.get(f"{agent}/minutes/export", params={"format": fmt}).raise_for_status()
+        if not export.content or "MeetingMind" not in export.text:
+            raise RuntimeError(f"Missing {fmt} export")
+    result["exports"] = ["md", "html"]
+    return result
+
+
+def _run_smoke_test(
+    port: int, smoke_out: str | None, logger: logging.Logger,
+    audio: Path | None = None, language: str = "zh",
+) -> int:
     import httpx
 
     base = f"http://127.0.0.1:{port}"
@@ -573,6 +623,8 @@ def _run_smoke_test(port: int, smoke_out: str | None, logger: logging.Logger) ->
                 "is_json": "application/json" in r_missing_api.headers.get("content-type", "").lower(),
             }
             assert r_missing_api.status_code == 404 and summary["checks"]["api_404"]["is_json"]
+            if audio is not None:
+                summary["checks"]["offline"] = _check_offline_workflow(client, base, audio, language)
 
         summary["ok"] = True
         exit_code = 0
@@ -773,7 +825,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="启用调试日志与 WebView 开发者工具",
     )
-    return parser.parse_args(argv)
+    parser.add_argument("--smoke-audio", type=Path, help="在全新的自检目录中验证本地语音识别和纪要生成")
+    parser.add_argument("--smoke-language", default="zh", help="自检音频语种，默认 zh")
+    args = parser.parse_args(argv)
+    if args.smoke_audio is not None and not (args.smoke_test and args.data_dir):
+        parser.error("--smoke-audio requires --smoke-test and --data-dir")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -802,6 +859,18 @@ def main(argv: list[str] | None = None) -> int:
             backend_dir = get_project_root() / "backend"
             if str(backend_dir) not in sys.path:
                 sys.path.insert(0, str(backend_dir))
+
+        if args.smoke_audio is not None:
+            if not args.smoke_audio.is_file():
+                raise ValueError("找不到自检音频")
+            # Never alter a live database or use configured cloud services in this check.
+            if (Path(args.data_dir).expanduser() / "data" / "meetingmind.db").exists():
+                raise ValueError("语音自检需要全新的 --data-dir 目录")
+            for name in ("DATABASE_URL", "LLM_API_KEY", "OPENAI_API_KEY", "EMBEDDING_API_KEY",
+                         "ASR_API_KEY", "MEETINGMIND_SKIP_SEED"):
+                os.environ.pop(name, None)
+            os.environ["ASR_MODE"] = "local"
+            os.environ["HF_HUB_OFFLINE"] = "1"
 
         if args.data_dir:
             os.environ["MEETINGMIND_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
@@ -872,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # 5. Smoke test mode (headless verification for CI / packaging QA)
         if args.smoke_test:
-            return _run_smoke_test(port, args.smoke_out, logger)
+            return _run_smoke_test(port, args.smoke_out, logger, args.smoke_audio, args.smoke_language)
 
         # 6. Launch desktop UI (primary: pywebview EdgeChromium; fallback: Edge/Chrome --app= + tray)
         app_url = f"http://127.0.0.1:{port}/"

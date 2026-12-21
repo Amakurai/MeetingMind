@@ -521,6 +521,8 @@ def test_system_settings_read_and_update(client: TestClient) -> None:
         json={
             "llm_base_url": "https://api.deepseek.com/v1",
             "llm_api_key": "sk-test-123456",
+            "asr_api_key": "sk-example-asr",
+            "embedding_api_key": "sk-example-embedding",
             "llm_model": "deepseek-chat",
             "asr_mode": "whisper_api",
             "default_language": "zh",
@@ -533,7 +535,9 @@ def test_system_settings_read_and_update(client: TestClient) -> None:
     assert updated["llm_base_url"] == "https://api.deepseek.com/v1"
     assert updated["llm_model"] == "deepseek-chat"
     assert updated["asr_mode"] == "whisper_api"
-    assert updated["has_llm_api_key"] is True
+    for key in ("llm_api_key", "asr_api_key", "embedding_api_key"):
+        assert updated["has_" + key] is True
+        assert not updated.get(key)
     assert updated["extra"].get("custom_flag") == "enabled"
 
     # Verify persistence on re-read
@@ -541,6 +545,7 @@ def test_system_settings_read_and_update(client: TestClient) -> None:
     assert r_get.status_code == 200
     assert r_get.json()["llm_model"] == "deepseek-chat"
     assert r_get.json()["has_llm_api_key"] is True
+    assert all(not r_get.json().get(k) for k in ("llm_api_key", "asr_api_key", "embedding_api_key"))
 
     # Clear API key
     r_clear = client.put("/api/admin/settings", json={"llm_api_key": ""})

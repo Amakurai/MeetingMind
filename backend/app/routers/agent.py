@@ -49,6 +49,7 @@ class TranslateMeetingRequest(BaseModel):
 
 
 class GenerateMinutesRequest(BaseModel):
+    expected_version: Optional[int] = Field(default=None, ge=0)
     template_id: Optional[int] = None
     language: Optional[str] = None
     custom_instructions: Optional[str] = None
@@ -57,6 +58,7 @@ class GenerateMinutesRequest(BaseModel):
 
 
 class RollbackVersionRequest(BaseModel):
+    expected_version: Optional[int] = Field(default=None, ge=0)
     change_note: Optional[str] = None
     created_by: str = "user"
 
@@ -77,8 +79,10 @@ class TestConnectionRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Serialization Helpers
 # ---------------------------------------------------------------------------
-def _serialize_minutes_read(doc: MinutesDocument, meeting_title: str | None = None) -> MinutesDocumentRead:
+def _serialize_minutes_read(db: Session, doc: MinutesDocument, meeting_title: str | None = None) -> MinutesDocumentRead:
     data = MinutesDocumentRead.model_validate(doc)
+    data.prefer_markdown = agent_service.prefers_saved_markdown(db, doc)
+    data.markdown_has_summary = data.prefer_markdown and agent_service.summary_span(doc.markdown_content) is not None
     data.meeting_title = meeting_title or (doc.meeting.title if doc.meeting else None)
     return data
 
@@ -166,6 +170,8 @@ def translate_meeting(
             include_transcripts=req.include_transcripts,
             polish=req.polish,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
@@ -200,14 +206,17 @@ def generate_meeting_minutes(
             custom_instructions=req.custom_instructions,
             extract_actions=req.extract_actions,
             change_note=req.change_note,
+            expected_version=req.expected_version,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     meeting = db.get(Meeting, meeting_id)
     m_title = meeting.title if meeting else None
     return {
-        "minutes": _serialize_minutes_read(res["minutes"], m_title).model_dump(mode="json"),
+        "minutes": _serialize_minutes_read(db, res["minutes"], m_title).model_dump(mode="json"),
         "action_items": [
             _serialize_action_read(a, m_title).model_dump(mode="json") for a in res["action_items"]
         ],
@@ -229,7 +238,7 @@ def get_meeting_minutes(meeting_id: int, db: Session = Depends(get_db)) -> Minut
     doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail=f"会议 #{meeting_id} 尚未生成纪要文档")
-    return _serialize_minutes_read(doc, meeting.title)
+    return _serialize_minutes_read(db, doc, meeting.title)
 
 
 @router.put("/meetings/{meeting_id}/minutes", response_model=MinutesDocumentRead)
@@ -261,13 +270,17 @@ def update_meeting_minutes(
             translated_markdown=payload.translated_markdown,
             status=payload.status,
             change_note=payload.change_note or "人工编辑更新",
+            expected_version=payload.expected_version,
+            draft_base_version=payload.draft_base_version,
             created_by=payload.created_by or "user",
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     meeting = db.get(Meeting, meeting_id)
-    return _serialize_minutes_read(doc, meeting.title if meeting else None)
+    return _serialize_minutes_read(db, doc, meeting.title if meeting else None)
 
 
 @router.get("/meetings/{meeting_id}/minutes/export")
@@ -339,13 +352,14 @@ def rollback_minutes(
             meeting_id=meeting_id,
             version_number=version_number,
             change_note=req.change_note,
+            expected_version=req.expected_version,
             created_by=req.created_by,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     meeting = db.get(Meeting, meeting_id)
-    return _serialize_minutes_read(doc, meeting.title if meeting else None)
+    return _serialize_minutes_read(db, doc, meeting.title if meeting else None)
 
 
 # ---------------------------------------------------------------------------

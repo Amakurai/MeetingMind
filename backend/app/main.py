@@ -7,10 +7,11 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import Connection
 
 from app.core.config import get_frontend_dist_dir, settings
 from app.core.database import SessionLocal, init_db
@@ -19,22 +20,23 @@ from app.routers.agent import router as agent_router
 from app.routers.knowledge import router as knowledge_router
 from app.routers.transcription import router as transcription_router
 from app.seed.seed_data import seed_demo_data
+from app.services.agent_service import MeetingWriteConflict
 
 logger = logging.getLogger("meetingmind")
 
 LOADED_ROUTERS: tuple[str, ...] = ("admin", "transcription", "knowledge", "agent")
 
 
+def _seed_new_database(conn: Connection) -> None:
+    with SessionLocal(bind=conn) as db:
+        seed_demo_data(db, commit=False)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize SQLite schema, indexes, and idempotent demo seed data on startup."""
-    init_db()
-    if os.getenv("MEETINGMIND_SKIP_SEED", "").strip().lower() not in {"1", "true", "yes"}:
-        db = SessionLocal()
-        try:
-            seed_demo_data(db)
-        finally:
-            db.close()
+    """Create a fresh demo workspace once, leaving existing user data alone."""
+    skip_seed = os.getenv("MEETINGMIND_SKIP_SEED", "").strip().lower() in {"1", "true", "yes", "on"}
+    init_db(on_create=None if skip_seed else _seed_new_database)
     yield
 
 
@@ -91,6 +93,10 @@ def create_app(
         description="多语种实时转写、混合 RAG 知识库与纪要 Agent 协同平台后端 API",
         lifespan=lifespan,
     )
+
+    @app.exception_handler(MeetingWriteConflict)
+    async def meeting_conflict(_: Request, exc: MeetingWriteConflict) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     app.add_middleware(
         CORSMiddleware,

@@ -34,7 +34,7 @@ const SOURCE_LABELS: Record<string, string> = {
   audio: '录音转写',
   asr: 'ASR 转写',
   whisper: 'Whisper',
-  local_asr: '本地 ASR',
+  local_asr: '旧版模拟台词 · 请核对',
   realtime: '实时输入',
   websocket: 'WS 实时',
   web_speech: '语音听写',
@@ -73,7 +73,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const statsSignature = useMemo(
     () =>
       segments
-        .map((s) => `${s.id}:${s.speaker_name}:${s.text.length}:${s.start_time}:${s.end_time}`)
+        .map((s) => `${s.id}:${s.speaker_name}:${s.cleaned_text || s.text}:${s.start_time}:${s.end_time}`)
         .join('|'),
     [segments]
   );
@@ -159,14 +159,29 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const saveEdit = async (seg: TranscriptSegment) => {
     setSavingEdit(true);
     try {
-      await api.updateTranscript(meetingId, seg.id, {
+      const text = editText.trim() || seg.text;
+      let cleaned = editCleaned.trim() || null;
+      if (text !== seg.text && cleaned && cleaned === seg.cleaned_text) {
+        const ok = await confirm({
+          title: '用新原文替换旧整理句？',
+          message: '原转写已修改，整理句还保留着之前的内容。确认后会清除旧整理句，字幕和导出将使用新原文。也可以返回同时修改整理句。',
+          confirmText: '使用新原文',
+          cancelText: '返回校对',
+          tone: 'warning',
+        });
+        if (!ok) return;
+        cleaned = null;
+      }
+      const updated = await api.updateTranscript(meetingId, seg.id, {
         speaker_name: editSpeaker.trim() || seg.speaker_name,
-        text: editText.trim() || seg.text,
-        cleaned_text: editCleaned.trim() || undefined,
+        text,
+        cleaned_text: cleaned,
       });
       setEditingId(null);
       await onRefresh();
-      notify('转写片段已更新', 'success');
+      notify(seg.translated_text && !updated.translated_text
+        ? '转写已更新，旧译文已清除。请到「双语翻译与同传」重新翻译。'
+        : '转写片段已更新', 'success');
     } catch (err) {
       notify(`保存失败：${(err as Error).message}`, 'error');
     } finally {
@@ -492,9 +507,9 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                             {SOURCE_LABELS[seg.source] || seg.source}
                           </span>
                         )}
-                        {seg.confidence != null && (
+                        {seg.source === 'whisper' && seg.confidence != null && seg.confidence > 0 && (
                           <span className="text-[10px] text-slate-400 font-mono">
-                            置信度 {Math.round(seg.confidence * 100)}%
+                            识别评分 {Math.round(seg.confidence * 100)}%
                           </span>
                         )}
                       </div>
@@ -514,6 +529,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                             <label className="text-xs text-slate-500 w-14 shrink-0 pt-1.5">原转写</label>
                             <textarea
                               rows={2}
+                              aria-label="原转写"
                               value={editText}
                               onChange={(e) => setEditText(e.target.value)}
                               className="p-2 rounded-lg border border-slate-200 bg-white text-xs flex-1"
@@ -523,6 +539,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                             <label className="text-xs text-slate-500 w-14 shrink-0 pt-1.5">整理句</label>
                             <textarea
                               rows={2}
+                              aria-label="整理句"
                               value={editCleaned}
                               onChange={(e) => setEditCleaned(e.target.value)}
                               placeholder="留空则使用原文"

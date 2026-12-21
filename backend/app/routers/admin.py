@@ -18,6 +18,8 @@ from app.core.config import (
     update_runtime_settings,
     utc_now,
 )
+from app.services.asr_service import bundled_model
+from app.services.minutes_content import apply_text_revision
 from app.services.transcription_service import cleanup_uploaded_audio_file
 from app.core.database import get_db
 from app.models.entities import (
@@ -329,14 +331,13 @@ def _sync_meeting_participants(
 def _build_settings_response(raw: dict[str, str]) -> SystemSettingsRead:
     extra = {k: v for k, v in raw.items() if k not in SETTING_KEYS}
     return SystemSettingsRead(
-        llm_api_key=raw.get("llm_api_key", ""),
+        # Keys are write-only. UI clients use has_* for their placeholders.
         llm_base_url=raw.get("llm_base_url", "https://api.openai.com/v1"),
         llm_model=raw.get("llm_model", "gpt-4o-mini"),
-        embedding_api_key=raw.get("embedding_api_key", ""),
         embedding_base_url=raw.get("embedding_base_url", ""),
         embedding_model=raw.get("embedding_model", "text-embedding-3-small"),
         asr_mode=raw.get("asr_mode", "local"),
-        asr_api_key=raw.get("asr_api_key", ""),
+        has_offline_model=bundled_model() is not None,
         asr_base_url=raw.get("asr_base_url", "https://api.openai.com/v1"),
         asr_model=raw.get("asr_model", "whisper-1"),
         default_language=raw.get("default_language", "zh"),
@@ -608,38 +609,34 @@ def get_admin_analytics(db: Session = Depends(get_db)) -> AdminAnalyticsRead:
 def reset_demo_database(db: Session = Depends(get_db)) -> DemoResetResponse:
     from app.seed.seed_data import seed_demo_data
 
-    # Clean up transient uploaded test audio files inside UPLOADS_DIR (demo_*.wav will be regenerated)
-    uploads_dir = app_config.UPLOADS_DIR
-    if uploads_dir.exists():
-        for entry in uploads_dir.iterdir():
-            if entry.is_file() and entry.name.startswith("meeting_"):
-                try:
-                    entry.unlink()
-                except OSError:
-                    pass
+    with db.begin():
+        # Delete dependents first. SQLite holds its write lock before we collect
+        # the exact recording paths belonging to the meetings being removed.
+        for model in (
+            MinutesVersion,
+            ActionItem,
+            AgentRunLog,
+            EmailDraft,
+            TranscriptSegment,
+            MeetingParticipant,
+            MinutesDocument,
+            KnowledgeDocument,
+            GlossaryTerm,
+        ):
+            db.query(model).delete(synchronize_session=False)
+        recordings = (
+            db.query(Meeting.audio_file_path)
+            .filter(Meeting.audio_file_path.is_not(None))
+            .distinct()
+            .all()
+        )
+        for model in (Meeting, MeetingTemplate, Participant, MeetingRoom, Organization, SystemSetting):
+            db.query(model).delete(synchronize_session=False)
+        summary = seed_demo_data(db, force=True, commit=False)
 
-    # Delete rows in FK-safe dependency order
-    for model in (
-        MinutesVersion,
-        ActionItem,
-        AgentRunLog,
-        EmailDraft,
-        TranscriptSegment,
-        MeetingParticipant,
-        MinutesDocument,
-        KnowledgeDocument,
-        GlossaryTerm,
-        Meeting,
-        MeetingTemplate,
-        Participant,
-        MeetingRoom,
-        Organization,
-        SystemSetting,
-    ):
-        db.query(model).delete(synchronize_session=False)
-    db.commit()
-
-    summary = seed_demo_data(db, force=True)
+    # A failed reset must leave every user's recording in place.
+    for (path,) in recordings:
+        cleanup_uploaded_audio_file(path)
     _invalidate_rag_cache()
 
     # Refresh in-memory hybrid RAG index if knowledge service is present
@@ -1288,13 +1285,13 @@ def update_admin_minutes(
     if not doc:
         raise HTTPException(status_code=404, detail="纪要文档不存在")
 
-    content_changed = False
-    if payload.title is not None and payload.title != doc.title:
-        doc.title = payload.title
-        content_changed = True
-    if payload.summary is not None and payload.summary != doc.summary:
-        doc.summary = payload.summary
-        content_changed = True
+    try:
+        content_changed = apply_text_revision(
+            doc, title=payload.title, summary=payload.summary, markdown_content=payload.markdown_content,
+            translated_markdown=payload.translated_markdown,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if payload.sections is not None:
         new_val = json.dumps(payload.sections, ensure_ascii=False)
         if new_val != doc.sections_json:
@@ -1319,15 +1316,11 @@ def update_admin_minutes(
     elif payload.risks_json is not None and payload.risks_json != doc.risks_json:
         doc.risks_json = payload.risks_json
         content_changed = True
-    if payload.markdown_content is not None and payload.markdown_content != doc.markdown_content:
-        doc.markdown_content = payload.markdown_content
-        content_changed = True
-    if payload.translated_markdown is not None:
-        doc.translated_markdown = payload.translated_markdown
     if payload.status is not None:
         doc.status = payload.status
 
     doc.updated_at = utc_now()
+    doc.meeting.updated_at = doc.updated_at
     if content_changed:
         max_ver = (
             db.query(func.max(MinutesVersion.version_number))
