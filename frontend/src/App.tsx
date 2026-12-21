@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import { Layout, type NavSection } from './components/Layout';
 import { ToastProvider, useToast } from './components/Toast';
@@ -93,7 +93,7 @@ function AppShell() {
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (activeNav !== 'workbench' || (!audioBusy && !hasUnsavedMinutes)) return;
     const warnBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();

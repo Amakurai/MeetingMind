@@ -36,7 +36,9 @@ it('上传与重新识别都带上用户确认的附件与识别目标', async (
   await api.uploadAudio(4, new File(['a'], 'a.wav'), {
     expected_audio: 'existing.wav', expected_asr_target: target, replace_existing: true,
   });
-  await api.retranscribeAudio(4, true, 'existing.wav', target);
+  const confirmedAt = '2026-12-21T00:00:01.123456';
+  await api.retranscribeAudio(4, true, 'existing.wav', target, confirmedAt);
+  expect((request.mock.calls[1][1].body as FormData).get('expected_updated_at')).toBe(confirmedAt);
   for (const [, init] of request.mock.calls) {
     const data = init.body as FormData;
     expect(data.get('expected_audio')).toBe('existing.wav');

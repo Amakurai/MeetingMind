@@ -35,6 +35,7 @@ from app.models.entities import (
     TranscriptSegment,
 )
 from app.services.llm_service import format_timestamp, get_llm_config, llm_service
+from app.services.minutes_content import apply_text_revision, summary_span
 from app.services.rag_service import (
     find_glossary_matches as rag_find_glossary_matches,
     get_meeting_rag_context as rag_get_meeting_context,
@@ -870,6 +871,8 @@ def _organize_transcript_core(
         base = (seg.cleaned_text or seg.text or "").strip()
         cleaned = _clean_spoken_text(base)
         if cleaned != (seg.cleaned_text or ""):
+            if cleaned != base:
+                seg.translated_text = None
             seg.cleaned_text = cleaned
             updated_count += 1
 
@@ -1175,6 +1178,7 @@ def _correct_terminology_core(
 
         if seg_changed and working != original:
             seg.cleaned_text = working
+            seg.translated_text = None
             updated_segments += 1
 
     return segments, diffs, updated_segments
@@ -2287,6 +2291,7 @@ def update_minutes_with_version(
     change_note: str = "人工编辑更新",
     created_by: str = "user",
     expected_version: int | None = None,
+    draft_base_version: int | None = None,
 ) -> MinutesDocument:
     meeting = _require_meeting(db, meeting_id)
     _begin_meeting_write(db, meeting, expected_version)
@@ -2319,21 +2324,25 @@ def update_minutes_with_version(
             .first()
         )
         new_ver = max(doc.current_version, max_ver[0] if max_ver else 0) + 1
-        if title is not None:
-            doc.title = title
-        if summary is not None:
-            doc.summary = summary
+        draft_base = None
+        if draft_base_version is not None and draft_base_version != doc.current_version:
+            if expected_version is None or None in (title, summary, markdown_content):
+                raise ValueError("另存旧草稿需要提供当前版本、标题、摘要及完整正文。")
+            draft_base = db.query(MinutesVersion).filter_by(
+                minutes_id=doc.id, version_number=draft_base_version,
+            ).first()
+            if not draft_base:
+                raise ValueError("找不到草稿所依据的历史版本，请核对纪要后再保存。")
+        apply_text_revision(
+            doc, title=title, summary=summary, markdown_content=markdown_content,
+            translated_markdown=translated_markdown, draft_base=draft_base,
+        )
         if sections_json is not None:
             doc.sections_json = sections_json
         if decisions_json is not None:
             doc.decisions_json = decisions_json
         if risks_json is not None:
             doc.risks_json = risks_json
-        if markdown_content is not None and markdown_content != doc.markdown_content:
-            doc.markdown_content = markdown_content
-            doc.translated_markdown = None
-        if translated_markdown is not None:
-            doc.translated_markdown = translated_markdown
         if status is not None:
             doc.status = status
         doc.current_version = new_ver
@@ -2677,6 +2686,12 @@ def export_minutes_report(
     }
 
     saved_body = prefers_saved_markdown(db, doc)
+    # A manual revision already contains its own task snapshot. Appending the
+    # independent live tracker could resurrect deleted tasks or contradict dates.
+    body = doc.markdown_content if saved_body else ""
+    show_summary = not saved_body or (bool(doc.summary) and summary_span(body) is None)
+    if saved_body and body.partition("\n")[0].rstrip() == f"# {doc.title}":
+        body = body.partition("\n")[2].lstrip("\r\n")
     sections = _parse_json_list_safe(doc.sections_json)
     decisions = _parse_json_list_safe(doc.decisions_json)
     risks = _parse_json_list_safe(doc.risks_json)
@@ -2709,12 +2724,11 @@ def export_minutes_report(
             f"| 纪要版本 | v{doc.current_version}（{doc_status_label}） |",
             f"| 最近更新 | {updated_time} |",
             "",
-            "## 执行摘要",
-            doc.summary or "暂无摘要。",
-            "",
         ]
+        if show_summary:
+            lines.extend(["## 执行摘要", doc.summary or "暂无摘要。", ""])
         if saved_body:
-            lines.extend(["## 本版纪要正文", "", doc.markdown_content, ""])
+            lines.extend([body, ""])
         else:
             if sections:
                 lines.append("## 章节议题与核心要点")
@@ -2758,17 +2772,17 @@ def export_minutes_report(
                 lines.append("- 当前未识别到显著风险或阻塞项。")
             lines.append("")
 
-        lines.append("## 待办事项清单")
-        if meeting.action_items:
-            lines.append("| 待办事项 | 负责人 | 截止日期 | 优先级 | 状态 |")
-            lines.append("| --- | --- | --- | --- | --- |")
-            for a in meeting.action_items:
-                cells = (a.title, a.assignee_name or "待分配", a.due_date or "待定",
-                         priority_labels.get(a.priority, a.priority), action_status_labels.get(a.status, a.status))
-                lines.append("| " + " | ".join(map(_markdown_cell, cells)) + " |")
-        else:
-            lines.append("- 本次会议暂无待办事项。")
-        lines.append("")
+            lines.append("## 待办事项清单")
+            if meeting.action_items:
+                lines.append("| 待办事项 | 负责人 | 截止日期 | 优先级 | 状态 |")
+                lines.append("| --- | --- | --- | --- | --- |")
+                for a in meeting.action_items:
+                    cells = (a.title, a.assignee_name or "待分配", a.due_date or "待定",
+                             priority_labels.get(a.priority, a.priority), action_status_labels.get(a.status, a.status))
+                    lines.append("| " + " | ".join(map(_markdown_cell, cells)) + " |")
+            else:
+                lines.append("- 本次会议暂无待办事项。")
+            lines.append("")
 
         if doc.translated_markdown and doc.translated_markdown.strip():
             lines.extend(
@@ -2845,7 +2859,7 @@ def export_minutes_report(
     )
 
     actions_rows = []
-    for a in meeting.action_items:
+    for a in (() if saved_body else meeting.action_items):
         p_cls = f"prio-{a.priority if a.priority in {'urgent', 'high', 'medium', 'low'} else 'medium'}"
         s_cls = f"st-{a.status if a.status in {'pending_confirm', 'confirmed', 'in_progress', 'completed', 'cancelled'} else 'pending_confirm'}"
         actions_rows.append(
@@ -2874,12 +2888,18 @@ def export_minutes_report(
             "</section>"
         )
 
+    summary_block = ""
+    if show_summary:
+        summary_block = f"""<section class="block">
+        <h2 class="block-title">{"一、" if not saved_body else ""}执行摘要 · Executive Summary</h2>
+        <div class="summary-box">{esc(doc.summary or "暂无摘要。")}</div>
+      </section>"""
+
     if saved_body:
         # Use the same saved source as the editor. Keep printable reports
         # self-contained, with embedded HTML and remote images disabled.
-        body_html = MarkdownIt("js-default").disable("image").render(doc.markdown_content)
+        body_html = MarkdownIt("js-default").disable("image").render(body)
         minutes_block = f'<section class="block edited-body">{body_html}</section>'
-        action_heading = "当前行动待办与责任追踪"
     else:
         minutes_block = f"""<section class="block">
         <h2 class="block-title">二、章节议题与核心要点 ({len(sections)})</h2>
@@ -2895,8 +2915,12 @@ def export_minutes_report(
           <h2>四、风险点与阻塞项 ({len(risks)})</h2>
           {risks_block}
         </div>
+      </section>
+
+      <section class="block">
+        <h2 class="block-title">五、行动待办与责任追踪 ({len(meeting.action_items)})</h2>
+        {actions_block}
       </section>"""
-        action_heading = "五、行动待办与责任追踪"
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -3210,17 +3234,9 @@ def export_minutes_report(
         <div class="meta-card"><div class="meta-label">最后更新</div><div class="meta-val">{esc(updated_time)}</div></div>
       </section>
 
-      <section class="block">
-        <h2 class="block-title">一、执行摘要 · Executive Summary</h2>
-        <div class="summary-box">{esc(doc.summary or "暂无摘要。")}</div>
-      </section>
+      {summary_block}
 
       {minutes_block}
-
-      <section class="block">
-        <h2 class="block-title">{action_heading} ({len(meeting.action_items)})</h2>
-        {actions_block}
-      </section>
 
       {bilingual_block}
     </div>

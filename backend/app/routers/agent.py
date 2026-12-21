@@ -82,6 +82,7 @@ class TestConnectionRequest(BaseModel):
 def _serialize_minutes_read(db: Session, doc: MinutesDocument, meeting_title: str | None = None) -> MinutesDocumentRead:
     data = MinutesDocumentRead.model_validate(doc)
     data.prefer_markdown = agent_service.prefers_saved_markdown(db, doc)
+    data.markdown_has_summary = data.prefer_markdown and agent_service.summary_span(doc.markdown_content) is not None
     data.meeting_title = meeting_title or (doc.meeting.title if doc.meeting else None)
     return data
 
@@ -270,8 +271,11 @@ def update_meeting_minutes(
             status=payload.status,
             change_note=payload.change_note or "人工编辑更新",
             expected_version=payload.expected_version,
+            draft_base_version=payload.draft_base_version,
             created_by=payload.created_by or "user",
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

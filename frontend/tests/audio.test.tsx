@@ -11,6 +11,9 @@ import type { AudioUploadResult, Meeting, SystemSettings, TranscriptSegment } fr
 const meeting: Meeting = {
   id: 7, title: '产品例会', scene_type: 'meeting', status: 'in_progress', language: 'zh', target_language: 'en',
 };
+const withTranscript: Meeting = {
+  ...meeting, audio_file_path: 'old.wav', transcript_count: 1, updated_at: '2026-12-21T08:00:00.123456',
+};
 const settings: SystemSettings = {
   asr_mode: 'local', has_offline_model: true, llm_base_url: '', llm_model: '',
 };
@@ -63,6 +66,7 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('未模拟的网络请求')));
   vi.spyOn(api, 'getSettings').mockResolvedValue(settings);
+  vi.spyOn(api, 'getMeeting').mockResolvedValue(withTranscript);
   vi.spyOn(api, 'uploadAudio').mockResolvedValue(saved);
   vi.spyOn(api, 'retranscribeAudio').mockResolvedValue(saved);
   vi.spyOn(api, 'pushRealtimeTranscript').mockResolvedValue([segment]);
@@ -211,20 +215,52 @@ it('取消替换后本次录音仍可重试，确认时提交原音频路径和�
   expect(onSegmentsAdded).toHaveBeenCalledWith([segment], true);
 });
 
-it('重新识别时取消覆盖不发请求，确认后未识别到发言也不覆盖旧稿', async () => {
+it('默认未勾选时重新识别已有稿件也须确认，取消不识别，确认后只替换一次', async () => {
+  vi.mocked(api.retranscribeAudio).mockResolvedValueOnce({ ...saved, replaced_existing: true });
+  const { onSegmentsAdded } = await ready('old.wav');
+  click('重新识别当前录音');
+  expect(await screen.findByText(/包括人工校对内容/)).toBeTruthy();
+  click('取消');
+  await screen.findByText('选择文件');
+  expect(api.retranscribeAudio).not.toHaveBeenCalled();
+  expect(onSegmentsAdded).not.toHaveBeenCalled();
+  click('重新识别当前录音');
+  fireEvent.click(await screen.findByText('识别并替换'));
+  await screen.findByText(saved.message);
+  expect(api.retranscribeAudio).toHaveBeenCalledTimes(1);
+  expect(api.retranscribeAudio).toHaveBeenCalledWith(7, true, 'old.wav', 'local', withTranscript.updated_at);
+  expect(onSegmentsAdded).toHaveBeenCalledWith([segment], true);
+});
+
+it('当前没有文字稿时可直接重试，提交时不授权替换之后出现的新稿', async () => {
+  vi.mocked(api.getMeeting).mockResolvedValueOnce({ ...withTranscript, transcript_count: 0 });
+  const { onSegmentsAdded } = await ready('old.wav');
+  click('重新识别当前录音');
+  await screen.findByText(saved.message);
+  expect(screen.queryByText('识别并替换')).toBeNull();
+  expect(api.retranscribeAudio).toHaveBeenCalledWith(7, false, 'old.wav', 'local', withTranscript.updated_at);
+  expect(onSegmentsAdded).toHaveBeenCalledWith([segment], false);
+});
+
+it('重新识别前若服务器录音已经变更，不发送识别请求', async () => {
+  vi.mocked(api.getMeeting).mockResolvedValueOnce({ ...withTranscript, audio_file_path: 'different.wav' });
+  const { onSegmentsAdded } = await ready('old.wav');
+  click('重新识别当前录音');
+  await screen.findByText(/当前录音已变更/);
+  expect(api.retranscribeAudio).not.toHaveBeenCalled();
+  expect(onSegmentsAdded).not.toHaveBeenCalled();
+});
+
+it('勾选覆盖并确认后未识别到发言也不覆盖旧稿', async () => {
   vi.mocked(api.retranscribeAudio).mockResolvedValueOnce({
     ...saved, status: 'no_speech', message: '未识别到发言', segments: [], energy_segment_count: 0,
   });
   const { onSegmentsAdded } = await ready('old.wav');
   click('覆盖旧转写');
   click('重新识别当前录音');
-  click('取消');
-  await screen.findByText('选择文件');
-  expect(api.retranscribeAudio).not.toHaveBeenCalled();
-  click('重新识别当前录音');
-  click('识别并替换');
+  fireEvent.click(await screen.findByText('识别并替换'));
   await screen.findByText(/原文字稿未改动/);
-  expect(api.retranscribeAudio).toHaveBeenCalledWith(7, true, 'old.wav', 'local');
+  expect(api.retranscribeAudio).toHaveBeenCalledWith(7, true, 'old.wav', 'local', withTranscript.updated_at);
   expect(onSegmentsAdded).not.toHaveBeenCalled();
 });
 

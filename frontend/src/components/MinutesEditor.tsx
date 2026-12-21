@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   Loader2,
@@ -57,6 +57,7 @@ interface MinutesEditorProps {
   liveTraces: ToolTrace[];
   ragCitations: QACitation[];
   onRefresh: (updated: MinutesDocument) => Promise<void>;
+  onWriteError: (message: string, error: unknown) => Promise<void>;
   onOpenEmailModal: () => void;
   onGenerateComplete?: (traces: ToolTrace[], citations?: QACitation[]) => void;
   onDirtyChange?: (dirty: boolean, discardIfUnchanged?: () => void) => void;
@@ -94,6 +95,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   liveTraces,
   ragCitations,
   onRefresh,
+  onWriteError,
   onOpenEmailModal,
   onGenerateComplete,
   onDirtyChange,
@@ -156,11 +158,12 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   const updateDraft = (change: Partial<MinutesDraft>) =>
     setDraft((current) => ({ ...(current ?? saved), ...change }));
   const isDirty = Boolean(
-    minutes && mode === 'markdown' && draft && (
-      editTitle !== saved.title || editSummary !== saved.summary ||
+    mode === 'markdown' && draft && (
+      !minutes || editTitle !== saved.title || editSummary !== saved.summary ||
       editMarkdown !== saved.markdown || editStatus !== saved.status || changeNote !== ''
     )
   );
+  const hasVersionConflict = isDirty && fields.baseVersion !== saved.baseVersion;
 
   useEffect(() => {
     setSelectedTemplateId(defaultTemplateId ? String(defaultTemplateId) : '');
@@ -175,7 +178,20 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
     setDraft((current) => (current === draft ? null : current));
   }, [draft]);
 
-  useEffect(() => {
+  const loadLatest = async () => {
+    const ok = await confirm({
+      title: `放弃草稿并载入 v${saved.baseVersion}？`,
+      message: '当前未保存的修改和修订说明将丢失。',
+      confirmText: '放弃并载入',
+      cancelText: '继续编辑',
+      tone: 'warning',
+    });
+    if (ok && mounted.current) discardIfUnchanged();
+  };
+
+  // Navigation and the unload guard must see the new draft state as soon
+  // as the saved version or the conflict banner becomes visible.
+  useLayoutEffect(() => {
     onDirtyChange?.(isDirty, isDirty ? discardIfUnchanged : undefined);
   }, [discardIfUnchanged, isDirty, onDirtyChange]);
 
@@ -284,7 +300,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
       await onRefresh(res.minutes);
       notify(`全流程纪要 Agent 运行成功，已生成版本 v${res.minutes?.current_version ?? ''}`, 'success');
     } catch (err) {
-      notify(`生成纪要失败：${(err as Error).message}`, 'error');
+      await onWriteError('生成纪要失败', err);
     } finally {
       onWritingChange?.(false);
       setGenerating(false);
@@ -296,6 +312,22 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
       notify('纪要内容不能为空', 'error');
       return;
     }
+    // Only advance the expected version after the user accepts this exact snapshot.
+    // A later server edit still produces a 409 and requires a new decision.
+    let expectedVersion = fields.baseVersion;
+    if (hasVersionConflict) {
+      const ok = await confirm({
+        title: minutes ? `将草稿另存为 v${saved.baseVersion + 1}？` : '用草稿重新创建纪要？',
+        message: minutes
+          ? `草稿基于 v${fields.baseVersion}。保存后，草稿中的标题、摘要、正文和审核状态将成为当前版本，v${saved.baseVersion} 保留在历史记录中。两版内容不会自动合并。`
+          : '原纪要已不存在。保存后将使用当前草稿创建新纪要。',
+        confirmText: '确认保存草稿',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok || !mounted.current) return;
+      expectedVersion = saved.baseVersion;
+    }
     onWritingChange?.(true);
     setSaving(true);
     try {
@@ -303,7 +335,8 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
         title: editTitle.trim() || `${meetingTitle} - 会议纪要`,
         summary: editSummary,
         markdown_content: editMarkdown,
-        expected_version: fields.baseVersion,
+        expected_version: expectedVersion,
+        draft_base_version: hasVersionConflict && minutes ? fields.baseVersion : undefined,
         status: editStatus,
         change_note: changeNote.trim() || '人工校对与内容补充',
         created_by: editorName.trim() || '人工编辑',
@@ -313,13 +346,16 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
         return {
           ...current,
           baseVersion: updated.current_version,
+          title: current.title === editTitle ? updated.title : current.title,
+          summary: current.summary === editSummary ? updated.summary : current.summary,
+          markdown: current.markdown === editMarkdown ? updated.markdown_content : current.markdown,
           changeNote: current.changeNote === changeNote ? '' : current.changeNote,
         };
       });
       await onRefresh(updated);
       notify(`已保存为新版本 v${updated.current_version}`, 'success');
     } catch (err) {
-      notify(`保存新版本失败：${(err as Error).message}`, 'error');
+      await onWriteError('保存新版本失败', err);
     } finally {
       onWritingChange?.(false);
       setSaving(false);
@@ -434,7 +470,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
       await onRefresh(updated);
       notify(`已回滚至 v${versionNumber}（当前最新版本 v${updated.current_version}）`, 'success');
     } catch (err) {
-      notify(`回滚失败：${(err as Error).message}`, 'error');
+      await onWriteError('回滚失败', err);
     } finally {
       onWritingChange?.(false);
       setRollingBack(null);
@@ -652,7 +688,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
       {/* Main Split: Minutes Content (8 cols) + Version History Panel (4 cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200/80 shadow-soft overflow-hidden">
-          {!minutes ? (
+          {!minutes && !isDirty ? (
             <div className="py-20 px-6 text-center">
               <FileText className="w-11 h-11 text-slate-300 mx-auto mb-3" />
               <h4 className="text-sm font-semibold text-slate-800">尚未生成会议纪要</h4>
@@ -668,7 +704,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                 立即运行纪要 Agent
               </button>
             </div>
-          ) : mode === 'structured' ? (
+          ) : mode === 'structured' && minutes ? (
             <div className="p-5 space-y-5">
               <div className="border-b border-slate-100 pb-3 flex items-start justify-between gap-4">
                 <div>
@@ -686,12 +722,14 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
               </div>
 
               {/* Executive Summary */}
-              <div className="rounded-xl bg-indigo-50/50 border border-indigo-100 p-4">
-                <div className="text-xs font-semibold text-indigo-800 mb-1.5">执行摘要 (Executive Summary)</div>
-                <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap">
-                  {minutes.summary || '暂无摘要'}
-                </p>
-              </div>
+              {!(minutes.prefer_markdown && minutes.markdown_has_summary) && (
+                <div className="rounded-xl bg-indigo-50/50 border border-indigo-100 p-4">
+                  <div className="text-xs font-semibold text-indigo-800 mb-1.5">执行摘要 (Executive Summary)</div>
+                  <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap">
+                    {minutes.summary || '暂无摘要'}
+                  </p>
+                </div>
+              )}
 
               {minutes.prefer_markdown ? (
                 <div className="text-sm text-slate-800 break-words">
@@ -803,6 +841,37 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
           ) : (
             /* Markdown Editor + Live Split / Preview Mode */
             <div className="p-5 space-y-3.5 text-xs">
+              {hasVersionConflict && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-900 space-y-2">
+                  {minutes ? (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p role="alert">
+                          草稿基于 v{fields.baseVersion}，当前纪要已更新至 v{saved.baseVersion}。请核对后再保存。
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void loadLatest()}
+                          disabled={writePending}
+                          className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 hover:bg-amber-100 disabled:opacity-50"
+                        >
+                          载入 v{saved.baseVersion}
+                        </button>
+                      </div>
+                      <details key={saved.baseVersion}>
+                        <summary className="cursor-pointer font-medium">查看 v{saved.baseVersion} 内容</summary>
+                        <div className="mt-2 max-h-64 space-y-2 overflow-auto rounded-lg bg-white p-3 text-slate-800 whitespace-pre-wrap break-words">
+                          <p className="font-medium">{saved.title} · {statusMeta.label}</p>
+                          <p>{saved.summary || '暂无摘要'}</p>
+                          <p className="border-t border-slate-200 pt-2 font-mono">{saved.markdown}</p>
+                        </div>
+                      </details>
+                    </>
+                  ) : (
+                    <p role="alert">未找到原纪要。草稿仍可编辑，确认保存后将创建新纪要。</p>
+                  )}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
                   <label className="block font-medium text-slate-700 mb-1">纪要标题</label>
@@ -913,7 +982,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                   className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                  保存为新版本 (v{(minutes.current_version || 0) + 1})
+                  保存为新版本 (v{saved.baseVersion + 1})
                 </button>
               </div>
             </div>

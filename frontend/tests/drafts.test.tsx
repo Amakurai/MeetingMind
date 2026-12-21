@@ -3,7 +3,7 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import App from '../src/App';
-import { api } from '../src/api/client';
+import { api, ApiError } from '../src/api/client';
 import type { Meeting, MinutesDocument } from '../src/types';
 
 // Exercise navigation and editing with the real dialogs, but no microphone or server.
@@ -110,10 +110,11 @@ it.each([
   ['一键运行全流程纪要 Agent', '确认重新生成'],
   ['重新运行纪要 Agent', '确认重新生成'],
   ['回滚到此版本', '确认回滚'],
-])('%s 在取消时不写入，确认只覆盖已确认的草稿', async (action, confirmText) => {
+])('%s 保留运行中的修改，另存草稿前须确认最新版本', async (action, confirmText) => {
   const pending = deferred<MinutesDocument>();
   const generate = vi.spyOn(api, 'generateMinutes').mockImplementation(async () => ({ minutes: await pending.promise }));
   const rollback = vi.spyOn(api, 'rollbackMinutesVersion').mockReturnValue(pending.promise);
+  const save = vi.spyOn(api, 'updateMeetingMinutes').mockResolvedValueOnce(minutes(1, '确认之后又补了一句', 4));
   const body = await startDraft();
   click(action);
   click('继续编辑');
@@ -124,14 +125,150 @@ it.each([
   click(confirmText);
   await waitFor(() => expect(action === '回滚到此版本' ? rollback : generate).toHaveBeenCalledTimes(1));
   change(body, '确认之后又补了一句');
+  change(screen.getByPlaceholderText(/填写本次修订/), '校对结果');
   await act(async () => pending.resolve(minutes(1, '替换结果', 3)));
   expect(screen.getByDisplayValue('确认之后又补了一句')).toBe(body);
+  expect(screen.getByText(/草稿基于 v2，当前纪要已更新至 v3/)).toBeTruthy();
+  click('查看 v3 内容');
+  expect(screen.getByText('替换结果')).toBeTruthy();
+  click('保存为新版本 (v4)');
+  click('继续编辑');
+  expect(save).not.toHaveBeenCalled();
+  expect(screen.getByDisplayValue('确认之后又补了一句')).toBe(body);
+  expect(screen.getByDisplayValue('校对结果')).toBeTruthy();
+  expect(wouldWarn()).toBe(true);
+  click('保存为新版本 (v4)');
+  click('确认保存草稿');
+  await screen.findByText('已保存为新版本 v4');
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenCalledWith(1, expect.objectContaining({
+    expected_version: 3, draft_base_version: 2, markdown_content: '确认之后又补了一句', change_note: '校对结果',
+  }));
+  expect(screen.queryByText(/草稿基于/)).toBeNull();
+  expect(wouldWarn()).toBe(false);
+});
+
+it('生成开始后才首次修改也保留草稿，切回结构化视图可确认放弃', async () => {
+  const pending = deferred<{ minutes: MinutesDocument }>();
+  vi.spyOn(api, 'generateMinutes').mockReturnValueOnce(pending.promise);
+  await openMeeting();
+  click('纪要编辑与版本');
+  click('Markdown 编辑');
+  click('一键运行全流程纪要 Agent');
+  change(screen.getByDisplayValue('原文 1'), '生成中才开始编辑');
+  await act(async () => pending.resolve({ minutes: minutes(1, '替换结果', 3) }));
+  expect(screen.getByDisplayValue('生成中才开始编辑')).toBeTruthy();
+  expect(screen.getByText('载入 v3')).toBeTruthy();
   expect(wouldWarn()).toBe(true);
   click('结构化视图');
   click('放弃修改');
   await screen.findByText('人工编辑并保存新版本');
   click('Markdown 编辑');
   expect(screen.getByDisplayValue('替换结果')).toBeTruthy();
+  expect(wouldWarn()).toBe(false);
+});
+
+it.each([
+  ['一键运行全流程纪要 Agent', '确认重新生成'],
+  ['重新运行纪要 Agent', '确认重新生成'],
+  ['回滚到此版本', '确认回滚'],
+])('%s 遇到外部冲突时只刷新已保存内容，确认载入后才放弃草稿', async (action, confirmText) => {
+  const conflict = new ApiError(409, '纪要已更新');
+  const generate = vi.spyOn(api, 'generateMinutes').mockRejectedValue(conflict);
+  const rollback = vi.spyOn(api, 'rollbackMinutesVersion').mockRejectedValue(conflict);
+  const body = await startDraft();
+  vi.mocked(api.getMeetingMinutes).mockResolvedValueOnce(minutes(1, '其他人修订的纪要', 5));
+  click(action);
+  click(confirmText);
+  await screen.findByText('载入 v5');
+  expect(action === '回滚到此版本' ? rollback : generate).toHaveBeenCalledTimes(1);
+  click('载入 v5');
+  click('继续编辑');
+  expect(screen.getByDisplayValue('人工修改')).toBe(body);
+  expect(wouldWarn()).toBe(true);
+  click('载入 v5');
+  click('放弃并载入');
+  await screen.findByDisplayValue('其他人修订的纪要');
+  expect(screen.queryByText('有未保存修改')).toBeNull();
+  expect(wouldWarn()).toBe(false);
+});
+
+it('保存冲突时保留读取期间的编辑，若对方再次更新则需重新确认', async () => {
+  const latest = deferred<MinutesDocument>();
+  const save = vi.spyOn(api, 'updateMeetingMinutes')
+    .mockRejectedValueOnce(new ApiError(409, '纪要已更新'))
+    .mockRejectedValueOnce(new ApiError(409, '纪要再次更新'))
+    .mockResolvedValueOnce(minutes(1, '读取期间的修改', 7));
+  const body = await startDraft();
+  vi.mocked(api.getMeetingMinutes)
+    .mockReturnValueOnce(latest.promise)
+    .mockResolvedValueOnce(minutes(1, '再次更新的内容', 6));
+  click('保存为新版本 (v3)');
+  await waitFor(() => expect(api.getMeetingMinutes).toHaveBeenCalledTimes(2));
+  change(body, '读取期间的修改');
+  await act(async () => latest.resolve(minutes(1, '别处保存的内容', 4)));
+  expect(screen.getByDisplayValue('读取期间的修改')).toBe(body);
+  expect(save).toHaveBeenCalledTimes(1);
+  click('保存为新版本 (v5)');
+  click('确认保存草稿');
+  await screen.findByText('载入 v6');
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(screen.getByDisplayValue('读取期间的修改')).toBe(body);
+  click('保存为新版本 (v7)');
+  click('确认保存草稿');
+  await screen.findByText('已保存为新版本 v7');
+  expect(save.mock.calls.map(([, data]) => data.expected_version)).toEqual([2, 4, 6]);
+  expect(save).toHaveBeenLastCalledWith(1, expect.objectContaining({ markdown_content: '读取期间的修改' }));
+  expect(wouldWarn()).toBe(false);
+});
+
+it('冲突后读取失败可以单独重试，不会再次提交旧版本', async () => {
+  const save = vi.spyOn(api, 'updateMeetingMinutes').mockRejectedValue(new ApiError(409, '纪要已更新'));
+  const body = await startDraft();
+  vi.mocked(api.getMeetingMinutes)
+    .mockRejectedValueOnce(new Error('暂时离线'))
+    .mockResolvedValueOnce(minutes(1, '新正文', 8));
+  click('保存为新版本 (v3)');
+  await screen.findByText(/读取最新纪要失败/);
+  expect((screen.getByText(/^保存为新版本/) as HTMLButtonElement).disabled).toBe(true);
+  change(body, '离线时修改');
+  vi.mocked(api.listMinutesVersions).mockRejectedValueOnce(new Error('版本列表暂不可用'));
+  click('重新读取纪要');
+  await screen.findByText('载入 v8');
+  expect(screen.getByText(/部分历史版本或运行记录暂时无法读取/)).toBeTruthy();
+  expect(screen.getByDisplayValue('离线时修改')).toBe(body);
+  expect((screen.getByText('保存为新版本 (v9)') as HTMLButtonElement).disabled).toBe(false);
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
+it('原纪要被删除时保留草稿，只有明确确认才能重新创建', async () => {
+  const save = vi.spyOn(api, 'updateMeetingMinutes')
+    .mockRejectedValueOnce(new ApiError(409, '纪要版本变为 0'))
+    .mockResolvedValueOnce(minutes(1, '人工修改', 1));
+  const body = await startDraft();
+  vi.mocked(api.getMeetingMinutes).mockResolvedValueOnce(null);
+  vi.mocked(api.listMinutesVersions).mockResolvedValueOnce([]);
+  click('保存为新版本 (v3)');
+  await screen.findByText(/未找到原纪要/);
+  expect(screen.getByDisplayValue('人工修改')).toBe(body);
+  expect(wouldWarn()).toBe(true);
+  click('保存为新版本 (v1)');
+  click('确认保存草稿');
+  await screen.findByText('已保存为新版本 v1');
+  expect(save).toHaveBeenLastCalledWith(1, expect.objectContaining({ expected_version: 0, markdown_content: '人工修改' }));
+  expect(wouldWarn()).toBe(false);
+});
+
+it.each([true, false])('优先显示 Markdown 时根据正文是否自带摘要决定独立摘要的显示 (%s)', async (embedded) => {
+  vi.mocked(api.getMeetingMinutes).mockResolvedValueOnce({
+    ...minutes(1, embedded ? '## 执行摘要\n\n摘要' : '只有正文'),
+    prefer_markdown: true,
+    markdown_has_summary: embedded,
+  });
+  await openMeeting();
+  click('纪要编辑与版本');
+  expect(Boolean(screen.queryByText('执行摘要 (Executive Summary)'))).toBe(!embedded);
+  expect(screen.getAllByText('摘要')).toHaveLength(1);
 });
 
 it('全流程失败保留草稿，再次确认成功后才替换原稿', async () => {

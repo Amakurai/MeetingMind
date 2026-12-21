@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'info';
@@ -15,18 +15,23 @@ interface ToastContextValue {
 
 const ToastContext = createContext<ToastContextValue>({ notify: () => {} });
 
+const ToastExpiry = ({ id, dismiss }: { id: string; dismiss: (id: string) => void }) => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => dismiss(id), 3600);
+    return () => window.clearTimeout(timer);
+  }, [id, dismiss]);
+  return null;
+};
+
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const notify = useCallback((message: string, type: ToastType = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
   }, []);
 
-  const dismiss = (id: string) => setToasts((prev) => prev.filter((t) => t.id !== id));
+  const dismiss = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
   return (
     <ToastContext.Provider value={{ notify }}>
@@ -43,6 +48,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   : 'bg-white/95 border-slate-200 text-slate-800'
             }`}
           >
+            <ToastExpiry id={t.id} dismiss={dismiss} />
             {t.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />}
             {t.type === 'error' && <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />}
             {t.type === 'info' && <Info className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />}

@@ -172,6 +172,7 @@ export interface MinutesRisk {
 export interface MinutesDocument {
   id: number;
   prefer_markdown?: boolean;
+  markdown_has_summary?: boolean;
   meeting_id: number;
   title: string;
   current_version: number;

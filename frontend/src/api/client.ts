@@ -334,10 +334,12 @@ export const api = {
   },
   async retranscribeAudio(
     meetingId: number, replace: boolean, expectedAudio?: string | null, expectedTarget?: string,
+    expectedUpdatedAt?: string,
   ): Promise<AudioUploadResult> {
     const fd = new FormData();
     if (expectedAudio) fd.append('expected_audio', expectedAudio);
     if (expectedTarget) fd.append('expected_asr_target', expectedTarget);
+    if (expectedUpdatedAt) fd.append('expected_updated_at', expectedUpdatedAt);
     return request(`/meetings/${meetingId}/transcripts/retranscribe?replace_existing=${replace}`, {
       method: 'POST', body: fd,
     });
@@ -591,6 +593,7 @@ export const api = {
       title?: string;
       summary?: string;
       expected_version?: number;
+      draft_base_version?: number;
       sections_json?: unknown;
       decisions_json?: unknown;
       risks_json?: unknown;

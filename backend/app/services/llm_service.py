@@ -97,6 +97,26 @@ def get_llm_config(db: Session | None = None) -> LLMConfig:
     )
 
 
+class _IncompleteCompletion(Exception):
+    """The provider responded, but did not return a complete text answer."""
+
+    def __init__(self, reason: str | None):
+        self.reason = reason
+        super().__init__("Incomplete model response")
+
+
+def _translation_cut(text: str) -> int:
+    """Split the source near its midpoint, preferring line, sentence and word boundaries."""
+    middle = len(text) // 2
+    margin = max(1, len(text) // 4)
+    for pattern in (r"\n", r"[。！？!?]|\.(?=\s)", r"\s"):
+        cuts = (m.end() for m in re.finditer(pattern, text) if margin <= m.end() <= len(text) - margin)
+        cut = min(cuts, key=lambda pos: abs(pos - middle), default=None)
+        if cut is not None:
+            return cut
+    return middle
+
+
 # ---------------------------------------------------------------------------
 # Bilingual Offline Phrase Dictionary (ZH <-> EN)
 # ---------------------------------------------------------------------------
@@ -868,7 +888,10 @@ class LLMService:
         temperature: float = 0.2,
         max_tokens: int = 2048,
         llm_config: LLMConfig | None = None,
+        *,
+        require_complete: bool = False,
     ) -> Optional[str]:
+        """Return None on connection failure. Strict callers can distinguish incomplete responses."""
         cfg = llm_config if llm_config is not None else get_llm_config(db)
         if not cfg.is_configured:
             return None
@@ -883,12 +906,25 @@ class LLMService:
             client = self._get_sync_client()
             resp = client.post(url, headers=self._headers(cfg), json=payload, timeout=self.timeout)
             resp.raise_for_status()
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            return content.strip() if isinstance(content, str) and content.strip() else None
         except Exception as exc:
-            logger.warning("LLM sync API unavailable (%s); falling back to local NLP engine.", exc)
+            logger.warning("LLM sync API unavailable (%s).", exc)
             return None
+
+        try:
+            choice = resp.json()["choices"][0]
+            # Some compatible providers omit this field. An explicit null is not a final result.
+            reason = choice.get("finish_reason", "stop")
+            message = choice.get("message") or {}
+            content = message.get("content")
+            if message.get("refusal") or message.get("tool_calls") or message.get("function_call"):
+                reason = "non_text_response"
+            if reason == "stop" and isinstance(content, str) and content.strip():
+                return content.strip()
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            reason = "invalid_response"
+        if require_complete:
+            raise _IncompleteCompletion(reason)
+        return None
 
     # --- Async Chat Completion ---
     async def chat_completion(
@@ -1251,47 +1287,58 @@ class LLMService:
         llm_config = llm_config or get_llm_config(db)
         if not llm_config.is_configured:
             return self._offline_translate(content, source_language, target_language, glossary_terms or [], polish)
-        if len(content) > 6000:
-            # Do not quietly drop the tail of a long report at the prompt limit.
-            pieces = []
-            while len(content) > 6000:
-                boundary = content.rfind("\n", 0, 6000)
-                cut = boundary + 1 if boundary >= 3000 else 6000
-                pieces.append(content[:cut])
-                content = content[cut:]
-            pieces.append(content)
-            return "\n".join(self.translate_text(
-                db, piece, source_language, target_language, glossary_terms, polish, llm_config,
-            ) for piece in pieces)
         glossary_lines = "\n".join(
             f"- {g.get('source_term', '')} => {g.get('target_term', '')}"
             for g in (glossary_terms or [])[:40]
             if g.get("source_term")
         )
-        sys_p, usr_p = render_prompt(
-            TRANSLATION_POLISH_PROMPT,
-            language="en" if target_language.lower().startswith("en") else "zh",
-            source_language=source_language,
-            target_language=target_language,
-            glossary=glossary_lines or "None",
-            content=content,
-        )
-        llm_out = self.chat_completion_sync(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            db=db,
-            temperature=0.2,
-            llm_config=llm_config,
-        )
-        if llm_out:
-            return llm_out
-
-        return self._offline_translate(
-            content=content,
-            source_language=source_language,
-            target_language=target_language,
-            glossary_terms=glossary_terms or [],
-            polish=polish,
-        )
+        translated = []
+        # Process source ranges in reading order, with at most three levels of
+        # splitting per input chunk. Never append the provider's partial reply.
+        pending = [(0, len(content), 0)]
+        while pending:
+            start, end, depth = pending.pop()
+            if end - start > 6000:
+                boundary = content.rfind("\n", start + 3000, start + 6000)
+                cut = boundary + 1 if boundary >= 0 else start + 6000
+                pending.append((cut, end, 0))
+                end = cut
+            piece = content[start:end]
+            if not piece.strip():
+                continue
+            sys_p, usr_p = render_prompt(
+                TRANSLATION_POLISH_PROMPT,
+                language="en" if target_language.lower().startswith("en") else "zh",
+                source_language=source_language,
+                target_language=target_language,
+                glossary=glossary_lines or "None",
+                content=piece,
+            )
+            try:
+                result = self.chat_completion_sync(
+                    [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                    db=db,
+                    temperature=0.2,
+                    llm_config=llm_config,
+                    require_complete=True,
+                )
+            except _IncompleteCompletion as exc:
+                if exc.reason == "length":
+                    cut = start + _translation_cut(piece)
+                    if depth < 3 and content[start:cut].strip() and content[cut:end].strip():
+                        pending.append((cut, end, depth + 1))
+                        pending.append((start, cut, depth + 1))
+                        continue
+                    raise ValueError("云端译文超出输出长度限制，已保留原有译文。请缩短原文或更换模型后重试。") from exc
+                raise ValueError("云端未返回完整译文，已保留原有译文。请检查模型配置后重试。") from exc
+            if not result:
+                if depth or translated:
+                    raise ValueError("云端翻译中断，已保留原有译文。请检查网络后重试。")
+                # If the service was unreachable from the start, translate the
+                # whole document locally once. Never mix a fallback into a retry.
+                return self._offline_translate(content, source_language, target_language, glossary_terms or [], polish)
+            translated.append(result)
+        return "\n".join(translated)
 
     def generate_sql_from_question(
         self,

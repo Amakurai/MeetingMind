@@ -6,19 +6,24 @@ import io
 import json
 import math
 import struct
+import sys
 import wave
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from app.models.entities import TranscriptSegment
+from app.schemas.api_schemas import TranscriptSegmentUpdate
 from app.services import asr_service
 from app.services.transcription_service import (
     format_srt_timestamp,
     inspect_audio_bytes,
+    update_transcript_segment,
 )
 
 
@@ -243,6 +248,148 @@ def test_upload_wav_audio_transcribe_and_playback(
     assert not replace_resp.json()["replaced_existing"]
     assert client.get(f"/api/meetings/{mid}/transcripts").json() == manual
     assert not saved_path.exists()
+
+
+def test_audio_only_replacement_requires_decodable_samples(
+    client: TestClient, sample_wav_bytes: bytes, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mid = _create_meeting(client, title="无模型录音替换")["id"]
+    base = f"/api/meetings/{mid}"
+    upload = base + "/transcripts/upload-audio"
+    old = client.post(upload, files={"file": ("old.wav", sample_wav_bytes)}).json()
+    path = Path(old["audio_file_path"])
+    manual = client.post(base + "/transcripts/import-text", json={"raw_text": "小林：请保留校对稿。"}).json()
+    before = client.get(base).json()
+    form = {"replace_audio": "true", "replace_existing": "true", "expected_audio": old["audio_file_path"]}
+    for name, data in (
+        ("bad.wav", b"not a sound file"),
+        ("empty.wav", _make_wav(0)),
+        ("truncated.wav", sample_wav_bytes[:-2]),
+        ("header.flac", _make_mock_flac()),
+        ("bad.webm", b"\x1a\x45\xdf\xa3" + bytes(1024)),
+        ("bad.mp3", b"ID3" + bytes(32000)),
+    ):
+        refused = client.post(upload, files={"file": (name, data)}, data=form)
+        assert refused.status_code == 409, (name, refused.text)
+        assert "原录音和文字稿已保留" in refused.json()["detail"]
+        assert list(path.parent.glob(f"meeting_{mid}_*")) == [path]
+    assert client.get(base).json() == before
+    assert client.get(base + "/audio").content == sample_wav_bytes
+
+    # The minimal build still accepts complete PCM, even without PyAV.
+    monkeypatch.setitem(sys.modules, "av", None)
+    blocked = client.post(upload, files={"file": ("clip.ogg", b"OggS" + bytes(1024))}, data=form)
+    assert blocked.status_code == 409 and "PCM WAV" in blocked.json()["detail"]
+    assert path.read_bytes() == sample_wav_bytes
+    second = _make_wav(0.4, channels=2, sample_rate=8000, sampwidth=1)
+    replaced = client.post(upload, files={"file": ("second.wav", second)}, data=form)
+    assert replaced.status_code == 200 and replaced.json()["status"] == "audio_only"
+    assert client.get(base + "/audio").content == second
+    assert client.get(base + "/transcripts").json() == manual
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("ext, container, codec", [
+    ("webm", "webm", "libopus"), ("mp3", "mp3", "libmp3lame"), ("m4a", "mp4", "aac"),
+    ("ogg", "ogg", "libopus"), ("flac", "flac", "flac"), ("aac", "adts", "aac"),
+    ("opus", "ogg", "libopus"),
+])
+def test_audio_only_replacement_decodes_compressed_files(
+    client: TestClient, sample_wav_bytes: bytes, ext: str, container: str, codec: str,
+) -> None:
+    av = pytest.importorskip("av")
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format=container) as output:
+        stream = output.add_stream(codec, rate=48000)
+        stream.layout = "mono"
+        frame = av.AudioFrame(format="s16", layout="mono", samples=12000)
+        frame.sample_rate = 48000
+        frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+        for packet in stream.encode(frame) + stream.encode(None):
+            output.mux(packet)
+
+    mid = _create_meeting(client, title="压缩录音替换")["id"]
+    base = f"/api/meetings/{mid}"
+    upload = base + "/transcripts/upload-audio"
+    old = client.post(upload, files={"file": ("old.wav", sample_wav_bytes)}).json()
+    form = {"replace_audio": "true", "expected_audio": old["audio_file_path"]}
+    if ext in {"mp3", "m4a"}:
+        partial = buffer.getvalue()[:len(buffer.getvalue()) // 2]
+        refused = client.post(upload, files={"file": (f"partial.{ext}", partial)}, data=form)
+        assert refused.status_code == 409
+        assert client.get(base + "/audio").content == sample_wav_bytes
+    result = client.post(
+        upload, files={"file": (f"clip.{ext}", buffer.getvalue())},
+        data=form,
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["audio_duration_sec"] == pytest.approx(0.25, abs=0.06)
+    assert client.get(base + "/audio").content == buffer.getvalue()
+    assert not Path(old["audio_file_path"]).exists()
+
+
+def test_retranscribe_requires_current_confirmation_and_never_appends(
+    client: TestClient, sample_wav_bytes: bytes, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mid = _create_meeting(client, title="重试同一录音")["id"]
+    base = f"/api/meetings/{mid}"
+    transcripts = base + "/transcripts"
+    retry = transcripts + "/retranscribe"
+    files = {"file": ("clip.wav", sample_wav_bytes)}
+    path = client.post(transcripts + "/upload-audio", files=files).json()["audio_file_path"]
+    recognize = Mock(return_value=asr_service.Recognition(
+        "local", "transcribed", "识别成功", [{"text": "重新识别结果", "start_time": 0, "end_time": 1}],
+    ))
+    monkeypatch.setattr("app.services.transcription_service.recognize", recognize)
+    first = client.post(retry, data={"expected_audio": path})
+    assert first.status_code == 200 and not first.json()["replaced_existing"]
+    seg_id = first.json()["segments"][0]["id"]
+    version = client.get(base).json()["updated_at"]
+    edit = client.put(f"{transcripts}/{seg_id}", json={"text": "保留人工校对稿"})
+    assert edit.status_code == 200
+    for url in [retry, retry + "?replace_existing=false"]:
+        blocked = client.post(url)
+        assert blocked.status_code == 409 and "确认" in blocked.json()["detail"]
+    confirm = retry + "?replace_existing=true"
+    form = {"expected_audio": path, "expected_updated_at": version}
+    assert client.post(confirm, data=form).status_code == 409
+    assert client.get(transcripts).json() == [edit.json()]
+    recognize.assert_called_once()
+
+    form["expected_updated_at"] = client.get(base).json()["updated_at"]
+    replaced = client.post(confirm, data=form)
+    assert replaced.status_code == 200 and replaced.json()["replaced_existing"]
+    assert client.post(confirm, data=form).status_code == 409
+    assert client.get(transcripts).json() == replaced.json()["segments"]
+    assert client.post(transcripts + "/import-text", json={"raw_text": "小林：追加文本"}).status_code == 200
+    added = client.post(transcripts + "/upload-audio", files=files, data={"replace_audio": "true"})
+    assert added.status_code == 200 and not added.json()["replaced_existing"]
+    assert [row["seq_no"] for row in client.get(transcripts).json()] == [1, 2, 3]
+
+
+def test_retranscribe_does_not_replace_edits_during_recognition(
+    client: TestClient, sample_wav_bytes: bytes, test_db_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mid = _create_meeting(client, title="识别期间校对")["id"]
+    base = f"/api/meetings/{mid}"
+    transcripts = base + "/transcripts"
+    client.post(transcripts + "/upload-audio", files={"file": ("clip.wav", sample_wav_bytes)})
+    seg_id = client.post(transcripts + "/import-text", json={"raw_text": "小林：原文"}).json()[0]["id"]
+    version = client.get(base).json()["updated_at"]
+
+    def delayed_result(*args: Any) -> asr_service.Recognition:
+        with test_db_env["session_factory"]() as editor:
+            seg = editor.get(TranscriptSegment, seg_id)
+            update_transcript_segment(editor, seg.meeting, seg, TranscriptSegmentUpdate(text="刚刚校对的发言"))
+        return asr_service.Recognition("local", "transcribed", "成功", [{"text": "迟到的识别结果"}])
+
+    monkeypatch.setattr("app.services.transcription_service.recognize", delayed_result)
+    result = client.post(
+        transcripts + "/retranscribe?replace_existing=true", data={"expected_updated_at": version},
+    )
+    assert result.status_code == 409
+    assert [row["text"] for row in client.get(transcripts).json()] == ["刚刚校对的发言"]
+    assert client.get(base + "/audio").content == sample_wav_bytes
 
 
 def test_upload_non_wav_and_scene_adaptation_and_validation(client: TestClient) -> None:

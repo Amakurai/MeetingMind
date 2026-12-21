@@ -239,6 +239,7 @@ class MinutesDocumentCreate(BaseModel):
 
 class MinutesDocumentUpdate(BaseModel):
     expected_version: Optional[int] = Field(default=None, ge=0)
+    draft_base_version: Optional[int] = Field(default=None, ge=1)
     title: Optional[str] = None
     summary: Optional[str] = None
     sections_json: Optional[str] = None
@@ -264,6 +265,7 @@ class MinutesDocumentUpdate(BaseModel):
 class MinutesDocumentRead(ORMBase):
     id: int
     prefer_markdown: bool = False
+    markdown_has_summary: bool = False
     meeting_id: int
     title: str
     current_version: int

@@ -19,6 +19,7 @@ from app.core.config import (
     utc_now,
 )
 from app.services.asr_service import bundled_model
+from app.services.minutes_content import apply_text_revision
 from app.services.transcription_service import cleanup_uploaded_audio_file
 from app.core.database import get_db
 from app.models.entities import (
@@ -1284,13 +1285,13 @@ def update_admin_minutes(
     if not doc:
         raise HTTPException(status_code=404, detail="纪要文档不存在")
 
-    content_changed = False
-    if payload.title is not None and payload.title != doc.title:
-        doc.title = payload.title
-        content_changed = True
-    if payload.summary is not None and payload.summary != doc.summary:
-        doc.summary = payload.summary
-        content_changed = True
+    try:
+        content_changed = apply_text_revision(
+            doc, title=payload.title, summary=payload.summary, markdown_content=payload.markdown_content,
+            translated_markdown=payload.translated_markdown,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if payload.sections is not None:
         new_val = json.dumps(payload.sections, ensure_ascii=False)
         if new_val != doc.sections_json:
@@ -1315,15 +1316,11 @@ def update_admin_minutes(
     elif payload.risks_json is not None and payload.risks_json != doc.risks_json:
         doc.risks_json = payload.risks_json
         content_changed = True
-    if payload.markdown_content is not None and payload.markdown_content != doc.markdown_content:
-        doc.markdown_content = payload.markdown_content
-        content_changed = True
-    if payload.translated_markdown is not None:
-        doc.translated_markdown = payload.translated_markdown
     if payload.status is not None:
         doc.status = payload.status
 
     doc.updated_at = utc_now()
+    doc.meeting.updated_at = doc.updated_at
     if content_changed:
         max_ver = (
             db.query(func.max(MinutesVersion.version_number))

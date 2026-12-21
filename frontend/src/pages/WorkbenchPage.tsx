@@ -18,7 +18,7 @@ import {
   AlertCircle,
   RotateCcw,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import type {
   ActionItem,
   AgentRunLog,
@@ -92,6 +92,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [minutesDirty, setMinutesDirty] = useState(false);
   const [minutesWriting, setMinutesWriting] = useState(false);
+  const [minutesRefreshError, setMinutesRefreshError] = useState('');
 
   const [meeting, setMeeting] = useState<Meeting | null>(null);
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
@@ -105,6 +106,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const [liveTraces, setLiveTraces] = useState<ToolTrace[]>([]);
   const [ragCitations, setRagCitations] = useState<QACitation[]>([]);
   const [runningPipeline, setRunningPipeline] = useState(false);
+  const minutesWriteBlocked = runningPipeline || minutesWriting || Boolean(minutesRefreshError);
   const [pipelineStepIdx, setPipelineStepIdx] = useState(0);
   const [seekRequest, setSeekRequest] = useState<AudioSeekRequest | null>(null);
 
@@ -153,14 +155,39 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
     if (updated) setMinutes(updated);
     const [doc, vers, runLogs] = await Promise.all([
       updated ?? api.getMeetingMinutes(meetingId),
-      api.listMinutesVersions(meetingId),
-      api.listAgentRuns(meetingId),
+      api.listMinutesVersions(meetingId).catch(() => null),
+      api.listAgentRuns(meetingId).catch(() => null),
     ]);
     if (reqId !== minutesReqIdRef.current || !mounted.current) return;
     if (!updated) setMinutes(doc);
-    setVersions(vers);
-    setRuns(runLogs);
-  }, [meetingId]);
+    if (vers || !doc) setVersions(vers ?? []);
+    if (runLogs) setRuns(runLogs);
+    if (!vers || !runLogs) notify('已读取当前纪要，部分历史版本或运行记录暂时无法读取。', 'error');
+  }, [meetingId, notify]);
+
+  // A conflict must refresh the saved copy without unmounting the editor or retrying the write.
+  const refreshAfterConflict = async () => {
+    setMinutesWriting(true);
+    try {
+      await loadMinutesAndVersions();
+      if (!mounted.current) return;
+      setMinutesRefreshError('');
+      notify('会议内容已变化，本次操作未写入。已重新读取纪要，请核对后再试。', 'info');
+    } catch (err) {
+      if (mounted.current) setMinutesRefreshError((err as Error).message || '请检查连接');
+    } finally {
+      if (mounted.current) setMinutesWriting(false);
+    }
+  };
+
+  const handleMinutesWriteError = async (message: string, error: unknown) => {
+    if (!mounted.current) return;
+    if (error instanceof ApiError && error.status === 409) {
+      await refreshAfterConflict();
+      return;
+    }
+    notify(`${message}：${(error as Error).message}`, 'error');
+  };
 
   const loadActions = useCallback(async () => {
     const list = await api.listActionItems({ meeting_id: meetingId });
@@ -339,7 +366,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
         'success'
       );
     } catch (err) {
-      if (mounted.current) notify(`运行纪要 Agent 失败：${(err as Error).message}`, 'error');
+      await handleMinutesWriteError('运行纪要 Agent 失败', err);
     } finally {
       setRunningPipeline(false);
     }
@@ -500,7 +527,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               onClick={() => void handleRunFullAgent()}
-              disabled={runningPipeline || minutesWriting}
+              disabled={minutesWriteBlocked}
               className="h-9 px-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-60"
             >
               {runningPipeline ? (
@@ -576,6 +603,20 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           </div>
         )}
 
+        {minutesRefreshError && (
+          <div role="alert" className="max-w-[1440px] mx-auto mt-3 flex flex-wrap items-center gap-3 rounded-xl bg-amber-50 px-4 py-2 text-xs text-amber-900">
+            会议内容已变化，本次操作未写入。读取最新纪要失败：{minutesRefreshError}
+            <button
+              type="button"
+              onClick={() => void refreshAfterConflict()}
+              disabled={runningPipeline || minutesWriting}
+              className="font-medium underline disabled:opacity-50"
+            >
+              重新读取纪要
+            </button>
+          </div>
+        )}
+
         {/* Sub-navigation Tabs */}
         <div className="max-w-[1440px] mx-auto mt-4 -mb-4 flex items-center gap-1 overflow-x-auto select-none">
           {tabs.map((tab) => {
@@ -636,7 +677,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
             segments={segments}
             minutes={minutes}
             onRefresh={async () => {
-              await Promise.all([loadTranscripts(), loadMinutesAndVersions()]);
+              await Promise.all([loadTranscripts(), loadMinutesAndVersions(), loadMeetingDetail()]);
             }}
             onOpenLiveCaption={() => setLiveCaptionOpen(true)}
           />
@@ -654,7 +695,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
             liveTraces={liveTraces}
             ragCitations={ragCitations}
             onRefresh={refreshAfterWrite}
-            writingDisabled={runningPipeline || minutesWriting}
+            onWriteError={handleMinutesWriteError}
+            writingDisabled={minutesWriteBlocked}
             onWritingChange={setMinutesWriting}
             onOpenEmailModal={() => setEmailModalOpen(true)}
             onGenerateComplete={(tr, cits) => {

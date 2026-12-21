@@ -425,20 +425,32 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
     updatePhase('uploading');
     let keepRecording = Boolean(file && recorded);
     try {
+      let replace = replaceExisting && !audioOnly;
+      let expectedUpdatedAt: string | undefined;
+      if (!file) {
+        // Manual edits and live captions don't always refresh the meeting summary.
+        const current = await api.getMeeting(meeting.id);
+        if (!active.current) return;
+        if (!current.audio_file_path || current.audio_file_path !== meeting.audio_file_path) {
+          throw new ApiError(409, '当前录音已变更，请刷新后重新确认。');
+        }
+        expectedUpdatedAt = current.updated_at;
+        replace = (current.transcript_count ?? 0) > 0;
+      }
       if (file && meeting.audio_file_path) {
         const ok = await confirm({
           title: '替换当前会议录音？',
-          message: '每场会议只保留一份录音。替换会移除原录音。' + (replaceExisting && !audioOnly
+          message: '每场会议只保留一份录音。替换会移除原录音。' + (replace
             ? '识别成功后还会覆盖原文字稿。' : '原文字稿会保留，时间戳可能与新录音不符。'),
           confirmText: '确认替换录音',
           cancelText: '保留原录音',
           tone: 'warning',
         });
         if (!ok || !active.current) return;
-      } else if (replaceExisting && !audioOnly) {
+      } else if (replace) {
         const ok = await confirm({
           title: '覆盖原文字稿？',
-          message: '只有识别出有效发言后才会替换原稿及人工校对内容。',
+          message: '识别出有效发言后将替换整份文字稿，包括人工校对内容。取消或识别失败会保留原稿。',
           confirmText: '识别并替换',
           tone: 'warning',
         });
@@ -447,11 +459,11 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
       const res = file
         ? await api.uploadAudio(meeting.id, file, {
             language: meeting.language || 'zh',
-            replace_existing: replaceExisting,
+            replace_existing: replace,
             expected_audio: meeting.audio_file_path,
             expected_asr_target: expectedTarget,
           })
-        : await api.retranscribeAudio(meeting.id, replaceExisting, meeting.audio_file_path, expectedTarget);
+        : await api.retranscribeAudio(meeting.id, replace, meeting.audio_file_path, expectedTarget, expectedUpdatedAt);
       if (!active.current) return;
       keepRecording = false;
       setPendingAudio(null);
@@ -779,7 +791,8 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
               )}
               测试 WAV
             </button>
-            <label className="flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer select-none">
+            <label className="flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer select-none"
+              title="仅适用于上传新录音。重新识别当前录音时，如已有文字稿，会单独询问是否替换。">
               <input
                 type="checkbox"
                 checked={replaceExisting}
@@ -943,7 +956,7 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
             <div className="mt-2 flex flex-wrap gap-3 text-xs font-medium text-indigo-700">
               <button type="button" onClick={() => void processAudio(null)}
                 disabled={!canSelectFile || audioOnly}
-                title={audioOnly ? '请先在系统设置配置识别引擎' : '使用当前设置识别已保存的录音'}
+                title={audioOnly ? '请先在系统设置配置识别引擎' : '已有文字稿时会先询问是否替换，不会重复追加'}
                 className="hover:underline disabled:opacity-50">
                 重新识别当前录音
               </button>

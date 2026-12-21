@@ -6,6 +6,7 @@ import json
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -267,6 +268,7 @@ async def retranscribe_current_audio(
     replace_existing: bool = Query(default=False),
     expected_audio: Optional[str] = Form(default=None),
     expected_asr_target: Optional[str] = Form(default=None),
+    expected_updated_at: Optional[datetime] = Form(default=None),
     db: Session = Depends(get_db),
 ) -> AudioUploadResponse:
     """Retry the recording attached to this meeting with the current ASR settings."""
@@ -274,6 +276,8 @@ async def retranscribe_current_audio(
         meeting = _require_meeting(db, meeting_id)
         if expected_audio and expected_audio != meeting.audio_file_path:
             raise AudioConflict("当前录音已变更，请刷新后重新确认。")
+        if expected_updated_at is not None and expected_updated_at != meeting.updated_at:
+            raise AudioConflict("确认期间会议内容已更改，原文字稿已保留，请刷新后重新确认。")
         path = resolve_audio_file_path(meeting.audio_file_path)
         if path is None or path.resolve().parent not in {
             get_uploads_dir().resolve(), get_bundled_demo_wavs_dir().resolve(),

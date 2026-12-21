@@ -219,7 +219,7 @@ erDiagram
 | 方法与路径 | 说明 |
 | --- | --- |
 | `POST /api/meetings/{id}/transcripts/upload-audio` | 上传、保存并按所选模式识别录音。替换录音与覆盖旧稿分别确认 |
-| `POST /api/meetings/{id}/transcripts/retranscribe` | 使用现有附件重新识别，可用 `replace_existing=true` 在成功后覆盖旧稿 |
+| `POST /api/meetings/{id}/transcripts/retranscribe` | 重识别当前附件。已有稿件须确认 `replace_existing=true`，成功才替换。可传 `expected_updated_at` 阻止覆盖新编辑 |
 | `POST /api/meetings/{id}/transcripts/realtime` | 实时文本片段写入、可选 `auto_translate` 与 WebSocket 广播 |
 | `POST /api/meetings/{id}/transcripts/simulate-stream` | 场景化模拟同传流演示（支持中英文场景） |
 | `POST /api/meetings/{id}/transcripts/import-text` | 批量对话文本解析导入（兼容 `[00:15] 说话人：内容` 与多行格式） |

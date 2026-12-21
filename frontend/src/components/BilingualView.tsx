@@ -48,6 +48,10 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   }, [meeting.id, meeting.language, meeting.target_language]);
 
   const translatedCount = segments.filter((s) => Boolean(s.translated_text)).length;
+  const savedTarget = meeting.target_language || 'en';
+  const hasTranslation = translatedCount > 0 || Boolean(minutes?.translated_markdown);
+  const displayedLanguage = hasTranslation ? savedTarget : targetLang;
+  const targetLabel = LANG_LABELS[displayedLanguage] || displayedLanguage;
 
   const handleTranslate = async () => {
     setTranslating(true);
@@ -85,6 +89,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
           </div>
           <div className="flex items-center gap-2">
             <select
+              aria-label="源语言"
               value={sourceLang}
               onChange={(e) => setSourceLang(e.target.value)}
               className="h-8 px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-medium text-slate-700"
@@ -95,6 +100,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             </select>
             <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
             <select
+              aria-label="目标语言"
               value={targetLang}
               onChange={(e) => setTargetLang(e.target.value)}
               className="h-8 px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-medium text-slate-700"
@@ -163,6 +169,9 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
       </div>
 
       <p className="text-xs text-slate-600">
+        {hasTranslation && targetLang !== savedTarget && (
+          <span className="block text-amber-800">下方仍为已保存的 {targetLabel} 译文，重新翻译成功后才会更新。</span>
+        )}
         {sourceLang === targetLang
           ? '请选择不同的源语言和目标语言。'
           : '机器译文请对照原文核对人名、金额和日期。标有「词表参考」的内容只做了词语替换。'}
@@ -173,7 +182,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
           <div className="grid grid-cols-12 px-4 py-2.5 bg-slate-50 border-b border-slate-200/80 text-xs font-semibold text-slate-600">
             <div className="col-span-6">原文 / 整理文本（{LANG_LABELS[sourceLang] || sourceLang}）</div>
             <div className="col-span-6 pl-4 border-l border-slate-200">
-              AI 同传译文与术语润色（{LANG_LABELS[targetLang] || targetLang}）
+              AI 同传译文与术语润色（{targetLabel}）
             </div>
           </div>
 
@@ -210,7 +219,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                     <div className="md:col-span-6 p-4 md:border-l border-t md:border-t-0 border-slate-100 bg-indigo-50/15">
                       <div className="flex items-center justify-between mb-1.5">
                         <span className="text-[11px] font-medium text-indigo-600">
-                          {LANG_LABELS[targetLang] || targetLang}
+                          {targetLabel}
                         </span>
                         {seg.translated_text && (
                           <button
@@ -273,7 +282,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
           <div className="bg-white rounded-2xl border border-indigo-200/80 shadow-soft flex flex-col overflow-hidden">
             <div className="px-4 py-3 bg-indigo-50/60 border-b border-indigo-100 flex items-center justify-between">
               <span className="text-xs font-semibold text-indigo-800">
-                纪要双语译文（{LANG_LABELS[targetLang] || targetLang}）
+                纪要双语译文（{targetLabel}）
               </span>
               {minutes?.translated_markdown && (
                 <button

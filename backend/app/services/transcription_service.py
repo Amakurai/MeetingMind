@@ -1018,6 +1018,55 @@ class AudioConflict(Exception):
     """The requested upload would replace another recording or a newer edit."""
 
 
+def _decoded_replacement_duration(audio_path: Path, ext: str) -> float:
+    """Require real samples before discarding a recording. Estimates are for display only."""
+    if ext == ".wav":
+        try:
+            with wave.open(str(audio_path), "rb") as wav:
+                frames = remaining = wav.getnframes()
+                frame_bytes = wav.getnchannels() * wav.getsampwidth()
+                if not frames or not wav.getframerate() or wav.getsampwidth() not in {1, 2, 3, 4}:
+                    raise ValueError("Invalid PCM stream")
+                while remaining:
+                    count = min(remaining, max(1, 65536 // frame_bytes))
+                    if len(wav.readframes(count)) != count * frame_bytes:
+                        raise ValueError("Truncated PCM stream")
+                    remaining -= count
+                return frames / wav.getframerate()
+        except wave.Error:
+            # Non-PCM WAV needs a codec, just like the compressed formats below.
+            pass
+
+    import av  # Optional in the lightweight build.
+
+    demuxer = {".m4a": "mov", ".webm": "matroska", ".opus": "ogg"}.get(ext, ext[1:])
+    duration = 0.0
+    with av.open(str(audio_path), format=demuxer, options={"err_detect": "explode"}) as container:
+        # A truncated container can advertise an audio stream without a decoder.
+        if not container.streams.audio or container.streams.audio[0].codec_context is None:
+            raise ValueError("No decodable audio stream")
+        stream = container.streams.audio[0]
+        declared = 0.0
+        if stream.duration and stream.time_base:
+            declared = float(stream.duration * stream.time_base)
+        elif len(container.streams) == 1 and container.duration:
+            declared = container.duration / av.time_base
+        for packet in container.demux(audio=0):
+            if packet.is_corrupt:
+                raise ValueError("Corrupt audio packet")
+            for frame in packet.decode():
+                if frame.is_corrupt or not frame.sample_rate:
+                    raise ValueError("Corrupt audio frame")
+                duration += frame.samples / frame.sample_rate
+    if duration <= 0:
+        raise ValueError("No audio samples")
+    # Decoders may silently stop at a short final packet. Allow codec padding
+    # and timing drift. Raw ADTS only has a bitrate estimate, not a timeline.
+    if ext != ".aac" and declared - duration > max(0.1, declared * 0.02):
+        raise ValueError("Incomplete audio stream")
+    return duration
+
+
 def transcribe_uploaded_audio(
     db: Session,
     meeting: Meeting,
@@ -1042,13 +1091,25 @@ def transcribe_uploaded_audio(
     meeting_id, previous, version = meeting.id, meeting.audio_file_path, meeting.updated_at
     if previous and not retry and not replace_audio:
         raise AudioConflict("会议已有录音，请先确认是否替换，或新建会议保存这段录音。")
+    existing = db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting_id)
+    if retry and not replace_existing and existing.with_entities(TranscriptSegment.id).first():
+        raise AudioConflict("已有文字稿。重新识别不会追加发言，请确认是否替换原稿及人工校对内容。")
     lang = (language or meeting.language or "zh").strip()
     runtime = get_runtime_settings(db)
     if expected_asr_target is not None and recognition_target(runtime) != expected_asr_target:
         raise AudioConflict("语音识别模式或地址已变化。未发送录音，请核对更新后的设置再重试。")
+    replacing_audio = bool(previous and not retry)
     metadata = inspect_audio_file(audio_path, ext)
+    if replacing_audio:
+        try:
+            metadata.duration_sec = _decoded_replacement_duration(audio_path, ext)
+        except Exception as exc:
+            logger.warning("Replacement audio verification failed: %s", type(exc).__name__)
+            raise AudioConflict(
+                "无法完整解码新录音，可能是文件损坏或缺少解码器。原录音和文字稿已保留，请检查文件或转为 PCM WAV 后重试。"
+            ) from exc
     result = recognize(audio_path, AUDIO_MEDIA_TYPES[ext], lang, metadata.duration_sec, runtime)
-    if previous and not retry and result.status in {"unavailable", "no_speech"}:
+    if replacing_audio and result.status in {"unavailable", "no_speech"}:
         raise AudioConflict(f"{result.detail} 原录音和文字稿已保留，新录音未替换。")
 
     audio_file_path = previous if retry else audio_path.as_posix()
@@ -1071,7 +1132,6 @@ def transcribe_uploaded_audio(
             db.rollback()
             raise AudioConflict("处理期间会议内容已更改，请刷新后重试。原有内容未被覆盖。")
         if result.segments:
-            existing = db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting_id)
             if replaced:
                 existing.delete(synchronize_session=False)
                 first = 1
@@ -1164,9 +1224,10 @@ def append_realtime_segments(
         )
 
         item_auto_tr = bool(getattr(item, "auto_translate", False)) or auto_translate
+        cleaned_text = (item.cleaned_text or "").strip() or None
         translated_val = item.translated_text
         if not translated_val and item_auto_tr:
-            translated_val = _safe_auto_translate_text(db, meeting, text_clean, lang)
+            translated_val = _safe_auto_translate_text(db, meeting, cleaned_text or text_clean, lang)
 
         seg = TranscriptSegment(
             meeting_id=meeting.id,
@@ -1176,7 +1237,7 @@ def append_realtime_segments(
             start_time=round(start_t, 2),
             end_time=round(end_t, 2),
             text=text_clean,
-            cleaned_text=item.cleaned_text,
+            cleaned_text=cleaned_text,
             translated_text=translated_val,
             language=lang,
             confidence=float(item.confidence if item.confidence is not None else 0.96),
@@ -1406,6 +1467,21 @@ def update_transcript_segment(
 ) -> TranscriptSegmentRead:
     """Manually proofread / update a transcript segment's text, speaker, or timestamps."""
     updates = payload.model_dump(exclude_unset=True)
+    # Editors may send all the old fields back. An unchanged cleaned sentence
+    # must not obscure a correction to the raw transcript.
+    if "text" in updates:
+        updates["text"] = (updates["text"] or "").strip() or segment.text
+    if "cleaned_text" in updates:
+        updates["cleaned_text"] = (updates["cleaned_text"] or "").strip() or None
+    new_text = updates.get("text", segment.text)
+    if new_text != segment.text and updates.get("cleaned_text", segment.cleaned_text) == segment.cleaned_text:
+        updates["cleaned_text"] = None
+    before = (segment.cleaned_text or segment.text).strip()
+    after = (updates.get("cleaned_text", segment.cleaned_text) or new_text).strip()
+    if before != after or updates.get("language", segment.language) != segment.language:
+        # A genuinely new translation can be submitted atomically with the correction.
+        if updates.get("translated_text", segment.translated_text) == segment.translated_text:
+            updates["translated_text"] = None
 
     if "start_time" in updates and updates["start_time"] is not None:
         updates["start_time"] = max(0.0, round(float(updates["start_time"]), 2))
