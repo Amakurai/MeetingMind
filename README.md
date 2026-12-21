@@ -1,4 +1,4 @@
-# MeetingMind — 智能会议纪要、多语种实时同传与知识库 RAG Agent 桌面系统 (v2.2)
+# MeetingMind — 智能会议纪要、多语种实时同传与知识库 RAG Agent 桌面系统 (v2.3)
 
 MeetingMind 是一套面向**企业会议、高校课堂、跨国研讨与客户/招聘访谈**场景的一体化 AI 会议协同桌面软件，集成了**本地录音/上传与语音转写、沉浸式大屏双语同传字幕、五大知识源混合 RAG 检索与智能术语挖掘、九大工具纪要 Agent 编排（含严格只读 SQL Agent 与 SSE 流式问答）、多版本纪要 Diff/回滚与应用内 HTML 报告打印导出、待办确认闭环**以及**可视化后台管理系统**。
 
@@ -16,16 +16,16 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 
 ---
 
-## 核心特性（v2.2 全流程提交版与桌面端）
+## 核心特性（v2.3 原生 Windows 11 Fluent 桌面版与全流程闭环）
 
-1. **一体化单进程 Windows 桌面端（`MeetingMind.exe`）**：
-   - 将 FastAPI + SQLite 后端与预构建 React 静态工作台打包为单个独立桌面可执行文件（`dist\MeetingMind.exe`），内置 Edge WebView2 原生窗口与自动降级机制（WebView2 不可用时自动切换 Edge/Chrome `--app=` 独立窗口 + 系统托盘）。
-   - 支持单实例防重复启动（重复双击自动聚焦已有窗口）、原生 Windows 另存为对话框、一键打开本地数据目录、SQLite WAL 热备份（`sqlite3.backup()`）、便携模式（`--portable`）及关闭窗口自动优雅落盘（`PRAGMA wal_checkpoint(TRUNCATE)`）。
-2. **真实人声采集、准实时麦克风同传与批量转写校对**：
-   - 支持浏览器/WebView 本地麦克风整段录音与**准实时分段收音同传**（`POST /api/meetings/{id}/transcripts/live-chunk`，4 秒 16kHz PCM WAV 分片 + 静音门限跳过 + WebSocket 实时广播，且不覆盖会议主录音）及 WAV/MP3/M4A/OGG/WEBM/FLAC 音频上传（200 MB 流式上传防护）。
-   - 内置 3 份真实中英文口语人声演示 WAV（`demo_meeting_weekly.wav`、`demo_meeting_classroom.wav`、`demo_meeting_medai_en.wav`）；转写面板支持点击时间戳联动回放、参会人联动选择、时间范围微调、批量替换说话人、合并相邻片段以及 SRT/TXT/JSON 原生导出。
-3. **沉浸式大屏双语同传字幕与译文校对模式**：
-   - 深色剧场风全屏双语字幕视图，支持三档字号切换、底部实时发送发言、WebSocket 实时同步与真实麦克风分片同传上屏；支持 **中→英** 与 **英→中** 双向同传、单段译文与纪要译文内联人工校对保存。
+1. **原生 PyQt6 + Windows 11 Fluent Design 单进程桌面端（`MeetingMind.exe`）**：
+   - 彻底告别 Web 壳套页面感，采用 **`PyQt6` + `PyQt6-Fluent-Widgets`** 重构原生 Windows 11 Fluent 桌面界面（深青灰 `#0F766E` 主题色、支持浅色/深色模式实时切换、无边框 Fluent 侧栏导航、`QPainter` 抗锯齿统计图表、高密度表格与分页栏），内嵌 FastAPI + SQLite 本地引擎于单一进程中运行。
+   - 同时保留可选的 `--webview` / `--browser` / `-Dev` Web 启动模式；支持单实例防重复启动、原生 Windows 文件对话框、一键打开本地数据目录、SQLite WAL 热备份（`sqlite3.backup()`）、便携模式（`--portable`）与关闭自动优雅落盘（`PRAGMA wal_checkpoint(TRUNCATE)`）。
+2. **原生 Windows 音频采集、准实时麦克风同传与批量转写校对**：
+   - 内置 Windows 原生 WinMM / QtMultimedia 16kHz 单声道 PCM 采集引擎，支持本地整段录音与**准实时分段收音同传**（`POST /api/meetings/{id}/transcripts/live-chunk`，4 秒 16kHz PCM WAV 分片 + 静音门限跳过 + WebSocket 实时广播，且不覆盖会议主录音）及 WAV/MP3/M4A/OGG/WEBM/FLAC 音频上传（200 MB 流式上传防护）。
+   - 内置 3 份真实中英文口语人声演示 WAV（`demo_meeting_weekly.wav`、`demo_meeting_classroom.wav`、`demo_meeting_medai_en.wav`）；转写面板支持点击时间戳联动回放、右侧句段校对面板、批量替换说话人、合并相邻片段以及 SRT/TXT/JSON 原生导出。
+3. **独立置顶半透明桌面悬浮同传字幕窗（`FloatingCaptionWindow`）与译文校对**：
+   - 原生 Windows 置顶无边框半透明悬浮字幕条，可自由拖拽悬浮于腾讯会议、Zoom、Teams 或 PPT 放映界面上方，支持字号 `A-/A+` 调节、WebSocket 实时同步与一键麦克风实时同传；工作台内置 **中→英 / 英→中** 双语对照校对视图（转写与纪要译文均可在线校对保存）。
 4. **五大知识源混合 RAG 检索、真实 PDF/DOCX 解析与纪要一键归档**：
    - 统一索引**项目资料、历史纪要、专业术语表、参会人档案、会议模板**（支持真实二进制 `.pdf`、`PyMuPDF`/`pypdf` 与 `.docx`、`python-docx` 文档解析入库，20 MB 安全限流），并支持会议纪要一键归档至知识库「历史纪要」（自动幂等去重索引，知识库页同步展示已发布纪要）。
    - 纯 Python 中英文混合分词 + 段落 overlap 切片 + **BM25 + TF-IDF 余弦混合排序**（可选接入 Embedding API）；线程安全单调缓存版本 + 正则/Embedding LRU 缓存，编辑术语/模板即时生效且内存有界。
@@ -71,15 +71,15 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 ### 方式二：使用 `start.ps1` 一键启动
 
 ```powershell
-# 默认：以单进程一体化桌面窗口启动（若缺少 frontend/dist 会自动构建）
+# 默认：单进程启动原生 PyQt6 Windows 11 Fluent 桌面窗口（无需 Node.js）
 .\start.ps1
 
 # 启动已打包的 dist\MeetingMind.exe（可组合 -Portable / -Browser）
 .\start.ps1 -Exe
 .\start.ps1 -Exe -Portable
 
-# 开发者热重载模式（分别启动 FastAPI 后端 + Vite HMR 前端开发服务器）
-.\start.ps1 -Dev
+# 可选 Web / 开发者热重载模式（FastAPI + Vite HMR）
+.\start.ps1 -Browser
 .\start.ps1 -Dev -BackendPort 18080 -FrontendPort 15173 -Reload
 ```
 
@@ -88,10 +88,10 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 ## 一键打包生成独立 `.exe`（`build_exe.ps1`）
 
 项目提供全自动洁净打包脚本，会自动完成：
-1. 前端 TypeScript 校验与 Vite 生产构建（`frontend/dist`）；
+1. 默认以纯 Python **PyQt6 + Windows 11 Fluent Design** 原生前端打包（无需强制编译 Node/Vite，兼容 `-SkipFrontendBuild`）；
 2. 在纯 ASCII 路径 `%LOCALAPPDATA%\MeetingMindBuildVenv` 创建/复用基于官方 CPython 的精简虚拟环境（避免 Anaconda 全局环境膨胀与低完整性/中文目录 `venv` 限制）；
-3. 调用 `PyInstaller` + `MeetingMind.spec` 打包前端静态资源、演示 WAV、应用图标及 WebView2 运行时桥接库；
-4. 自动执行 `--smoke-test` 验证健康检查、SPA 静态页面、资源文件与示例会议数据。
+3. 调用 `PyInstaller` + `MeetingMind.spec` 打包 `qt_frontend`、`PyQt6`、`PyQt6-Fluent-Widgets`、演示 WAV 与全新 Win11 应用图标（剔除冗余 WebEngine/QtQuick 等大型子模块）；
+4. 自动执行 `--smoke-test` 验证健康检查、`qt_frontend` 客户端就绪与示例会议数据。
 
 ```powershell
 # 含语音识别和双向翻译，首次构建需联网准备本地模型

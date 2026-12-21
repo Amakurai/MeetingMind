@@ -8,7 +8,12 @@ and directory (`MEETINGMIND_BUILD_MODE=onedir` -> dist/MeetingMind/MeetingMind.e
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs, copy_metadata
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+    copy_metadata,
+)
 
 PROJECT_ROOT = Path(SPECPATH).resolve()
 BACKEND_DIR = PROJECT_ROOT / "backend"
@@ -20,16 +25,10 @@ BUILD_MODE = os.environ.get("MEETINGMIND_BUILD_MODE", "onefile").strip().lower()
 if BUILD_MODE not in {"onefile", "onedir", "both"}:
     BUILD_MODE = "onefile"
 
-if not (FRONTEND_DIST_DIR / "index.html").is_file():
-    raise FileNotFoundError(
-        f"Frontend production bundle not found at {FRONTEND_DIST_DIR / 'index.html'}. "
-        "Run `npm run build` in `frontend/` or use `build_exe.ps1`."
-    )
-
 # Data files bundled into sys._MEIPASS
-datas = [
-    (str(FRONTEND_DIST_DIR), "frontend_dist"),
-]
+datas = []
+if (FRONTEND_DIST_DIR / "index.html").is_file():
+    datas.append((str(FRONTEND_DIST_DIR), "frontend_dist"))
 
 # Bundle pre-synthesized demo WAV recordings (exclude user uploads!)
 if UPLOADS_DIR.is_dir():
@@ -89,6 +88,8 @@ hiddenimports = [
     "uvicorn.lifespan.off",
     # WebSockets / FastAPI / SQLAlchemy / HTTPX / Multipart
     "websockets",
+    "websockets.sync",
+    "websockets.sync.client",
     "websockets.legacy",
     "websockets.legacy.server",
     "websockets.asyncio",
@@ -105,15 +106,38 @@ hiddenimports = [
     "markdown_it",
     "pypdf",
     "docx",
-    # Desktop shell (pywebview + pythonnet + clr_loader + pystray + Pillow + pywin32)
-    "webview",
-    "webview.platforms.edgechromium",
-    "webview.platforms.winforms",
-    "clr",
-    "clr_loader",
-    "pythonnet",
-    "cffi",
-    "_cffi_backend",
+    # Native PyQt6 + Windows 11 Fluent Desktop Frontend
+    "qt_frontend",
+    "qt_frontend.theme",
+    "qt_frontend.api_client",
+    "qt_frontend.audio_helper",
+    "qt_frontend.ui_utils",
+    "qt_frontend.main_window",
+    "qt_frontend.widgets",
+    "qt_frontend.widgets.charts",
+    "qt_frontend.widgets.floating_caption",
+    "qt_frontend.dialogs",
+    "qt_frontend.dialogs.meeting_dialog",
+    "qt_frontend.dialogs.voice_qa_dialog",
+    "qt_frontend.dialogs.email_draft_dialog",
+    "qt_frontend.dialogs.command_palette",
+    "qt_frontend.views",
+    "qt_frontend.views.meetings_view",
+    "qt_frontend.views.workbench_view",
+    "qt_frontend.views.knowledge_view",
+    "qt_frontend.views.admin_view",
+    "PyQt6",
+    "PyQt6.sip",
+    "PyQt6.QtCore",
+    "PyQt6.QtGui",
+    "PyQt6.QtWidgets",
+    "PyQt6.QtSvg",
+    "PyQt6.QtSvgWidgets",
+    "PyQt6.QtNetwork",
+    "qfluentwidgets",
+    "qframelesswindow",
+    "darkdetect",
+    # Optional browser-tray fallback helpers
     "pystray",
     "pystray._win32",
     "PIL",
@@ -127,12 +151,10 @@ hiddenimports = [
     "pywintypes",
 ]
 
-# Collect WebView2Loader / Microsoft.Web.WebView2.* / Python.Runtime / ClrLoader DLLs
-for pkg_name in ("webview", "pythonnet", "clr_loader"):
-    pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg_name)
-    datas += pkg_datas
-    binaries += pkg_binaries
-    hiddenimports += pkg_hidden
+# Collect Fluent QSS/icon resources & frameless window modules
+datas += collect_data_files("qfluentwidgets")
+hiddenimports += collect_submodules("qfluentwidgets")
+hiddenimports += collect_submodules("qframelesswindow", filter=lambda name: "webengine" not in name)
 
 # Deduplicate hiddenimports while preserving order
 hiddenimports = list(dict.fromkeys(hiddenimports))
@@ -144,7 +166,6 @@ excludes = [
     "scipy",
     "pandas",
     "PySide6",
-    "PyQt6",
     "PyQt5",
     "shiboken6",
     "wx",
@@ -159,6 +180,37 @@ excludes = [
     "black",
     "ruff",
     "sphinx",
+    # Unused legacy WebView / .NET bridge & heavy Qt6 modules (zero bloat)
+    "webview",
+    "pythonnet",
+    "clr_loader",
+    "clr",
+    "PyQt6.QtWebEngineCore",
+    "PyQt6.QtWebEngineWidgets",
+    "PyQt6.QtWebEngineQuick",
+    "PyQt6.QtWebChannel",
+    "PyQt6.QtQuick",
+    "PyQt6.QtQuickWidgets",
+    "PyQt6.QtQml",
+    "PyQt6.Qt3DCore",
+    "PyQt6.Qt3DRender",
+    "PyQt6.QtPdf",
+    "PyQt6.QtPdfWidgets",
+    "PyQt6.QtBluetooth",
+    "PyQt6.QtNfc",
+    "PyQt6.QtPositioning",
+    "PyQt6.QtSensors",
+    "PyQt6.QtSerialPort",
+    "PyQt6.QtMultimedia",
+    "PyQt6.QtMultimediaWidgets",
+    "PyQt6.QtSql",
+    "PyQt6.QtDesigner",
+    "PyQt6.QtHelp",
+    "PyQt6.QtTest",
+    "PyQt6.QtOpenGL",
+    "PyQt6.QtOpenGLWidgets",
+    "PyQt6.QtDBus",
+    "PyQt6.QtWebSockets",
 ]
 
 model_dir = os.environ.get("MEETINGMIND_BUILD_MODEL_DIR", "").strip()

@@ -1,8 +1,8 @@
 """MeetingMind Unified Single-Process Desktop Application Entrypoint.
 
-Embeds the FastAPI + SQLite backend (serving the pre-built React SPA from the same
-loopback origin) inside a single native Windows desktop process powered by pywebview
-(Edge WebView2), with automatic fallback to Edge/Chrome ``--app=`` mode + system tray.
+Embeds the FastAPI + SQLite backend inside a single native Windows 11 desktop process
+powered by PyQt6 + Fluent Design (`qt_frontend/`), with optional `--webview` (pywebview)
+and `--browser` (Edge/Chrome `--app=` + system tray) fallback modes.
 """
 
 from __future__ import annotations
@@ -559,6 +559,7 @@ def _check_offline_workflow(client: Any, base: str, audio: Path, language: str) 
 def _run_smoke_test(
     port: int, smoke_out: str | None, logger: logging.Logger,
     audio: Path | None = None, language: str = "zh",
+    *, expect_web_spa: bool = False,
 ) -> int:
     import httpx
 
@@ -578,33 +579,49 @@ def _run_smoke_test(
             }
             assert r_health.status_code == 200 and health_json.get("status") == "ok"
 
-            # 2. Root SPA HTML /
-            r_root = client.get(f"{base}/")
-            root_ct = r_root.headers.get("content-type", "")
-            root_text = r_root.text
-            summary["checks"]["root"] = {
-                "status": r_root.status_code,
-                "content_type": root_ct,
-                "is_html": "text/html" in root_ct.lower() and "<div id=\"root\">" in root_text,
-            }
-            assert r_root.status_code == 200
-            assert summary["checks"]["root"]["is_html"], "Root '/' did not serve SPA index.html"
+            # 2. Native PyQt6 Fluent Frontend & BackendClient verification
+            from qt_frontend.api_client import BackendClient
+            import qt_frontend.main_window as _qt_mw  # noqa: F401
 
-            # 3. Referenced static JS/CSS assets
-            asset_urls = re.findall(r'(?:src|href)=["\'](/assets/[^"\']+)["\']', root_text)
-            asset_results: list[dict[str, Any]] = []
-            for asset_path in asset_urls:
-                r_asset = client.get(f"{base}{asset_path}")
-                asset_results.append(
-                    {
-                        "path": asset_path,
-                        "status": r_asset.status_code,
-                        "bytes": len(r_asset.content),
-                    }
-                )
-                assert r_asset.status_code == 200 and len(r_asset.content) > 0
-            summary["checks"]["assets"] = asset_results
-            assert len(asset_results) >= 1, "No /assets/* references verified from index.html"
+            qt_client = BackendClient(base)
+            try:
+                qt_health = qt_client.health()
+                qt_meetings = qt_client.list_meetings()
+            finally:
+                qt_client.close()
+            summary["checks"]["qt_frontend"] = {
+                "ok": qt_health.get("status") == "ok" and len(qt_meetings) >= 1,
+                "meetings_loaded": len(qt_meetings),
+            }
+            assert summary["checks"]["qt_frontend"]["ok"], "PyQt6 BackendClient check failed"
+
+            # 3. Optional Web SPA HTML & static assets (when frontend/dist is bundled)
+            if expect_web_spa:
+                r_root = client.get(f"{base}/")
+                root_ct = r_root.headers.get("content-type", "")
+                root_text = r_root.text
+                summary["checks"]["root"] = {
+                    "status": r_root.status_code,
+                    "content_type": root_ct,
+                    "is_html": "text/html" in root_ct.lower() and "<div id=\"root\">" in root_text,
+                }
+                assert r_root.status_code == 200
+                assert summary["checks"]["root"]["is_html"], "Root '/' did not serve SPA index.html"
+
+                asset_urls = re.findall(r'(?:src|href)=["\'](/assets/[^"\']+)["\']', root_text)
+                asset_results: list[dict[str, Any]] = []
+                for asset_path in asset_urls:
+                    r_asset = client.get(f"{base}{asset_path}")
+                    asset_results.append(
+                        {
+                            "path": asset_path,
+                            "status": r_asset.status_code,
+                            "bytes": len(r_asset.content),
+                        }
+                    )
+                    assert r_asset.status_code == 200 and len(r_asset.content) > 0
+                summary["checks"]["assets"] = asset_results
+                assert len(asset_results) >= 1, "No /assets/* references verified from index.html"
 
             # 4. /api/meetings
             r_meetings = client.get(f"{base}/api/meetings")
@@ -745,6 +762,15 @@ def _run_browser_tray_mode(
     tray.run()
 
 
+def _run_pyqt_mode(backend_url: str, logger: logging.Logger) -> None:
+    """Primary desktop shell: Native Windows 11 PyQt6 + Fluent Design application."""
+    from qt_frontend.main_window import launch_pyqt_app
+
+    logger.info("Starting MeetingMind Native PyQt6 Fluent UI (backend=%s)", backend_url)
+    exit_code = launch_pyqt_app(backend_url)
+    logger.info("PyQt6 Fluent UI exited with code %s", exit_code)
+
+
 def _run_pywebview_mode(
     url: str,
     bridge: DesktopBridge,
@@ -803,6 +829,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="首选本地回环端口（默认优先 18080，若占用自动分配空闲端口；0 表示自动分配）",
+    )
+    parser.add_argument(
+        "--webview",
+        action="store_true",
+        help="使用旧版 WebView2 (pywebview) 壳层运行 React 前端",
     )
     parser.add_argument(
         "--browser",
@@ -878,9 +909,13 @@ def main(argv: list[str] | None = None) -> int:
             portable_dir = get_project_root() / "MeetingMindData"
             os.environ["MEETINGMIND_DATA_DIR"] = str(portable_dir)
 
+        has_web_dist = (
+            (get_bundle_dir() / "frontend_dist" / "index.html").is_file()
+            or (get_project_root() / "frontend" / "dist" / "index.html").is_file()
+        )
         port = choose_bind_port(args.port)
         os.environ["MEETINGMIND_DESKTOP_MODE"] = "1"
-        os.environ["MEETINGMIND_SERVE_FRONTEND"] = "1"
+        os.environ["MEETINGMIND_SERVE_FRONTEND"] = "1" if has_web_dist else "0"
         os.environ["MEETINGMIND_HOST"] = "127.0.0.1"
         os.environ["MEETINGMIND_PORT"] = str(port)
 
@@ -910,10 +945,10 @@ def main(argv: list[str] | None = None) -> int:
         app_config.settings.backend_host = "127.0.0.1"
         app_config.settings.backend_port = port
 
-        # 4. Build FastAPI app (serve_frontend=True) and run uvicorn on managed thread
+        # 4. Build FastAPI app (serve_frontend when web bundle is present) and run uvicorn on managed thread
         create_sig = inspect.signature(create_app)
         if "serve_frontend" in create_sig.parameters:
-            fastapi_app = create_app(serve_frontend=True)
+            fastapi_app = create_app(serve_frontend=has_web_dist)
         else:
             fastapi_app = create_app()
 
@@ -941,10 +976,18 @@ def main(argv: list[str] | None = None) -> int:
 
         # 5. Smoke test mode (headless verification for CI / packaging QA)
         if args.smoke_test:
-            return _run_smoke_test(port, args.smoke_out, logger, args.smoke_audio, args.smoke_language)
+            return _run_smoke_test(
+                port,
+                args.smoke_out,
+                logger,
+                args.smoke_audio,
+                args.smoke_language,
+                expect_web_spa=has_web_dist,
+            )
 
-        # 6. Launch desktop UI (primary: pywebview EdgeChromium; fallback: Edge/Chrome --app= + tray)
-        app_url = f"http://127.0.0.1:{port}/"
+        # 6. Launch desktop UI (primary: Native PyQt6 Fluent UI; optional --webview / --browser)
+        backend_origin = f"http://127.0.0.1:{port}"
+        app_url = f"{backend_origin}/"
         bridge = DesktopBridge(
             port=port,
             version=str(app_config.settings.app_version),
@@ -957,12 +1000,21 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.browser:
             _run_browser_tray_mode(app_url, data_root, data_dir, logger)
-        else:
+        elif args.webview:
             try:
                 _run_pywebview_mode(app_url, bridge, data_root, args.debug, logger)
             except Exception as exc:
                 logger.exception("pywebview failed (%s); falling back to browser app + tray mode", exc)
                 _run_browser_tray_mode(app_url, data_root, data_dir, logger)
+        else:
+            try:
+                _run_pyqt_mode(backend_origin, logger)
+            except Exception as exc:
+                logger.exception("PyQt6 Fluent UI failed (%s); attempting fallback desktop mode", exc)
+                if has_web_dist:
+                    _run_browser_tray_mode(app_url, data_root, data_dir, logger)
+                else:
+                    raise
         return 0
 
     except Exception as exc:

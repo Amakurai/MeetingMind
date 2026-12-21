@@ -8,4 +8,7 @@ markdown-it-py>=3.0,<5
 websockets>=13.1
 pypdf>=4.0.0
 python-docx>=1.1.0
+PyQt6>=6.7.0
+PyQt6-Fluent-Widgets>=1.7.0
 pytest>=8.3.0
+pytest-qt>=4.4.0

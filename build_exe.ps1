@@ -66,9 +66,9 @@ Write-Host "============================================================" -Foreg
 Write-Host "  MeetingMind 独立桌面应用 (.exe) 一键构建  [Mode: $Mode]" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-# Step 1: Build Frontend SPA
-if (-not $SkipFrontendBuild) {
-    Write-Host "[1/4] 构建前端静态资源 (frontend/dist) ..." -ForegroundColor Green
+# Step 1: Optional Frontend SPA build (PyQt6 Fluent desktop does not require Node/npm)
+if (-not $SkipFrontendBuild -and (Test-Path (Join-Path $FrontendDir "package.json")) -and (-not (Test-Path $FrontendDistIndex))) {
+    Write-Host "[1/4] 构建可选 Web 备用静态资源 (frontend/dist) ..." -ForegroundColor Green
     Push-Location $FrontendDir
     try {
         if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
@@ -82,11 +82,7 @@ if (-not $SkipFrontendBuild) {
         Pop-Location
     }
 } else {
-    Write-Host "[1/4] 跳过前端构建 (-SkipFrontendBuild)" -ForegroundColor DarkGray
-}
-
-if (-not (Test-Path $FrontendDistIndex)) {
-    throw "未找到前端构建产物 $FrontendDistIndex，请去掉 -SkipFrontendBuild 重新构建。"
+    Write-Host "[1/4] 使用原生 PyQt6 Windows 11 Fluent 前端（跳过 Node/Vite 重构）" -ForegroundColor DarkGray
 }
 
 # Step 2: Prepare clean ASCII build venv
@@ -115,7 +111,8 @@ if (-not (Test-Path $VenvPython)) {
         "python-multipart>=0.0.12" `
         "httpx>=0.27.0" `
         "websockets>=13.1" `
-        "pywebview==6.2.1" `
+        "PyQt6>=6.7.0" `
+        "PyQt6-Fluent-Widgets>=1.7.0" `
         "pyinstaller>=6.15.0" `
         "pillow>=10.0.0" `
         "pystray>=0.19.5" `
@@ -125,9 +122,11 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "      复用已有洁净构建环境 (传 -RecreateVenv 可强制重建)" -ForegroundColor DarkGray
 }
 
-# 增量补齐 Markdown 渲染、PDF 与 DOCX 知识库文档解析依赖（兼容复用的老构建环境）。
-& $VenvPython -m pip install --disable-pip-version-check "markdown-it-py>=3.0,<5" "pypdf>=4.0.0" "python-docx>=1.1.0"
-if ($LASTEXITCODE -ne 0) { throw "文档解析与 Markdown 依赖安装失败" }
+# 增量补齐 PyQt6 Fluent 桌面框架、Markdown 渲染、PDF 与 DOCX 知识库解析依赖（兼容复用的老构建环境）。
+& $VenvPython -m pip install --disable-pip-version-check `
+    "PyQt6>=6.7.0" "PyQt6-Fluent-Widgets>=1.7.0" `
+    "markdown-it-py>=3.0,<5" "pypdf>=4.0.0" "python-docx>=1.1.0"
+if ($LASTEXITCODE -ne 0) { throw "PyQt6 Fluent 与文档解析依赖安装失败" }
 
 if ($OfflineASR -or $OfflineTranslation) {
     Write-Host "      准备本地模型依赖 ..." -ForegroundColor Yellow
@@ -195,37 +194,33 @@ if (-not $SkipSmokeTest) {
     if (Test-Path $SmokeOut) { Remove-Item -Force $SmokeOut }
     if (Test-Path $SmokeDataDir) { Remove-Item -Recurse -Force $SmokeDataDir }
 
-    $proc = Start-Process -WindowStyle Hidden -FilePath $ExePath -ArgumentList @(
+    # Check Windows Low Mandatory Integrity BEFORE executing so a hidden 0xC0000142 dialog never blocks headless QA.
+    $aclText = (icacls $ExePath 2>&1) -join "`n"
+    $SmokeTargetExe = $ExePath
+    $UsedStage = $false
+    if ($aclText -match "Low Mandatory Level") {
+        Write-Host "      [INFO] 检测到构建产物继承了 Windows Low Mandatory Level 标签，将复制至正常完整性临时目录执行自检..." -ForegroundColor Yellow
+        if (Test-Path $SmokeStageDir) { Remove-Item -Recurse -Force $SmokeStageDir }
+        New-Item -ItemType Directory -Path $SmokeStageDir -Force | Out-Null
+        if ($Mode -eq "onefile") {
+            $SmokeTargetExe = Join-Path $SmokeStageDir "MeetingMind.exe"
+            Copy-Item -Force $ExePath $SmokeTargetExe
+        } else {
+            Copy-Item -Recurse -Force (Join-Path $DistDir "MeetingMind") (Join-Path $SmokeStageDir "MeetingMind")
+            $SmokeTargetExe = Join-Path $SmokeStageDir "MeetingMind\MeetingMind.exe"
+        }
+        $UsedStage = $true
+    }
+
+    $proc = Start-Process -WindowStyle Hidden -FilePath $SmokeTargetExe -ArgumentList @(
         "--smoke-test",
         "--port", "0",
         "--data-dir", $SmokeDataDir,
         "--smoke-out", $SmokeOut
     ) -Wait -PassThru
 
-    # Handle Windows Low Mandatory Integrity parent folders (e.g. sandboxed checkouts)
-    # where Windows aborts any EXE with 0xC0000142 (-1073741502) prior to entry.
-    if ($proc.ExitCode -eq -1073741502) {
-        $aclText = (icacls $ExePath 2>&1) -join "`n"
-        if ($aclText -match "Low Mandatory Level") {
-            Write-Host "      [INFO] 检测到当前工作区目录带有 Windows Low Mandatory Level 标签，直接执行被系统内核阻止 (0xC0000142)。" -ForegroundColor Yellow
-            Write-Host "             正在将完全一致的构建产物复制至正常完整性临时目录验证 (SHA256 校验一致)..." -ForegroundColor Yellow
-            if (Test-Path $SmokeStageDir) { Remove-Item -Recurse -Force $SmokeStageDir }
-            New-Item -ItemType Directory -Path $SmokeStageDir -Force | Out-Null
-            if ($Mode -eq "onefile") {
-                $StageExe = Join-Path $SmokeStageDir "MeetingMind.exe"
-                Copy-Item -Force $ExePath $StageExe
-            } else {
-                Copy-Item -Recurse -Force (Join-Path $DistDir "MeetingMind") (Join-Path $SmokeStageDir "MeetingMind")
-                $StageExe = Join-Path $SmokeStageDir "MeetingMind\MeetingMind.exe"
-            }
-            $proc = Start-Process -WindowStyle Hidden -FilePath $StageExe -ArgumentList @(
-                "--smoke-test",
-                "--port", "0",
-                "--data-dir", $SmokeDataDir,
-                "--smoke-out", $SmokeOut
-            ) -Wait -PassThru
-            Remove-Item -Recurse -Force $SmokeStageDir -ErrorAction SilentlyContinue
-        }
+    if ($UsedStage) {
+        Remove-Item -Recurse -Force $SmokeStageDir -ErrorAction SilentlyContinue
     }
 
     if ($proc.ExitCode -ne 0) {
@@ -240,7 +235,8 @@ if (-not $SkipSmokeTest) {
         Write-Host (Get-Content $SmokeOut -Raw) -ForegroundColor Red
         throw "EXE 自检报告未通过 (ok != true)"
     }
-    Write-Host "      自检通过: health=200, SPA HTML=OK, assets=$($report.checks.assets.Count), meetings=$($report.checks.meetings.count)" -ForegroundColor Green
+    $qtOk = if ($report.checks.qt_frontend.ok) { "OK" } else { "FAIL" }
+    Write-Host "      自检通过: health=200, PyQt6 Fluent=$qtOk, meetings=$($report.checks.meetings.count)" -ForegroundColor Green
     Remove-Item -Recurse -Force $SmokeDataDir -ErrorAction SilentlyContinue
     Remove-Item -Force $SmokeOut -ErrorAction SilentlyContinue
 } else {

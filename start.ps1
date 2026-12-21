@@ -1,10 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    MeetingMind 启动脚本（默认启动一体化桌面应用；支持 -Exe 直接运行打包程序，或 -Dev 进入前后端热重载开发模式）。
+    MeetingMind 启动脚本（默认启动原生 PyQt6 Windows 11 Fluent 桌面客户端；支持 -Exe 运行打包程序，或 -Webview/-Browser/-Dev 启动 Web 模式）。
 .EXAMPLE
-    .\start.ps1                   # 源码一键启动一体化桌面窗口
+    .\start.ps1                   # 源码一键启动原生 PyQt6 Fluent 桌面窗口（无需 Node.js）
     .\start.ps1 -Exe              # 直接运行已构建的 dist\MeetingMind.exe
     .\start.ps1 -Portable         # 便携数据目录模式启动
+    .\start.ps1 -Webview          # 旧版 WebView2 壳层启动 React 前端
     .\start.ps1 -Browser          # Edge/Chrome 独立应用窗口 + 系统托盘模式
     .\start.ps1 -Dev              # 开发者双端热重载模式 (FastAPI + Vite HMR)
 #>
@@ -13,6 +14,7 @@
 param(
     [switch]$Exe,
     [switch]$Dev,
+    [switch]$Webview,
     [switch]$Browser,
     [switch]$Portable,
     [int]$BackendPort = 18080,
@@ -68,6 +70,7 @@ if ($Exe) {
     }
     $exeArgs = @()
     if ($Portable) { $exeArgs += "--portable" }
+    if ($Webview) { $exeArgs += "--webview" }
     if ($Browser) { $exeArgs += "--browser" }
     if ($PSBoundParameters.ContainsKey("BackendPort")) { $exeArgs += @("--port", "$BackendPort") }
 
@@ -146,14 +149,14 @@ if ($Dev) {
 }
 
 # ------------------------------------------------------------
-# Mode 3 (Default): Unified Single-Process Desktop App
+# Mode 3 (Default): Unified Single-Process PyQt6 Fluent Desktop App
 # ------------------------------------------------------------
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  MeetingMind 一体化桌面应用 — 单进程启动" -ForegroundColor Cyan
+Write-Host "  MeetingMind 原生桌面应用 (PyQt6 + Win11 Fluent) — 单进程启动" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-if (-not (Test-Path $FrontendDistIndex)) {
+if (($Browser -or $Webview) -and (-not (Test-Path $FrontendDistIndex))) {
     Write-Host "[INFO] 未检测到前端构建产物 (frontend/dist)，正在自动构建..." -ForegroundColor Yellow
     Push-Location $FrontendDir
     try {
@@ -168,13 +171,20 @@ if (-not (Test-Path $FrontendDistIndex)) {
     }
 }
 
-$LaunchPython = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
+$LaunchPython = "python"
+if (Test-Path $VenvPython) {
+    & $VenvPython -c "import qfluentwidgets" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $LaunchPython = $VenvPython
+    }
+}
 $LaunchArgs = @($DesktopScript)
 if ($Portable) { $LaunchArgs += "--portable" }
+if ($Webview) { $LaunchArgs += "--webview" }
 if ($Browser) { $LaunchArgs += "--browser" }
 if ($PSBoundParameters.ContainsKey("BackendPort")) { $LaunchArgs += @("--port", "$BackendPort") }
 
 Write-Host "[INFO] Python 解释器: $LaunchPython" -ForegroundColor DarkGray
-Write-Host "[INFO] 正在启动 MeetingMind 原生桌面窗口（关闭窗口即自动安全退出）..." -ForegroundColor Green
+Write-Host "[INFO] 正在启动 MeetingMind 原生 Windows 11 Fluent 桌面窗口（关闭窗口即自动安全退出）..." -ForegroundColor Green
 & $LaunchPython @LaunchArgs
 exit $LASTEXITCODE
