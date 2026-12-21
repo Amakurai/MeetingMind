@@ -215,6 +215,10 @@ class EmailDraftDialog(QDialog):
                 self._apply_draft(self._drafts[idx])
             else:
                 self._current_draft_id = None
+                self.recipients_edit.clear()
+                self.subject_edit.clear()
+                self.body_edit.clear()
+                self.body_preview.clear()
                 self._sync_buttons()
 
         self._workers.run(
@@ -282,9 +286,14 @@ class EmailDraftDialog(QDialog):
     def _save_draft(self) -> None:
         if self._current_draft_id is None:
             return
+        subject = self.subject_edit.text().strip()
+        if not subject:
+            toast_warning(self, "请填写邮件主题", "邮件主题不能为空。")
+            self.subject_edit.setFocus()
+            return
         recs_str = ", ".join(x.strip() for x in self.recipients_edit.text().split(",") if x.strip())
         payload = {
-            "subject": self.subject_edit.text().strip(),
+            "subject": subject,
             "recipients": recs_str,
             "body_markdown": self.body_edit.toPlainText(),
         }

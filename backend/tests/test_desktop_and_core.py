@@ -135,7 +135,7 @@ def test_default_api_root_json_compatibility(client: TestClient) -> None:
     r_root = client.get("/")
     assert r_root.status_code == 200
     data = r_root.json()
-    assert data["version"] == "2.3.1"
+    assert data["version"] == "2.3.2"
     assert set(data["loaded_routers"]) == {"admin", "transcription", "knowledge", "agent"}
 
 
@@ -152,8 +152,8 @@ def test_health_includes_desktop_metadata(
     data = resp.json()
 
     assert data["status"] == "ok"
-    assert data["version"] == "2.3.1"
-    assert data["app_version"] == "2.3.1"
+    assert data["version"] == "2.3.2"
+    assert data["app_version"] == "2.3.2"
     assert data["desktop_mode"] is True
     assert isinstance(data["data_dir"], str) and len(data["data_dir"]) > 0
     assert isinstance(data["db_size_bytes"], int) and data["db_size_bytes"] > 0

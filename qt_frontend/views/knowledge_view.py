@@ -48,6 +48,7 @@ from qt_frontend.theme import (
     MINUTES_STATUS_LABELS,
     RAG_SOURCE_LABELS,
     SCENE_LABELS,
+    apply_dialog_qss,
     format_datetime,
     make_tag,
     ui_font,
@@ -116,6 +117,7 @@ class _DocEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(580)
+        apply_dialog_qss(self.widget)
 
     @staticmethod
     def _select_data(combo: ComboBox, val: Any) -> None:
@@ -172,6 +174,7 @@ class _GlossaryEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(520)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.src_edit.text().strip())
@@ -229,6 +232,7 @@ class _TemplateEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(560)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.name_edit.text().strip())
@@ -293,6 +297,7 @@ class _GlossarySuggestDialog(MessageBoxBase):
         self.yesButton.setText("完成")
         self.cancelButton.setVisible(False)
         self.widget.setMinimumWidth(680)
+        apply_dialog_qss(self.widget)
 
     def _run_mine(self) -> None:
         mid = self.meeting_combo.currentData()

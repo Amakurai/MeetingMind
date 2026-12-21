@@ -23,7 +23,7 @@ from qt_frontend.theme import LANG_LABELS, format_seconds
 class FloatingCaptionWindow(QWidget):
     """Frameless, translucent, always-on-top desktop subtitle bar floating over Zoom/Teams/PPT."""
 
-    segments_updated = pyqtSignal()
+    segment_captured = pyqtSignal(dict)
 
     def __init__(
         self,
@@ -35,7 +35,7 @@ class FloatingCaptionWindow(QWidget):
         super().__init__(parent)
         self._client = client
         self._meeting = meeting
-        self._font_size = 15
+        self._font_size = 14
         self._drag_pos: QPoint | None = None
         self._pinned = True
         self._workers: list[TaskWorker] = []
@@ -51,12 +51,12 @@ class FloatingCaptionWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMinimumSize(680, 152)
-        self.resize(840, 178)
+        self.setMinimumSize(680, 192)
+        self.resize(860, 224)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 12, 18, 14)
-        root.setSpacing(8)
+        root.setContentsMargins(18, 13, 18, 16)
+        root.setSpacing(10)
 
         # Top control strip
         top = QHBoxLayout()
@@ -79,18 +79,24 @@ class FloatingCaptionWindow(QWidget):
             "QPushButton:hover { background: rgba(255,255,255,34); }"
         )
 
+        compact_btn_qss = (
+            "QPushButton { background: rgba(255,255,255,18); color: #F4F4F5; border: 1px solid rgba(255,255,255,28); "
+            "border-radius: 5px; padding: 3px 6px; font-size: 11px; }"
+            "QPushButton:hover { background: rgba(255,255,255,34); }"
+        )
+
         self.mic_btn = QPushButton("麦克风实时同传")
         self.mic_btn.setStyleSheet(btn_qss)
         self.mic_btn.clicked.connect(self.toggle_live_mic)
 
         self.font_down_btn = QPushButton("A-")
-        self.font_down_btn.setFixedWidth(30)
-        self.font_down_btn.setStyleSheet(btn_qss)
+        self.font_down_btn.setFixedWidth(38)
+        self.font_down_btn.setStyleSheet(compact_btn_qss)
         self.font_down_btn.clicked.connect(lambda: self._adjust_font(-2))
 
         self.font_up_btn = QPushButton("A+")
-        self.font_up_btn.setFixedWidth(32)
-        self.font_up_btn.setStyleSheet(btn_qss)
+        self.font_up_btn.setFixedWidth(38)
+        self.font_up_btn.setStyleSheet(compact_btn_qss)
         self.font_up_btn.clicked.connect(lambda: self._adjust_font(2))
 
         self.close_btn = QPushButton("关闭")
@@ -115,14 +121,17 @@ class FloatingCaptionWindow(QWidget):
         # Primary source caption
         self.source_label = QLabel("")
         self.source_label.setWordWrap(True)
-        self.source_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.source_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.source_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         root.addWidget(self.source_label)
 
         # Secondary translated caption
         self.target_label = QLabel("")
         self.target_label.setWordWrap(True)
-        self.target_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.target_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.target_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         root.addWidget(self.target_label)
+        root.addStretch(1)
 
         self._apply_caption_fonts()
         if initial_segments:
@@ -132,9 +141,31 @@ class FloatingCaptionWindow(QWidget):
 
     def _apply_caption_fonts(self) -> None:
         self.source_label.setFont(QFont("Microsoft YaHei UI", self._font_size, QFont.Weight.DemiBold))
-        self.source_label.setStyleSheet("color: #FAFAFA;")
+        self.source_label.setStyleSheet("color: #FAFAFA; background: transparent; padding-top: 2px;")
         self.target_label.setFont(QFont("Microsoft YaHei UI", max(11, self._font_size - 2)))
-        self.target_label.setStyleSheet("color: #99F6E4;")
+        self.target_label.setStyleSheet("color: #99F6E4; background: transparent; padding-top: 2px;")
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        inner_w = max(420, self.width() - 36)
+        src_h = (
+            self.source_label.heightForWidth(inner_w)
+            if self.source_label.hasHeightForWidth()
+            else self.source_label.sizeHint().height()
+        )
+        tgt_h = (
+            self.target_label.heightForWidth(inner_w)
+            if self.target_label.hasHeightForWidth()
+            else self.target_label.sizeHint().height()
+        )
+        src_h = max(24, int(src_h))
+        tgt_h = max(24, int(tgt_h))
+        self.source_label.setMinimumHeight(src_h)
+        self.target_label.setMinimumHeight(tgt_h)
+        needed = 13 + 28 + 10 + 20 + 10 + src_h + 10 + tgt_h + 20
+        target_h = max(192, min(420, needed))
+        if abs(self.height() - target_h) > 4:
+            self.resize(self.width(), target_h)
 
     def _adjust_font(self, delta: int) -> None:
         self._font_size = max(11, min(28, self._font_size + delta))
@@ -148,6 +179,7 @@ class FloatingCaptionWindow(QWidget):
         self.meta_label.setText(f"[{ts}]  {speaker}")
         self.source_label.setText(src)
         self.target_label.setText(tgt or "（等待双语译文或实时翻译）")
+        self._fit_height()
 
     def _start_ws(self) -> None:
         ws_url = self._client.get_transcript_ws_url(int(self._meeting["id"]))
@@ -162,7 +194,6 @@ class FloatingCaptionWindow(QWidget):
 
     def _on_ws_segment(self, seg: dict[str, Any], _replace: bool) -> None:
         self.update_caption(seg)
-        self.segments_updated.emit()
 
     def toggle_live_mic(self) -> None:
         if self._mic_recorder.is_recording:
@@ -204,7 +235,8 @@ class FloatingCaptionWindow(QWidget):
         segs = res.get("segments") or []
         if segs:
             self.update_caption(segs[-1])
-            self.segments_updated.emit()
+            for seg in segs:
+                self.segment_captured.emit(seg)
         elif res.get("status") in ("audio_only", "unavailable"):
             if self._mic_recorder.is_recording:
                 self.toggle_live_mic()

@@ -282,3 +282,108 @@ def test_knowledge_rag_search_and_admin_connectivity(qtbot, live_pyqt_server: st
         adm.close()
     finally:
         client.close()
+
+
+def test_meeting_dialog_timezone_roundtrip_and_email_and_caption_in_place(qtbot, live_pyqt_server: str) -> None:
+    """Regression tests: UTC<->local scheduled_start round-trip, empty email draft cleanup, and non-destructive caption sync."""
+    from datetime import datetime, timezone
+
+    from qt_frontend.api_client import BackendClient
+    from qt_frontend.dialogs.email_draft_dialog import EmailDraftDialog
+    from qt_frontend.dialogs.meeting_dialog import (
+        MeetingEditDialog,
+        local_naive_to_aware_iso,
+        parse_utc_iso_to_local_naive,
+    )
+    from qt_frontend.views.workbench_view import WorkbenchInterface
+
+    # 1. Pure timezone conversion round-trip must preserve the exact UTC instant (zero 8-hour drift)
+    utc_naive_src = "2026-12-01T14:18:00"
+    local_dt = parse_utc_iso_to_local_naive(utc_naive_src)
+    aware_iso = local_naive_to_aware_iso(local_dt)
+    roundtripped_utc = datetime.fromisoformat(aware_iso).astimezone(timezone.utc).replace(tzinfo=None)
+    assert roundtripped_utc == datetime(2026, 12, 1, 14, 18, 0)
+
+    client = BackendClient(live_pyqt_server)
+    try:
+        orgs = client.list_organizations()
+        rooms = client.list_rooms()
+        parts = client.list_participants()
+        tpls = client.list_templates()
+        settings = client.get_settings()
+        meeting = client.get_meeting(int(client.list_meetings()[0]["id"]))
+        meeting_copy = dict(meeting)
+        meeting_copy["scheduled_start"] = utc_naive_src
+
+        from PyQt6.QtWidgets import QWidget
+
+        host = QWidget()
+        host.resize(960, 720)
+        qtbot.addWidget(host)
+
+        dlg = MeetingEditDialog(
+            client,
+            orgs=orgs,
+            rooms=rooms,
+            participants=parts,
+            templates=tpls,
+            settings=settings,
+            meeting=meeting_copy,
+            parent=host,
+        )
+        qtbot.addWidget(dlg)
+        payload, _ = dlg.get_payload()
+        saved_utc = datetime.fromisoformat(payload["scheduled_start"]).astimezone(timezone.utc).replace(tzinfo=None)
+        assert saved_utc == datetime(2026, 12, 1, 14, 18, 0)
+        dlg.close()
+
+        # 2. EmailDraftDialog clears editor fields when last draft is deleted & rejects blank subject
+        em = EmailDraftDialog(client, meeting)
+        qtbot.addWidget(em)
+        em._generate_draft()
+        qtbot.waitUntil(lambda: em._current_draft_id is not None and bool(em.subject_edit.text().strip()), timeout=10000)
+        for d in list(em._drafts):
+            client.delete_email_draft(int(meeting["id"]), int(d["id"]))
+        em._load_drafts()
+        qtbot.waitUntil(lambda: em._current_draft_id is None and em.subject_edit.text() == "", timeout=8000)
+        assert em.body_edit.toPlainText() == ""
+        assert em.recipients_edit.text() == ""
+        em.close()
+
+        # 3. FloatingCaptionWindow.segment_captured updates Workbench in-place without triggering load_meeting
+        wb = WorkbenchInterface(client)
+        qtbot.addWidget(wb)
+        wb.load_meeting(int(meeting["id"]))
+        qtbot.waitUntil(lambda: wb._meeting is not None and wb.tr_table.rowCount() >= 1, timeout=8000)
+        before_rows = wb.tr_table.rowCount()
+        wb.open_floating_caption()
+        fc = wb._floating_win
+        assert fc is not None
+        qtbot.addWidget(fc)
+
+        reload_calls: list[int] = []
+        orig_load = wb.load_meeting
+        wb.load_meeting = lambda mid: reload_calls.append(mid)  # type: ignore[method-assign]
+        try:
+            new_seg = {
+                "id": 999999,
+                "seq_no": before_rows + 1,
+                "start_time": 120.0,
+                "end_time": 124.0,
+                "speaker_name": "测试发言人",
+                "text": "这是一条很长的实时中文字幕用于验证悬浮字幕窗自动增高与工作台原地更新逻辑是否正常。",
+                "translated_text": (
+                    "This is a long real-time English translation caption verifying automatic window height growth "
+                    "and in-place workbench updates without triggering a destructive full reload loop."
+                ),
+            }
+            fc._on_chunk_uploaded({"segments": [new_seg]})
+            assert reload_calls == []
+            assert wb.tr_table.rowCount() == before_rows + 1
+            assert fc.height() >= 192
+        finally:
+            wb.load_meeting = orig_load  # type: ignore[method-assign]
+        wb.shutdown()
+        wb.close()
+    finally:
+        client.close()

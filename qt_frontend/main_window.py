@@ -111,6 +111,7 @@ class MeetingMindMainWindow(FluentWindow):
         self.workbench_view.back_requested.connect(self._go_to_meetings)
         self.knowledge_view.open_meeting_requested.connect(self.open_meeting)
         self.admin_view.open_meeting_requested.connect(self.open_meeting)
+        self.admin_view.demo_reset_completed.connect(self._on_demo_reset)
 
         # Refresh view data when user switches tabs
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
@@ -159,6 +160,13 @@ class MeetingMindMainWindow(FluentWindow):
     def _go_to_meetings(self) -> None:
         self.switchTo(self.meetings_view)
         self.meetings_view.refresh_data()
+
+    def _on_demo_reset(self) -> None:
+        self.meetings_view.refresh_data()
+        self.knowledge_view.refresh_data()
+        if self.workbench_view._meeting_id is not None:
+            self.workbench_view._clear_editor_transient_state()
+            self.workbench_view.load_meeting(self.workbench_view._meeting_id)
 
     def open_meeting(self, meeting_id: int) -> None:
         self.switchTo(self.workbench_view)

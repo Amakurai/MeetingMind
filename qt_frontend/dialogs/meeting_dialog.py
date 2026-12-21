@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 from typing import Any
 
 from PyQt6.QtCore import QDateTime, Qt
@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -23,14 +22,30 @@ from qfluentwidgets import (
     ComboBox,
     LineEdit,
     MessageBoxBase,
-    PlainTextEdit,
     SpinBox,
     SubtitleLabel,
 )
 
 from qt_frontend.api_client import BackendClient
-from qt_frontend.theme import LANG_LABELS, MEETING_STATUS_LABELS, SCENE_LABELS
+from qt_frontend.theme import LANG_LABELS, MEETING_STATUS_LABELS, SCENE_LABELS, apply_dialog_qss
 from qt_frontend.ui_utils import WorkerPool
+
+
+def parse_utc_iso_to_local_naive(raw: str) -> datetime:
+    """Convert backend naive-UTC or aware ISO timestamp into a local naive datetime for QDateTimeEdit."""
+    s = str(raw).strip().replace(" ", "T")
+    if s.endswith("Z"):
+        dt = datetime.fromisoformat(s[:-1] + "+00:00")
+    else:
+        dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().replace(tzinfo=None)
+
+
+def local_naive_to_aware_iso(dt: datetime) -> str:
+    """Serialize a local naive datetime with explicit local UTC offset so backend stores exact UTC instant."""
+    return dt.astimezone().isoformat(timespec="seconds")
 
 
 class MeetingEditDialog(MessageBoxBase):
@@ -97,9 +112,9 @@ class MeetingEditDialog(MessageBoxBase):
         for code in ("zh", "en", "ja"):
             self.src_lang_combo.addItem(LANG_LABELS[code], userData=code)
             self.tgt_lang_combo.addItem(LANG_LABELS[code], userData=code)
-        row_lang.addWidget(QLabel("源语种:"))
+        row_lang.addWidget(CaptionLabel("源语种:", body))
         row_lang.addWidget(self.src_lang_combo, 1)
-        row_lang.addWidget(QLabel("目标语种:"))
+        row_lang.addWidget(CaptionLabel("目标语种:", body))
         row_lang.addWidget(self.tgt_lang_combo, 1)
         form.addRow("同传语种", row_lang)
 
@@ -171,7 +186,10 @@ class MeetingEditDialog(MessageBoxBase):
             part_box = QWidget(body)
             grid = QGridLayout(part_box)
             grid.setContentsMargins(0, 2, 0, 2)
-            grid.setSpacing(6)
+            grid.setHorizontalSpacing(14)
+            grid.setVerticalSpacing(6)
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
             existing_pids = {
                 int(p.get("participant_id") or (p.get("participant") or {}).get("id") or p.get("id"))
                 for p in (meeting.get("participants") or [])
@@ -179,9 +197,13 @@ class MeetingEditDialog(MessageBoxBase):
             } if meeting else set()
             for idx, p in enumerate(participants):
                 pid = int(p["id"])
-                role = p.get("role_title") or p.get("department") or ""
-                label = f"{p.get('name', '')}" + (f" · {role}" if role else "")
+                name = str(p.get("name") or "")
+                role = str(p.get("role_title") or p.get("department") or "").strip()
+                short_role = (role[:7] + "…") if len(role) > 8 else role
+                label = f"{name} · {short_role}" if short_role else name
+                full_tip = f"{name} · {role}" if role else name
                 chk = CheckBox(label, part_box)
+                chk.setToolTip(full_tip)
                 if pid in existing_pids:
                     chk.setChecked(True)
                 grid.addWidget(chk, idx // 2, idx % 2)
@@ -206,7 +228,10 @@ class MeetingEditDialog(MessageBoxBase):
 
         self.yesButton.setText("保存修改" if meeting else "创建会议")
         self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(620)
+        self.widget.setMinimumWidth(680)
+        apply_dialog_qss(self.widget)
+        if self.room_combo.currentData() is not None:
+            self._check_conflict_async()
 
     def _select_combo_data(self, combo: ComboBox, target: Any) -> None:
         for i in range(combo.count()):
@@ -228,7 +253,7 @@ class MeetingEditDialog(MessageBoxBase):
             start_str = meeting.get("scheduled_start")
             if start_str:
                 try:
-                    dt = datetime.fromisoformat(str(start_str).replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+                    dt = parse_utc_iso_to_local_naive(str(start_str))
                     self.start_edit.setDateTime(QDateTime(dt))
                 except Exception:
                     self.start_edit.setDateTime(QDateTime.currentDateTime())
@@ -248,7 +273,7 @@ class MeetingEditDialog(MessageBoxBase):
             self.conflict_banner.setVisible(False)
             self.force_check.setChecked(False)
             return
-        start_iso = self.start_edit.dateTime().toPyDateTime().isoformat(timespec="seconds")
+        start_iso = local_naive_to_aware_iso(self.start_edit.dateTime().toPyDateTime())
         dur = self.duration_spin.value()
         exclude_id = int(self._meeting["id"]) if self._meeting else None
 
@@ -296,7 +321,7 @@ class MeetingEditDialog(MessageBoxBase):
             "room_id": self.room_combo.currentData(),
             "template_id": self.template_combo.currentData(),
             "host_id": self.host_combo.currentData(),
-            "scheduled_start": start_dt.isoformat(timespec="seconds"),
+            "scheduled_start": local_naive_to_aware_iso(start_dt),
             "participant_ids": participant_ids,
             "force_schedule": bool(self.force_check.isChecked()),
         }

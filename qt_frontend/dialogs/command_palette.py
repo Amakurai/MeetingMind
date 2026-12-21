@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import QListWidget, QListWidgetItem, QWidget
 from qfluentwidgets import CaptionLabel, MessageBoxBase, SearchLineEdit, SubtitleLabel
 
 from qt_frontend.api_client import BackendClient
-from qt_frontend.theme import SCENE_LABELS
+from qt_frontend.theme import SCENE_LABELS, apply_dialog_qss
 from qt_frontend.ui_utils import WorkerPool
 
 
@@ -32,6 +32,8 @@ class CommandPaletteDialog(MessageBoxBase):
 
         self.list_widget = QListWidget(self)
         self.list_widget.setMinimumHeight(310)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.list_widget.itemDoubleClicked.connect(self._on_item_activated)
         self.viewLayout.addWidget(self.list_widget)
 
@@ -41,6 +43,7 @@ class CommandPaletteDialog(MessageBoxBase):
         self.yesButton.setText("跳转")
         self.cancelButton.setText("关闭")
         self.widget.setMinimumWidth(560)
+        apply_dialog_qss(self.widget)
 
         self._seed_static_commands()
         self._filter_list("")
@@ -113,6 +116,7 @@ class CommandPaletteDialog(MessageBoxBase):
             hay = f"{entry['label']} {entry.get('search', '')}".lower()
             if not q or q in hay:
                 item = QListWidgetItem(entry["label"])
+                item.setToolTip(entry["label"])
                 item.setData(Qt.ItemDataRole.UserRole, entry)
                 self.list_widget.addItem(item)
         if self.list_widget.count() > 0:

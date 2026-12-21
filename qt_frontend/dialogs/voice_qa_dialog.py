@@ -24,6 +24,7 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
+    FlowLayout,
     FluentIcon as FIF,
     LineEdit,
     PrimaryPushButton,
@@ -238,11 +239,13 @@ class VoiceQADialog(QDialog):
         hdr.addWidget(self.clear_btn)
         root.addLayout(hdr)
 
-        # Quick prompt / SQL chips strip
-        self.chips_row = QHBoxLayout()
-        self.chips_row.setSpacing(6)
+        # Quick prompt / SQL chips strip (wrapping FlowLayout so chips never clip)
         self.chips_widget = QWidget(self)
-        self.chips_widget.setLayout(self.chips_row)
+        self.chips_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.chips_flow = FlowLayout(self.chips_widget, needAni=False)
+        self.chips_flow.setContentsMargins(0, 0, 0, 0)
+        self.chips_flow.setHorizontalSpacing(8)
+        self.chips_flow.setVerticalSpacing(6)
         self._add_chip("总结本场会议核心决议与风险")
         self._add_chip("列出当前所有未完成待办事项")
         root.addWidget(self.chips_widget)
@@ -256,6 +259,20 @@ class VoiceQADialog(QDialog):
         self.chat_layout = QVBoxLayout(self.chat_container)
         self.chat_layout.setContentsMargins(2, 6, 8, 6)
         self.chat_layout.setSpacing(10)
+
+        self.empty_hint = QFrame(self.chat_container)
+        self.empty_hint.setObjectName("SectionPanel")
+        eh_lay = QVBoxLayout(self.empty_hint)
+        eh_lay.setContentsMargins(16, 14, 16, 14)
+        eh_lay.setSpacing(4)
+        eh_lay.addWidget(StrongBodyLabel("随时向当前会议与全库数据提问", self.empty_hint))
+        eh_sub = CaptionLabel(
+            "点击上方快捷问题、直接输入文字，或点击左下角“语音提问”说出问题；系统将自动融合本场转写、知识库 RAG 与只读 SQL 分析引擎流式作答。",
+            self.empty_hint,
+        )
+        eh_sub.setWordWrap(True)
+        eh_lay.addWidget(eh_sub)
+        self.chat_layout.addWidget(self.empty_hint)
         self.chat_layout.addStretch(1)
         self.scroll.setWidget(self.chat_container)
         root.addWidget(self.scroll, 1)
@@ -287,11 +304,12 @@ class VoiceQADialog(QDialog):
         self._load_sql_examples()
 
     def _add_chip(self, text: str) -> None:
-        btn = PushButton(text[:22] + ("…" if len(text) > 22 else ""), self)
+        label = text[:18] + ("…" if len(text) > 18 else "")
+        btn = PushButton(label, self.chips_widget)
         btn.setToolTip(text)
         btn.setFixedHeight(28)
         btn.clicked.connect(lambda _=False, q=text: self.ask_question(q))
-        self.chips_row.addWidget(btn)
+        self.chips_flow.addWidget(btn)
 
     def _load_sql_examples(self) -> None:
         def _on_ok(examples: list[dict[str, Any]]) -> None:
@@ -299,7 +317,7 @@ class VoiceQADialog(QDialog):
                 q = str(ex.get("question") or ex.get("title") or "").strip()
                 if q:
                     self._add_chip(q)
-            self.chips_row.addStretch(1)
+            self.chips_widget.updateGeometry()
 
         self._workers.run(self._client.get_sql_examples, on_ok=_on_ok)
 
@@ -322,6 +340,7 @@ class VoiceQADialog(QDialog):
         question = question.strip()
         if not question:
             return
+        self.empty_hint.setVisible(False)
 
         # User bubble card
         t = palette_tokens()
@@ -424,10 +443,13 @@ class VoiceQADialog(QDialog):
     def _clear_chat(self) -> None:
         self._cancel_stream()
         self._history.clear()
-        while self.chat_layout.count() > 1:
-            item = self.chat_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        for idx in range(self.chat_layout.count() - 2, -1, -1):
+            item = self.chat_layout.itemAt(idx)
+            w = item.widget() if item else None
+            if w is not None and w is not self.empty_hint:
+                self.chat_layout.takeAt(idx)
+                w.deleteLater()
+        self.empty_hint.setVisible(True)
 
     def _export_markdown(self) -> None:
         if not self._history:

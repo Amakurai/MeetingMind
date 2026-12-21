@@ -61,6 +61,7 @@ from qt_frontend.theme import (
     MINUTES_STATUS_LABELS,
     PRIORITY_LABELS,
     SCENE_LABELS,
+    apply_dialog_qss,
     format_datetime,
     format_diff_html,
     format_seconds,
@@ -103,6 +104,7 @@ class _ImportTextDialog(MessageBoxBase):
         self.yesButton.setText("开始导入")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(560)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.raw_edit.toPlainText().strip())
@@ -133,6 +135,7 @@ class _BatchSpeakerDialog(MessageBoxBase):
         self.yesButton.setText("批量替换")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(440)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.to_edit.text().strip())
@@ -188,6 +191,7 @@ class _ActionItemEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(480)
+        apply_dialog_qss(self.widget)
 
     @staticmethod
     def _sel(combo: ComboBox, val: Any) -> None:
@@ -604,25 +608,29 @@ class WorkbenchInterface(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         self.min_tpl_combo = ComboBox(page)
-        self.min_tpl_combo.setMinimumWidth(160)
+        self.min_tpl_combo.setMinimumWidth(138)
         self.min_status_combo = ComboBox(page)
         for code, lbl in MINUTES_STATUS_LABELS.items():
             self.min_status_combo.addItem(lbl, userData=code)
-        self.min_status_combo.setFixedWidth(96)
+        self.min_status_combo.setFixedWidth(90)
 
-        self.min_regen_btn = PrimaryPushButton(FIF.ROBOT, "重新生成纪要", page)
+        self.min_regen_btn = PrimaryPushButton(FIF.ROBOT, "重新生成", page)
+        self.min_regen_btn.setToolTip("按所选模板重新运行 5 阶段 AI 纪要流水线")
         self.min_regen_btn.clicked.connect(self.run_generate_minutes)
-        self.min_archive_btn = PushButton(FIF.LIBRARY, "归档入知识库", page)
+        self.min_archive_btn = PushButton(FIF.LIBRARY, "归档入库", page)
+        self.min_archive_btn.setToolTip("归档当前会议纪要至知识库并更新 RAG 索引")
         self.min_archive_btn.clicked.connect(self._archive_minutes)
-        self.min_exp_md_btn = PushButton(FIF.DOWNLOAD, "导出 MD", page)
+        self.min_exp_md_btn = PushButton(FIF.DOWNLOAD, "MD", page)
+        self.min_exp_md_btn.setToolTip("导出会议纪要为 Markdown (.md)")
         self.min_exp_md_btn.clicked.connect(lambda: self._export_minutes("md"))
-        self.min_exp_html_btn = PushButton(FIF.GLOBE, "导出 HTML", page)
+        self.min_exp_html_btn = PushButton(FIF.GLOBE, "HTML", page)
+        self.min_exp_html_btn.setToolTip("导出会议纪要为独立网页 (.html)")
         self.min_exp_html_btn.clicked.connect(lambda: self._export_minutes("html"))
 
         self.min_mode_seg = SegmentedWidget(page)
-        self.min_mode_seg.addItem("preview", "富文本预览", lambda: self._switch_minutes_mode(0))
-        self.min_mode_seg.addItem("cards", "可视化卡片编辑", lambda: self._switch_minutes_mode(1))
-        self.min_mode_seg.addItem("markdown", "Markdown 源码", lambda: self._switch_minutes_mode(2))
+        self.min_mode_seg.addItem("preview", "预览", lambda: self._switch_minutes_mode(0))
+        self.min_mode_seg.addItem("cards", "卡片编辑", lambda: self._switch_minutes_mode(1))
+        self.min_mode_seg.addItem("markdown", "Markdown", lambda: self._switch_minutes_mode(2))
         self.min_mode_seg.setCurrentItem("preview")
 
         bar.addWidget(self.min_tpl_combo)
@@ -815,10 +823,20 @@ class WorkbenchInterface(QWidget):
     # =========================================================================
     # Data Loading & WebSocket Sync
     # =========================================================================
+    def _clear_editor_transient_state(self) -> None:
+        self._selected_seg_id = None
+        self.seg_meta_lbl.setText("点击左侧任意句段进行校对；点击时间戳列可直接定位播放录音。")
+        self.seg_speaker_edit.clear()
+        self.seg_text_edit.clear()
+        self.seg_clean_edit.clear()
+        self.seg_trans_edit.clear()
+        self.min_note_edit.clear()
+        self.diff_browser.setHtml("<p style='color:#71717A;'>选择两个历史版本点击“对比”查看逐行差异。</p>")
+
     def load_meeting(self, meeting_id: int) -> None:
         self._stop_ws()
         self._meeting_id = int(meeting_id)
-        self._selected_seg_id = None
+        self._clear_editor_transient_state()
         self._minutes_dirty = False
         self._cards_dirty = False
 
@@ -1050,21 +1068,32 @@ class WorkbenchInterface(QWidget):
             return
         fp = Path(path)
         ctype = mimetypes.guess_type(fp.name)[0] or "audio/wav"
+        mid = self._meeting_id
+        lang = (self._meeting or {}).get("language")
+        expected_audio = (self._meeting or {}).get("audio_file_path")
         self.upload_audio_btn.setEnabled(False)
         self.upload_audio_btn.setText("上传转写中…")
 
+        def _do_upload() -> dict[str, Any]:
+            raw = fp.read_bytes()
+            return self._client.upload_audio_bytes(
+                mid,
+                fp.name,
+                raw,
+                content_type=ctype,
+                language=lang,
+                expected_audio=expected_audio,
+            )
+
         def _ok(res: dict[str, Any]) -> None:
-            toast_success(self, "录音已上传", str(res.get("message") or f"共生成 {res.get('segment_count', 0)} 条转写"))
-            self.load_meeting(self._meeting_id)
+            if res.get("status") in ("audio_only", "unavailable"):
+                toast_warning(self, "录音已保存（未执行转写）", str(res.get("message") or "未配置可用 ASR 引擎"))
+            else:
+                toast_success(self, "录音已上传", str(res.get("message") or f"共生成 {res.get('segment_count', 0)} 条转写"))
+            self.load_meeting(mid)
 
         self._workers.run(
-            self._client.upload_audio_bytes,
-            self._meeting_id,
-            fp.name,
-            fp.read_bytes(),
-            content_type=ctype,
-            language=(self._meeting or {}).get("language"),
-            expected_audio=(self._meeting or {}).get("audio_file_path"),
+            _do_upload,
             on_ok=_ok,
             on_err=lambda e: toast_error(self, "音频上传失败", format_error(e)),
             on_finally=lambda: (self.upload_audio_btn.setEnabled(True), self.upload_audio_btn.setText("上传录音")),
@@ -1082,16 +1111,29 @@ class WorkbenchInterface(QWidget):
                 toast_warning(self, "录音过短", "未采集到有效音频。")
                 return
             toast_info(self, "正在上传并转写录音…")
+            mid = self._meeting_id
+
+            def _ok_rec(r: dict[str, Any]) -> None:
+                if r.get("status") in ("audio_only", "unavailable"):
+                    toast_warning(self, "录音已保存（未执行转写）", str(r.get("message") or "未配置可用 ASR 引擎"))
+                else:
+                    toast_success(self, "录音转写完成", str(r.get("message") or ""))
+                self.load_meeting(mid)
+
             self._workers.run(
                 self._client.upload_audio_bytes,
-                self._meeting_id,
-                f"recording_{self._meeting_id}.wav",
+                mid,
+                f"recording_{mid}.wav",
                 wav,
                 language=(self._meeting or {}).get("language"),
                 expected_audio=(self._meeting or {}).get("audio_file_path"),
-                on_ok=lambda r: (toast_success(self, "录音转写完成", str(r.get("message") or "")), self.load_meeting(self._meeting_id)),
+                on_ok=_ok_rec,
                 on_err=lambda e: toast_error(self, "录音上传失败", format_error(e)),
             )
+            return
+        if self._live_recorder.is_recording:
+            self.rec_full_btn.setChecked(False)
+            toast_warning(self, "请先停止实时同传", "麦克风正在用于实时同传收音，请先停止后再开始本地录音。")
             return
         if self._full_recorder.start_full_recording():
             self.rec_full_btn.setChecked(True)
@@ -1110,8 +1152,12 @@ class WorkbenchInterface(QWidget):
         if self._live_recorder.is_recording:
             self._live_recorder.stop_chunk_stream()
             self.rec_live_btn.setChecked(False)
-            self.rec_live_btn.setText("实时同传收音")
+            self.rec_live_btn.setText("实时同传")
             toast_info(self, "已停止实时同传收音")
+            return
+        if self._full_recorder.is_recording:
+            self.rec_live_btn.setChecked(False)
+            toast_warning(self, "请先停止本地录音", "麦克风正在进行本地录音，请先停止后再启动实时同传。")
             return
         if self._live_recorder.start_chunk_stream(chunk_sec=4.0):
             self.rec_live_btn.setChecked(True)
@@ -1386,11 +1432,21 @@ class WorkbenchInterface(QWidget):
 
         m = self._minutes
         if not m:
-            self.min_preview.setHtml("<p style='color:#71717A;'>当前会议尚未生成纪要。请点击右上角“生成纪要”运行 5 阶段 AI 纪要流水线。</p>")
-            self.min_md_edit.blockSignals(True)
-            self.min_md_edit.clear()
-            self.min_md_edit.blockSignals(False)
+            self._updating_minutes_ui = True
+            try:
+                self.min_preview.setHtml("<p style='color:#71717A;'>当前会议尚未生成纪要。请点击右上角“生成纪要”运行 5 阶段 AI 纪要流水线。</p>")
+                self.min_md_edit.blockSignals(True)
+                self.min_md_edit.clear()
+                self.min_md_edit.blockSignals(False)
+                self.card_title_edit.clear()
+                self.card_summary_edit.clear()
+                self.card_sections_edit.clear()
+                self.card_decisions_edit.clear()
+                self.card_risks_edit.clear()
+            finally:
+                self._updating_minutes_ui = False
             self._minutes_dirty = False
+            self._cards_dirty = False
             return
 
         for i in range(self.min_status_combo.count()):
@@ -1683,10 +1739,19 @@ class WorkbenchInterface(QWidget):
             toast_info(self, "当前会议暂无录音")
 
     def _quick_update_action(self, item_id: int, payload: dict[str, Any]) -> None:
+        def _ok(updated: dict[str, Any]) -> None:
+            for item in self._action_items:
+                if int(item.get("id") or 0) == item_id:
+                    item.update(payload)
+                    if isinstance(updated, dict):
+                        item.update(updated)
+                    break
+
         self._workers.run(
             self._client.update_action_item,
             item_id,
             payload,
+            on_ok=_ok,
             on_err=lambda e: toast_error(self, "更新待办失败", format_error(e)),
         )
 
@@ -1797,15 +1862,27 @@ class WorkbenchInterface(QWidget):
             )
             if dlg.exec():
                 payload, _ = dlg.get_payload()
-                self._workers.run(
-                    self._client.update_meeting,
-                    self._meeting_id,
-                    payload,
-                    on_ok=lambda _: (toast_success(self, "会议信息与参会人已更新"), self.load_meeting(self._meeting_id)),
-                    on_err=lambda e: toast_error(self, "更新失败", format_error(e)),
-                )
+                self._submit_meeting_info_update(self._meeting_id, payload)
 
         self._workers.run(_fetch, on_ok=_ok)
+
+    def _submit_meeting_info_update(self, meeting_id: int, payload: dict[str, Any]) -> None:
+        def _err(exc: Any) -> None:
+            if isinstance(exc, ApiError) and exc.status_code == 409 and not payload.get("force_schedule"):
+                if confirm_dialog(self, "会议室排期冲突", f"{exc}\n\n是否强制覆盖冲突并保存修改？", yes_text="强制保存"):
+                    retry = dict(payload)
+                    retry["force_schedule"] = True
+                    self._submit_meeting_info_update(meeting_id, retry)
+                    return
+            toast_error(self, "更新失败", format_error(exc))
+
+        self._workers.run(
+            self._client.update_meeting,
+            meeting_id,
+            payload,
+            on_ok=lambda _: (toast_success(self, "会议信息与参会人已更新"), self.load_meeting(meeting_id)),
+            on_err=_err,
+        )
 
     def open_floating_caption(self) -> None:
         if not self._meeting:
@@ -1817,7 +1894,7 @@ class WorkbenchInterface(QWidget):
             except Exception:
                 pass
         win = FloatingCaptionWindow(self._client, self._meeting, initial_segments=self._segments)
-        win.segments_updated.connect(lambda: self.load_meeting(self._meeting_id) if self._meeting_id else None)
+        win.segment_captured.connect(lambda seg: self._on_ws_segment(seg, False))
         self._floating_win = win
         win.show()
         win.raise_()

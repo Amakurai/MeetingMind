@@ -60,6 +60,7 @@ from qt_frontend.theme import (
     MINUTES_STATUS_LABELS,
     PRIORITY_LABELS,
     SCENE_LABELS,
+    apply_dialog_qss,
     format_datetime,
     format_seconds,
     make_tag,
@@ -112,6 +113,7 @@ class _OrgEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(480)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.name_edit.text().strip() and self.code_edit.text().strip())
@@ -163,6 +165,7 @@ class _RoomEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(480)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.name_edit.text().strip())
@@ -215,6 +218,7 @@ class _ParticipantEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(480)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.name_edit.text().strip())
@@ -258,6 +262,7 @@ class _MinutesReviewDialog(MessageBoxBase):
         self.yesButton.setText("更新状态")
         self.cancelButton.setText("关闭")
         self.widget.setMinimumWidth(680)
+        apply_dialog_qss(self.widget)
 
     def selected_status(self) -> str:
         return str(self.status_combo.currentData() or "draft")
@@ -309,6 +314,7 @@ class _AdminActionEditDialog(MessageBoxBase):
         self.yesButton.setText("保存")
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(520)
+        apply_dialog_qss(self.widget)
 
     def validate(self) -> bool:
         return bool(self.title_edit.text().strip() and self.meeting_combo.currentData() is not None)
@@ -356,12 +362,14 @@ class _AgentRunDetailDialog(MessageBoxBase):
         self.yesButton.setText("关闭")
         self.cancelButton.setVisible(False)
         self.widget.setMinimumWidth(620)
+        apply_dialog_qss(self.widget)
 
 
 class AdminInterface(QWidget):
     """Native Windows 11 Fluent Admin & Data Insights Center."""
 
     open_meeting_requested = pyqtSignal(int)
+    demo_reset_completed = pyqtSignal()
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -771,25 +779,30 @@ class AdminInterface(QWidget):
         form.addRow("默认同传语种", lang_row)
         l_lay.addLayout(form)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        btn_row1 = QHBoxLayout()
+        btn_row1.setSpacing(8)
         self.save_cfg_btn = PrimaryPushButton(FIF.SAVE, "保存系统设置", left)
         self.save_cfg_btn.clicked.connect(self._save_settings)
+        self.clear_keys_btn = PushButton("清空已存密钥", left)
+        self.clear_keys_btn.clicked.connect(self._clear_api_keys)
+        btn_row1.addWidget(self.save_cfg_btn)
+        btn_row1.addWidget(self.clear_keys_btn)
+        btn_row1.addStretch(1)
+        l_lay.addLayout(btn_row1)
+
+        btn_row2 = QHBoxLayout()
+        btn_row2.setSpacing(8)
         self.test_llm_btn = PushButton("测试 LLM", left)
         self.test_llm_btn.clicked.connect(lambda: self._test_conn("llm"))
         self.test_emb_btn = PushButton("测试 Embedding", left)
         self.test_emb_btn.clicked.connect(lambda: self._test_conn("embedding"))
         self.test_asr_btn = PushButton("测试 ASR", left)
         self.test_asr_btn.clicked.connect(lambda: self._test_conn("asr"))
-        self.clear_keys_btn = PushButton("清空已存密钥", left)
-        self.clear_keys_btn.clicked.connect(self._clear_api_keys)
-        btn_row.addWidget(self.save_cfg_btn)
-        btn_row.addWidget(self.test_llm_btn)
-        btn_row.addWidget(self.test_emb_btn)
-        btn_row.addWidget(self.test_asr_btn)
-        btn_row.addWidget(self.clear_keys_btn)
-        btn_row.addStretch(1)
-        l_lay.addLayout(btn_row)
+        btn_row2.addWidget(self.test_llm_btn)
+        btn_row2.addWidget(self.test_emb_btn)
+        btn_row2.addWidget(self.test_asr_btn)
+        btn_row2.addStretch(1)
+        l_lay.addLayout(btn_row2)
         self.conn_result_lbl = CaptionLabel("", left)
         self.conn_result_lbl.setWordWrap(True)
         l_lay.addWidget(self.conn_result_lbl)
@@ -1183,16 +1196,20 @@ class AdminInterface(QWidget):
                     break
 
         db_path = self._locate_db_path()
-        ver = str(self._health.get("app_version") or self._health.get("version") or "2.3.0")
+        ver = str(self._health.get("app_version") or self._health.get("version") or "2.3.2")
         db_bytes = int(self._health.get("db_size_bytes") or 0)
         if db_bytes <= 0 and db_path and db_path.exists():
             db_bytes = db_path.stat().st_size
         kb = db_bytes / 1024.0
         if db_path:
+            # Insert zero-width break spaces after path separators so long Windows paths wrap inside the card
+            wrapped_path = str(db_path).replace("\\", "\\\u200b").replace("/", "/\u200b")
+            self.db_info_lbl.setToolTip(str(db_path))
             self.db_info_lbl.setText(
-                f"应用版本：v{ver}\n数据库文件：{db_path}\n当前体积：{kb:.1f} KB\n离线引擎：内置就绪"
+                f"应用版本：v{ver}\n数据库文件：{wrapped_path}\n当前体积：{kb:.1f} KB\n离线引擎：内置就绪"
             )
         else:
+            self.db_info_lbl.setToolTip("")
             self.db_info_lbl.setText(f"应用版本：v{ver}\n本地 SQLite 数据库运行正常。")
 
     @staticmethod
@@ -1462,7 +1479,11 @@ class AdminInterface(QWidget):
             return
         self._workers.run(
             self._client.reset_demo_data,
-            on_ok=lambda r: (toast_success(self, "演示数据已重置", str(r.get("message") or "")), self.refresh_data()),
+            on_ok=lambda r: (
+                toast_success(self, "演示数据已重置", str(r.get("message") or "")),
+                self.refresh_data(),
+                self.demo_reset_completed.emit(),
+            ),
             on_err=lambda e: toast_error(self, "重置失败", format_error(e)),
         )
 

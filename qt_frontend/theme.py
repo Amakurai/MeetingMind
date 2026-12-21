@@ -176,6 +176,130 @@ def apply_stacked_surface(stacked: QWidget) -> None:
     )
 
 
+def _common_widget_qss(t: dict[str, str]) -> str:
+    """Shared Light/Dark QSS for raw QLabels, scroll areas, QDateTimeEdit, QListWidget, and viewers."""
+    return f"""
+        .QLabel {{
+            color: {t["text"]};
+            background: transparent;
+        }}
+        QScrollArea {{
+            background-color: transparent;
+            border: none;
+        }}
+        QScrollArea > QWidget > QWidget {{
+            background-color: transparent;
+        }}
+        QDateTimeEdit {{
+            background-color: {t["surface"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            border-radius: 6px;
+            padding: 4px 10px;
+            selection-background-color: {t["accent"]};
+            selection-color: #FFFFFF;
+        }}
+        QDateTimeEdit:hover {{
+            border-color: {t["accent"]};
+        }}
+        QDateTimeEdit:focus {{
+            border: 1px solid {t["accent"]};
+        }}
+        QDateTimeEdit::drop-down {{
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 24px;
+            border: none;
+        }}
+        QListWidget {{
+            background-color: {t["surface"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            border-radius: 8px;
+            padding: 4px;
+            outline: none;
+        }}
+        QListWidget::item {{
+            color: {t["text"]};
+            padding: 7px 10px;
+            border-radius: 6px;
+        }}
+        QListWidget::item:hover {{
+            background-color: {t["row_hover"]};
+        }}
+        QListWidget::item:selected {{
+            background-color: {t["row_selected"]};
+            color: {t["text"]};
+        }}
+        QFrame#SubtleBanner {{
+            background-color: {t["accent_bg"]};
+            border: 1px solid {t["accent_border"]};
+            border-radius: 8px;
+        }}
+        QFrame#WarnBanner {{
+            background-color: {t["warn_bg"]};
+            border: 1px solid {t["warn_border"]};
+            border-radius: 8px;
+        }}
+        QTextBrowser#MarkdownViewer {{
+            background-color: {t["surface"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            border-radius: 8px;
+            padding: 12px;
+            selection-background-color: {t["accent"]};
+        }}
+        QScrollBar:vertical {{
+            background: transparent;
+            width: 8px;
+            margin: 2px 1px 2px 1px;
+        }}
+        QScrollBar::handle:vertical {{
+            background: {t["border"]};
+            border-radius: 4px;
+            min-height: 28px;
+        }}
+        QScrollBar::handle:vertical:hover {{
+            background: {t["text_muted"]};
+        }}
+        QScrollBar::add-line:vertical,
+        QScrollBar::sub-line:vertical,
+        QScrollBar::add-page:vertical,
+        QScrollBar::sub-page:vertical {{
+            background: transparent;
+            height: 0px;
+            border: none;
+        }}
+        QScrollBar:horizontal {{
+            background: transparent;
+            height: 8px;
+            margin: 1px 2px 1px 2px;
+        }}
+        QScrollBar::handle:horizontal {{
+            background: {t["border"]};
+            border-radius: 4px;
+            min-width: 28px;
+        }}
+        QScrollBar::handle:horizontal:hover {{
+            background: {t["text_muted"]};
+        }}
+        QScrollBar::add-line:horizontal,
+        QScrollBar::sub-line:horizontal,
+        QScrollBar::add-page:horizontal,
+        QScrollBar::sub-page:horizontal {{
+            background: transparent;
+            width: 0px;
+            border: none;
+        }}
+    """
+
+
+def apply_dialog_qss(dialog_body: QWidget) -> None:
+    """Apply Light/Dark form-label and input QSS inside MessageBoxBase center widgets without clobbering chrome."""
+    t = palette_tokens()
+    dialog_body.setStyleSheet(_common_widget_qss(t))
+
+
 def apply_surface_qss(root: QWidget) -> None:
     """Apply crisp, opaque Win11 Fluent styling ONLY to sub-pages & dialogs (never clobber FluentWindow)."""
     t = palette_tokens()
@@ -192,13 +316,7 @@ def apply_surface_qss(root: QWidget) -> None:
             background-color: {t["bg"]};
             color: {t["text"]};
         }}
-        QScrollArea {{
-            background-color: transparent;
-            border: none;
-        }}
-        QScrollArea > QWidget > QWidget {{
-            background-color: transparent;
-        }}
+        {_common_widget_qss(t)}
         QSplitter::handle {{
             background-color: {t["border_subtle"]};
         }}
@@ -217,16 +335,6 @@ def apply_surface_qss(root: QWidget) -> None:
             background-color: {t["surface"]};
             border: 1px solid {t["border"]};
             border-radius: 10px;
-        }}
-        QFrame#SubtleBanner {{
-            background-color: {t["accent_bg"]};
-            border: 1px solid {t["accent_border"]};
-            border-radius: 8px;
-        }}
-        QFrame#WarnBanner {{
-            background-color: {t["warn_bg"]};
-            border: 1px solid {t["warn_border"]};
-            border-radius: 8px;
         }}
         QWidget#TableCellWrap {{
             background-color: transparent;
@@ -292,14 +400,6 @@ def apply_surface_qss(root: QWidget) -> None:
             padding: 8px 12px;
             border: none;
             border-bottom: 1px solid {t["border"]};
-        }}
-        QTextBrowser#MarkdownViewer {{
-            background-color: {t["surface"]};
-            color: {t["text"]};
-            border: 1px solid {t["border"]};
-            border-radius: 8px;
-            padding: 12px;
-            selection-background-color: {t["accent"]};
         }}
         """
     )
