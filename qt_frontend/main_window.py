@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
-from typing import Any
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
+from PyQt6.QtGui import QColor, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import (
     FluentIcon as FIF,
@@ -20,7 +18,7 @@ from qfluentwidgets import (
 
 from qt_frontend.api_client import BackendClient
 from qt_frontend.dialogs.command_palette import CommandPaletteDialog
-from qt_frontend.theme import apply_surface_qss, init_fluent_theme
+from qt_frontend.theme import apply_stacked_surface, apply_surface_qss, init_fluent_theme
 from qt_frontend.ui_utils import confirm_dialog, toast_info
 from qt_frontend.views.admin_view import AdminInterface
 from qt_frontend.views.knowledge_view import KnowledgeInterface
@@ -61,12 +59,21 @@ class MeetingMindMainWindow(FluentWindow):
         self.resize(1380, 860)
         self.setMinimumSize(1120, 720)
 
-        # Safely disable Mica when running in offscreen headless tests
-        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
-            try:
-                self.setMicaEffectEnabled(False)
-            except Exception:
-                pass
+        # Disable translucent DWM Mica (avoids Win11 24H2 dark-backdrop bleed-through on Light theme)
+        # and use crisp, opaque Windows 11 Light/Dark surfaces.
+        try:
+            self.setMicaEffectEnabled(False)
+        except Exception:
+            pass
+        self.setCustomBackgroundColor(QColor("#F1F3F6"), QColor("#18191C"))
+
+        # Keep left Fluent Navigation expanded by default with crisp readable labels
+        self.navigationInterface.setExpandWidth(206)
+        self.navigationInterface.setMinimumExpandWidth(960)
+        self.navigationInterface.setCollapsible(True)
+        # Hide unused router return button in top-left chrome
+        if hasattr(self.navigationInterface, "panel") and hasattr(self.navigationInterface.panel, "returnButton"):
+            self.navigationInterface.panel.returnButton.hide()
 
         # Create the 4 native Fluent sub-interfaces (each has a unique objectName)
         self.meetings_view = MeetingsInterface(self.client, self)
@@ -81,6 +88,7 @@ class MeetingMindMainWindow(FluentWindow):
         self.addSubInterface(self.admin_view, FIF.PIE_SINGLE, "后台管理与分析")
 
         # Bottom utility items (Command Palette + Theme Toggle)
+        self.navigationInterface.addSeparator(NavigationItemPosition.BOTTOM)
         self.navigationInterface.addItem(
             routeKey="globalSearch",
             icon=FIF.SEARCH,
@@ -115,10 +123,29 @@ class MeetingMindMainWindow(FluentWindow):
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.switchTo(self.knowledge_view))
         QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.switchTo(self.admin_view))
 
-        apply_surface_qss(self)
+        self._apply_all_surfaces()
+        self.navigationInterface.expand(useAni=False)
         self.switchTo(self.meetings_view)
         if auto_load:
             self.meetings_view.refresh_data()
+
+    def _apply_all_surfaces(self) -> None:
+        """Apply opaque surfaces ONLY to StackedWidget and sub-interfaces, preserving FluentWindow chrome."""
+        try:
+            self.setMicaEffectEnabled(False)
+        except Exception:
+            pass
+        self._updateBackgroundColor()
+        apply_stacked_surface(self.stackedWidget)
+        for view in (self.meetings_view, self.workbench_view, self.knowledge_view, self.admin_view):
+            apply_surface_qss(view)
+        # Re-render dynamic tags, Markdown viewers, and QPainter charts in the active theme
+        if hasattr(self.meetings_view, "reapply_theme"):
+            self.meetings_view.reapply_theme()
+        if hasattr(self.workbench_view, "reapply_theme"):
+            self.workbench_view.reapply_theme()
+        if hasattr(self.admin_view, "repaint_charts"):
+            self.admin_view.repaint_charts()
 
     def _on_page_changed(self, _idx: int) -> None:
         cur = self.stackedWidget.currentWidget()
@@ -143,8 +170,7 @@ class MeetingMindMainWindow(FluentWindow):
 
     def toggle_app_theme(self) -> None:
         toggleTheme()
-        apply_surface_qss(self)
-        self.admin_view.repaint_charts()
+        self._apply_all_surfaces()
         mode = "深色模式" if isDarkTheme() else "浅色模式"
         toast_info(self, f"已切换为 Windows 11 {mode}")
 

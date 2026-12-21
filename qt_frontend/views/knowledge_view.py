@@ -422,8 +422,7 @@ class KnowledgeInterface(QWidget):
         self.topk_spin = SpinBox(rag_card)
         self.topk_spin.setRange(1, 20)
         self.topk_spin.setValue(6)
-        self.topk_spin.setPrefix("Top ")
-        self.topk_spin.setFixedWidth(96)
+        self.topk_spin.setFixedWidth(116)
 
         self.rag_btn = PrimaryPushButton(FIF.SEARCH, "Hybrid 检索", rag_card)
         self.rag_btn.clicked.connect(self._run_rag_search)
@@ -432,6 +431,7 @@ class KnowledgeInterface(QWidget):
         self.rag_clear_btn.clicked.connect(lambda: self._toggle_rag_results(False))
 
         s_row.addWidget(self.rag_input, 1)
+        s_row.addWidget(CaptionLabel("Top-K:", rag_card))
         s_row.addWidget(self.topk_spin)
         s_row.addWidget(self.rag_btn)
         s_row.addWidget(self.rag_clear_btn)
@@ -508,13 +508,17 @@ class KnowledgeInterface(QWidget):
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         tbl.verticalHeader().setVisible(False)
         tbl.setBorderVisible(True)
-        tbl.setBorderRadius(8)
+        tbl.setBorderRadius(10)
+        tbl.setAlternatingRowColors(True)
+        tbl.setShowGrid(False)
+        tbl.setWordWrap(False)
         hdr = tbl.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for i in range(1, len(headers) - 1):
-            hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
+            tbl.setColumnWidth(i, 156 if i == len(headers) - 2 else 148)
         hdr.setSectionResizeMode(len(headers) - 1, QHeaderView.ResizeMode.Fixed)
-        tbl.setColumnWidth(len(headers) - 1, 148)
+        tbl.setColumnWidth(len(headers) - 1, 136)
         pager = PaginationBar(page_size=15, parent=page)
         pager.page_changed.connect(lambda _: self._render_all_tables())
         lay.addWidget(tbl, 1)
@@ -569,6 +573,7 @@ class KnowledgeInterface(QWidget):
         ]
         self.docs_pager.set_total(len(docs), reset_page=reset_page)
         page_docs = self.docs_pager.slice_items(docs)
+        self.docs_table.setRowCount(0)
         self.docs_table.setRowCount(len(page_docs))
         for i, d in enumerate(page_docs):
             self.docs_table.setRowHeight(i, 42)
@@ -592,6 +597,7 @@ class KnowledgeInterface(QWidget):
         ]
         self.mins_pager.set_total(len(mins), reset_page=reset_page)
         page_mins = self.mins_pager.slice_items(mins)
+        self.mins_table.setRowCount(0)
         self.mins_table.setRowCount(len(page_mins))
         for i, m in enumerate(page_mins):
             self.mins_table.setRowHeight(i, 42)
@@ -603,6 +609,7 @@ class KnowledgeInterface(QWidget):
             self.mins_table.setItem(i, 3, QTableWidgetItem(MINUTES_STATUS_LABELS.get(st, st)))
             self.mins_table.setItem(i, 4, QTableWidgetItem(format_datetime(m.get("updated_at"))))
             box = QWidget(self.mins_table)
+            box.setObjectName("TableCellWrap")
             lay = QHBoxLayout(box)
             lay.setContentsMargins(4, 2, 4, 2)
             lay.setSpacing(4)
@@ -623,6 +630,7 @@ class KnowledgeInterface(QWidget):
         ]
         self.glos_pager.set_total(len(glos), reset_page=reset_page)
         page_glos = self.glos_pager.slice_items(glos)
+        self.glos_table.setRowCount(0)
         self.glos_table.setRowCount(len(page_glos))
         for i, g in enumerate(page_glos):
             self.glos_table.setRowHeight(i, 42)
@@ -645,6 +653,7 @@ class KnowledgeInterface(QWidget):
         ]
         self.tpls_pager.set_total(len(tpls), reset_page=reset_page)
         page_tpls = self.tpls_pager.slice_items(tpls)
+        self.tpls_table.setRowCount(0)
         self.tpls_table.setRowCount(len(page_tpls))
         for i, t in enumerate(page_tpls):
             self.tpls_table.setRowHeight(i, 42)
@@ -664,6 +673,7 @@ class KnowledgeInterface(QWidget):
     @staticmethod
     def _action_cell(on_edit, on_del) -> QWidget:
         box = QWidget()
+        box.setObjectName("TableCellWrap")
         lay = QHBoxLayout(box)
         lay.setContentsMargins(4, 2, 4, 2)
         lay.setSpacing(6)

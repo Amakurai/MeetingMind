@@ -81,9 +81,9 @@ AGENT_TASK_LABELS: dict[str, str] = {
     "terminology_check": "专业术语纠偏",
 }
 
-# Restrained Win11 editorial palette for charts (Graphite, Slate Teal, Warm Amber, Muted Slate)
-CHART_PALETTE_LIGHT = ["#1F2937", "#0F766E", "#B45309", "#52525B", "#0369A1"]
-CHART_PALETTE_DARK = ["#E4E4E7", "#2DD4BF", "#F59E0B", "#A1A1AA", "#38BDF8"]
+# Restrained Win11 editorial palette for charts (Graphite, Slate Teal, Warm Amber, Slate Blue)
+CHART_PALETTE_LIGHT = ["#0F766E", "#2563EB", "#D97706", "#475569", "#0891B2"]
+CHART_PALETTE_DARK = ["#2DD4BF", "#60A5FA", "#FBBF24", "#94A3B8", "#22D3EE"]
 
 
 def init_fluent_theme(dark: bool = False) -> None:
@@ -101,59 +101,114 @@ def ui_font(size: int = 10, bold: bool = False, mono: bool = False) -> QFont:
 
 
 def palette_tokens() -> dict[str, str]:
-    """Return theme-aware surface/text/border colors matching Windows 11 Mica/Fluent design."""
+    """Return crisp, high-contrast opaque surface/text/border tokens for Light & Dark Win11 modes."""
     if isDarkTheme():
         return {
-            "bg": "#202020",
-            "surface": "#2B2B2B",
-            "surface_alt": "#262626",
-            "border": "#3A3A3A",
-            "border_subtle": "#323232",
-            "text": "#F3F3F3",
-            "text_secondary": "#A1A1AA",
-            "text_muted": "#71717A",
+            "window_bg": "#18191C",
+            "bg": "#1E2025",
+            "surface": "#25272D",
+            "surface_alt": "#2B2E36",
+            "header_bg": "#23262D",
+            "row_hover": "#2D313A",
+            "row_selected": "rgba(20, 184, 166, 0.16)",
+            "border": "#333741",
+            "border_subtle": "#2C303A",
+            "text": "#F3F4F6",
+            "text_secondary": "#A1A7B3",
+            "text_muted": "#7A8291",
             "accent": "#2DD4BF",
-            "accent_bg": "rgba(20, 184, 166, 0.16)",
-            "accent_border": "rgba(45, 212, 191, 0.35)",
+            "accent_bg": "rgba(20, 184, 166, 0.14)",
+            "accent_border": "rgba(45, 212, 191, 0.36)",
             "ok": "#34D399",
             "ok_bg": "rgba(16, 185, 129, 0.15)",
+            "ok_border": "rgba(52, 211, 153, 0.34)",
             "warn": "#FBBF24",
-            "warn_bg": "rgba(245, 158, 11, 0.15)",
+            "warn_bg": "rgba(245, 158, 11, 0.16)",
+            "warn_border": "rgba(251, 191, 36, 0.36)",
             "danger": "#FB7185",
             "danger_bg": "rgba(244, 63, 94, 0.16)",
-            "code_bg": "#18181B",
+            "danger_border": "rgba(251, 113, 133, 0.36)",
+            "code_bg": "#181A1F",
         }
     return {
-        "bg": "#F6F7F8",
+        "window_bg": "#F1F3F6",
+        "bg": "#F8FAFC",
         "surface": "#FFFFFF",
         "surface_alt": "#F9FAFB",
-        "border": "#E4E4E7",
-        "border_subtle": "#EFEFF1",
-        "text": "#18181B",
-        "text_secondary": "#52525B",
-        "text_muted": "#71717A",
+        "header_bg": "#F8FAFC",
+        "row_hover": "#F0FDFA",
+        "row_selected": "#CCFBF1",
+        "border": "#E2E8F0",
+        "border_subtle": "#EEF2F6",
+        "text": "#0F172A",
+        "text_secondary": "#475569",
+        "text_muted": "#64748B",
         "accent": "#0F766E",
         "accent_bg": "#F0FDFA",
         "accent_border": "#99F6E4",
         "ok": "#15803D",
         "ok_bg": "#F0FDF4",
+        "ok_border": "#BBF7D0",
         "warn": "#B45309",
         "warn_bg": "#FFFBEB",
+        "warn_border": "#FDE68A",
         "danger": "#BE123C",
         "danger_bg": "#FFF1F2",
-        "code_bg": "#F4F4F5",
+        "danger_border": "#FECDD3",
+        "code_bg": "#F1F5F9",
     }
 
 
+def apply_stacked_surface(stacked: QWidget) -> None:
+    """Style the central FluentWindow StackedWidget with a crisp opaque Win11 canvas."""
+    t = palette_tokens()
+    stacked.setStyleSheet(
+        f"""
+        StackedWidget {{
+            background-color: {t["bg"]};
+            border-top: 1px solid {t["border"]};
+            border-left: 1px solid {t["border"]};
+            border-right: none;
+            border-bottom: none;
+            border-top-left-radius: 10px;
+        }}
+        """
+    )
+
+
 def apply_surface_qss(root: QWidget) -> None:
-    """Apply subtle, non-intrusive polish QSS over qfluentwidgets (preserves native Fluent controls)."""
+    """Apply crisp, opaque Win11 Fluent styling ONLY to sub-pages & dialogs (never clobber FluentWindow)."""
     t = palette_tokens()
     root.setStyleSheet(
         f"""
+        QWidget#meetingsInterface,
+        QWidget#workbenchInterface,
+        QWidget#knowledgeInterface,
+        QWidget#adminInterface {{
+            background-color: {t["bg"]};
+            color: {t["text"]};
+        }}
+        QDialog {{
+            background-color: {t["bg"]};
+            color: {t["text"]};
+        }}
+        QScrollArea {{
+            background-color: transparent;
+            border: none;
+        }}
+        QScrollArea > QWidget > QWidget {{
+            background-color: transparent;
+        }}
+        QSplitter::handle {{
+            background-color: {t["border_subtle"]};
+        }}
+        QSplitter::handle:horizontal {{
+            width: 1px;
+        }}
         QFrame#MetricLedger {{
             background-color: {t["surface"]};
             border: 1px solid {t["border"]};
-            border-radius: 8px;
+            border-radius: 10px;
         }}
         QFrame#LedgerDivider {{
             background-color: {t["border_subtle"]};
@@ -161,7 +216,7 @@ def apply_surface_qss(root: QWidget) -> None:
         QFrame#SectionPanel {{
             background-color: {t["surface"]};
             border: 1px solid {t["border"]};
-            border-radius: 8px;
+            border-radius: 10px;
         }}
         QFrame#SubtleBanner {{
             background-color: {t["accent_bg"]};
@@ -170,25 +225,73 @@ def apply_surface_qss(root: QWidget) -> None:
         }}
         QFrame#WarnBanner {{
             background-color: {t["warn_bg"]};
-            border: 1px solid {t["warn"]};
+            border: 1px solid {t["warn_border"]};
             border-radius: 8px;
+        }}
+        QWidget#TableCellWrap {{
+            background-color: transparent;
+            border: none;
         }}
         QLabel#KpiValue {{
             color: {t["text"]};
-            font-size: 22px;
-            font-weight: 600;
+            font-size: 24px;
+            font-weight: 700;
+            background: transparent;
         }}
         QLabel#KpiTitle {{
             color: {t["text_secondary"]};
             font-size: 12px;
+            font-weight: 500;
+            background: transparent;
         }}
         QLabel#KpiSub {{
             color: {t["text_muted"]};
             font-size: 11px;
+            background: transparent;
         }}
         QLabel#MutedHint {{
             color: {t["text_muted"]};
             font-size: 12px;
+            background: transparent;
+        }}
+        QTableView {{
+            background-color: {t["surface"]};
+            alternate-background-color: {t["surface_alt"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            border-radius: 10px;
+            gridline-color: {t["border_subtle"]};
+            selection-background-color: {t["row_selected"]};
+            selection-color: {t["text"]};
+            outline: none;
+        }}
+        QTableView::item {{
+            color: {t["text"]};
+            padding-left: 12px;
+            padding-right: 12px;
+            border-bottom: 1px solid {t["border_subtle"]};
+        }}
+        QTableView::item:hover {{
+            background-color: {t["row_hover"]};
+        }}
+        QTableView::item:selected {{
+            background-color: {t["row_selected"]};
+            color: {t["text"]};
+        }}
+        QHeaderView {{
+            background-color: {t["header_bg"]};
+            border: none;
+            border-top-left-radius: 10px;
+            border-top-right-radius: 10px;
+        }}
+        QHeaderView::section {{
+            background-color: {t["header_bg"]};
+            color: {t["text_secondary"]};
+            font-size: 12px;
+            font-weight: 600;
+            padding: 8px 12px;
+            border: none;
+            border-bottom: 1px solid {t["border"]};
         }}
         QTextBrowser#MarkdownViewer {{
             background-color: {t["surface"]};
@@ -203,21 +306,22 @@ def apply_surface_qss(root: QWidget) -> None:
 
 
 def make_tag(text: str, tone: str = "neutral") -> QLabel:
-    """Create a crisp rectangular Win11 status/category badge (zero bubbly candy pills)."""
+    """Create a crisp Win11 semantic badge with balanced contrast in both Light & Dark themes."""
     t = palette_tokens()
     styles = {
         "neutral": (t["code_bg"], t["text_secondary"], t["border"]),
         "accent": (t["accent_bg"], t["accent"], t["accent_border"]),
-        "success": (t["ok_bg"], t["ok"], t["border"]),
-        "warning": (t["warn_bg"], t["warn"], t["border"]),
-        "danger": (t["danger_bg"], t["danger"], t["border"]),
+        "success": (t["ok_bg"], t["ok"], t["ok_border"]),
+        "warning": (t["warn_bg"], t["warn"], t["warn_border"]),
+        "danger": (t["danger_bg"], t["danger"], t["danger_border"]),
     }
     bg, fg, bd = styles.get(tone, styles["neutral"])
     lbl = QLabel(text)
     lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    lbl.setFixedHeight(24)
     lbl.setStyleSheet(
         f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
-        "border-radius: 4px; padding: 2px 7px; font-size: 11px; font-weight: 500;"
+        "border-radius: 6px; padding: 1px 9px; font-size: 11px; font-weight: 600;"
     )
     return lbl
 

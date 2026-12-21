@@ -258,17 +258,13 @@ class WorkbenchInterface(QWidget):
         self.back_btn.setToolTip("返回会议大厅")
         self.back_btn.clicked.connect(self.back_requested.emit)
 
-        title_col = QVBoxLayout()
-        title_col.setSpacing(1)
         self.title_label = SubtitleLabel("请从会议大厅选择一场会议", self)
         self.meta_label = CaptionLabel("支持原生录音转写、实时双语同传、5步 SSE 纪要生成与版本回滚", self)
-        title_col.addWidget(self.title_label)
-        title_col.addWidget(self.meta_label)
 
         self.status_combo = ComboBox(self)
         for code, lbl in MEETING_STATUS_LABELS.items():
             self.status_combo.addItem(lbl, userData=code)
-        self.status_combo.setFixedWidth(106)
+        self.status_combo.setFixedWidth(96)
         self.status_combo.currentIndexChanged.connect(self._on_quick_status_changed)
 
         self.info_btn = PushButton(FIF.PEOPLE, "会议信息", self)
@@ -283,7 +279,7 @@ class WorkbenchInterface(QWidget):
         self.gen_minutes_btn.clicked.connect(self.run_generate_minutes)
 
         hdr.addWidget(self.back_btn)
-        hdr.addLayout(title_col, 1)
+        hdr.addWidget(self.title_label, 1)
         hdr.addWidget(self.status_combo)
         hdr.addWidget(self.info_btn)
         hdr.addWidget(self.caption_btn)
@@ -291,6 +287,7 @@ class WorkbenchInterface(QWidget):
         hdr.addWidget(self.email_btn)
         hdr.addWidget(self.gen_minutes_btn)
         root.addLayout(hdr)
+        root.addWidget(self.meta_label)
 
         # ---- SSE 5-Step Progress Strip (visible during minutes generation) ----
         self.sse_banner = QFrame(self)
@@ -368,9 +365,11 @@ class WorkbenchInterface(QWidget):
         self.upload_audio_btn.clicked.connect(self._upload_audio_file)
 
         self.rec_full_btn = TogglePushButton(FIF.MICROPHONE, "本地录音", page)
+        self.rec_full_btn.setFixedHeight(32)
         self.rec_full_btn.clicked.connect(self._toggle_full_recording)
 
-        self.rec_live_btn = TogglePushButton(FIF.SPEAKERS, "实时同传收音", page)
+        self.rec_live_btn = TogglePushButton(FIF.SPEAKERS, "实时同传", page)
+        self.rec_live_btn.setFixedHeight(32)
         self.rec_live_btn.clicked.connect(self._toggle_live_interpretation)
 
         self.retrans_btn = PushButton(FIF.SYNC, "重新转写", page)
@@ -439,8 +438,8 @@ class WorkbenchInterface(QWidget):
         right = QFrame(splitter)
         right.setObjectName("SectionPanel")
         r_lay = QVBoxLayout(right)
-        r_lay.setContentsMargins(14, 12, 14, 12)
-        r_lay.setSpacing(8)
+        r_lay.setContentsMargins(16, 14, 16, 14)
+        r_lay.setSpacing(6)
         r_lay.addWidget(StrongBodyLabel("句段校对面板", right))
         self.seg_meta_lbl = CaptionLabel("点击左侧任意句段进行校对；点击时间戳列可直接定位播放录音。", right)
         self.seg_meta_lbl.setWordWrap(True)
@@ -450,22 +449,29 @@ class WorkbenchInterface(QWidget):
         self.seg_speaker_edit.setPlaceholderText("说话人姓名")
         self.seg_text_edit = PlainTextEdit(right)
         self.seg_text_edit.setPlaceholderText("转写原文")
-        self.seg_text_edit.setFixedHeight(86)
+        self.seg_text_edit.setMinimumHeight(68)
+        self.seg_text_edit.setMaximumHeight(92)
         self.seg_clean_edit = PlainTextEdit(right)
         self.seg_clean_edit.setPlaceholderText("口语整理/术语纠偏后的文本")
-        self.seg_clean_edit.setFixedHeight(80)
+        self.seg_clean_edit.setMinimumHeight(64)
+        self.seg_clean_edit.setMaximumHeight(86)
         self.seg_trans_edit = PlainTextEdit(right)
         self.seg_trans_edit.setPlaceholderText("目标语种双语译文")
-        self.seg_trans_edit.setFixedHeight(74)
+        self.seg_trans_edit.setMinimumHeight(60)
+        self.seg_trans_edit.setMaximumHeight(82)
 
         r_lay.addWidget(CaptionLabel("说话人", right))
         r_lay.addWidget(self.seg_speaker_edit)
+        r_lay.addSpacing(2)
         r_lay.addWidget(CaptionLabel("转写原文", right))
         r_lay.addWidget(self.seg_text_edit)
+        r_lay.addSpacing(2)
         r_lay.addWidget(CaptionLabel("校对文本 (Cleaned)", right))
         r_lay.addWidget(self.seg_clean_edit)
+        r_lay.addSpacing(2)
         r_lay.addWidget(CaptionLabel("双语译文", right))
         r_lay.addWidget(self.seg_trans_edit)
+        r_lay.addSpacing(4)
 
         seg_btns = QHBoxLayout()
         self.seg_save_btn = PrimaryPushButton(FIF.SAVE, "保存校对", right)
@@ -1220,6 +1226,7 @@ class WorkbenchInterface(QWidget):
     # Bilingual Tab Operations
     # =========================================================================
     def _render_bilingual(self) -> None:
+        self.bi_table.setRowCount(0)
         self.bi_table.setRowCount(len(self._segments))
         for i, s in enumerate(self._segments):
             self.bi_table.setRowHeight(i, 44)
@@ -1605,12 +1612,14 @@ class WorkbenchInterface(QWidget):
     def _render_action_items(self) -> None:
         items = [a for a in self._action_items if not self._action_filter or a.get("status") == self._action_filter]
         self._act_checks: list[tuple[int, CheckBox]] = []
+        self.act_table.setRowCount(0)
         self.act_table.setRowCount(len(items))
         for i, a in enumerate(items):
             self.act_table.setRowHeight(i, 44)
             aid = int(a["id"])
             chk = CheckBox("", self.act_table)
             chk_box = QWidget(self.act_table)
+            chk_box.setObjectName("TableCellWrap")
             cl = QHBoxLayout(chk_box)
             cl.setContentsMargins(8, 0, 0, 0)
             cl.addWidget(chk)
@@ -1655,6 +1664,7 @@ class WorkbenchInterface(QWidget):
                 self.act_table.setItem(i, 6, QTableWidgetItem("—"))
 
             ops = QWidget(self.act_table)
+            ops.setObjectName("TableCellWrap")
             ol = QHBoxLayout(ops)
             ol.setContentsMargins(4, 2, 4, 2)
             ol.setSpacing(4)
@@ -1830,6 +1840,12 @@ class WorkbenchInterface(QWidget):
             return
         dlg = EmailDraftDialog(self._client, self._meeting, parent=self.window())
         dlg.exec()
+
+    def reapply_theme(self) -> None:
+        self.speaker_bar.update()
+        if self._minutes:
+            self.min_preview.setHtml(render_markdown_html(self.min_md_edit.toPlainText()))
+            self.bi_min_src.setHtml(render_markdown_html(str(self._minutes.get("markdown_content") or "")))
 
     def shutdown(self) -> None:
         self.audio_bar.stop()

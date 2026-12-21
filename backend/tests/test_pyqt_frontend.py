@@ -107,6 +107,20 @@ def test_audio_helper_pcm_wav_and_cli_flags() -> None:
     assert args_wv.webview is True
     assert args_wv.port == 0
 
+    # Single-instance window matcher must ignore browsers/Explorer showing GitHub Release tabs
+    assert desktop_app._is_meetingmind_window(
+        "Release MeetingMind v2.3.0 · Amakurai/MeetingMind - Microsoft Edge",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    ) is False
+    assert desktop_app._is_meetingmind_window(
+        desktop_app.APP_WINDOW_TITLE,
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ) is False
+    assert desktop_app._is_meetingmind_window(
+        desktop_app.APP_WINDOW_TITLE,
+        r"C:\Users\demo\Downloads\MeetingMind.exe",
+    ) is True
+
 
 def test_main_window_loads_meetings_navigates_and_toggles_theme(qtbot, live_pyqt_server: str) -> None:
     """Verify MeetingMindMainWindow loads seeded data across all 4 views and toggles Light/Dark theme."""

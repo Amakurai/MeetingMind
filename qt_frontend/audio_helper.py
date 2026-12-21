@@ -509,8 +509,9 @@ class AudioPlayerBar(CardWidget):
         self.play_btn.clicked.connect(self.toggle_play)
 
         self.time_label = QLabel("00:00 / 00:00", self)
+        self.time_label.setObjectName("KpiTitle")
         self.time_label.setFont(ui_font(9, mono=True))
-        self.time_label.setMinimumWidth(94)
+        self.time_label.setMinimumWidth(96)
 
         self.slider = Slider(Qt.Orientation.Horizontal, self)
         self.slider.setRange(0, 0)

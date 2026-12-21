@@ -133,7 +133,7 @@ class WorkerPool:
 
 
 class MetricLedger(QFrame):
-    """Unified Win11 horizontal KPI ledger strip with hairline vertical dividers (zero candy boxes)."""
+    """Unified Win11 horizontal KPI ledger strip with baseline-aligned metrics and hairline dividers."""
 
     def __init__(self, columns: list[tuple[str, str]], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -142,28 +142,30 @@ class MetricLedger(QFrame):
         self._sub_labels: dict[str, QLabel] = {}
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 12, 0, 12)
+        layout.setContentsMargins(0, 14, 0, 14)
         layout.setSpacing(0)
 
         for idx, (key, title) in enumerate(columns):
             if idx > 0:
                 layout.addWidget(make_vline())
             cell = QWidget(self)
+            cell.setObjectName("TableCellWrap")
             cell.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             v = QVBoxLayout(cell)
-            v.setContentsMargins(16, 2, 16, 2)
-            v.setSpacing(2)
+            v.setContentsMargins(20, 2, 20, 2)
+            v.setSpacing(4)
+            v.setAlignment(Qt.AlignmentFlag.AlignTop)
 
             lbl_title = QLabel(title, cell)
             lbl_title.setObjectName("KpiTitle")
 
             lbl_val = QLabel("0", cell)
             lbl_val.setObjectName("KpiValue")
-            lbl_val.setFont(ui_font(16, bold=True, mono=True))
+            lbl_val.setFont(ui_font(18, bold=True))
 
-            lbl_sub = QLabel("", cell)
+            lbl_sub = QLabel(" ", cell)
             lbl_sub.setObjectName("KpiSub")
-            lbl_sub.setVisible(False)
+            lbl_sub.setFixedHeight(16)
 
             v.addWidget(lbl_title)
             v.addWidget(lbl_val)
@@ -177,8 +179,7 @@ class MetricLedger(QFrame):
         if key in self._value_labels:
             self._value_labels[key].setText(str(value))
         if key in self._sub_labels:
-            self._sub_labels[key].setText(sub)
-            self._sub_labels[key].setVisible(bool(sub))
+            self._sub_labels[key].setText(sub if sub else " ")
 
 
 class PaginationBar(QWidget):

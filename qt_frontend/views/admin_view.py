@@ -388,9 +388,10 @@ class AdminInterface(QWidget):
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget(scroll)
         root = QVBoxLayout(container)
-        root.setContentsMargins(24, 18, 24, 20)
+        root.setContentsMargins(24, 18, 28, 20)
         root.setSpacing(14)
 
         # Header
@@ -472,17 +473,17 @@ class AdminInterface(QWidget):
 
         root.addLayout(charts_row)
 
-        # 8-Tab Fluent Pivot
+        # 8-Tab Fluent Pivot (concise labels so all 8 fit comfortably without horizontal overflow)
         self.pivot = Pivot(container)
         tab_defs = [
-            ("orgs", "组织管理", 0),
-            ("rooms", "会议室管理", 1),
-            ("participants", "参会人管理", 2),
-            ("meetings", "会议管理", 3),
-            ("minutes", "纪要管理", 4),
-            ("actions", "待办事项管理", 5),
-            ("runs", "Agent 运行审计", 6),
-            ("settings", "系统设置与运维", 7),
+            ("orgs", "组织", 0),
+            ("rooms", "会议室", 1),
+            ("participants", "参会人", 2),
+            ("meetings", "会议", 3),
+            ("minutes", "纪要", 4),
+            ("actions", "待办事项", 5),
+            ("runs", "Agent 审计", 6),
+            ("settings", "系统设置", 7),
         ]
         for key, label, idx in tab_defs:
             self.pivot.addItem(routeKey=key, text=label, onClick=lambda _=False, i=idx: self.stack.setCurrentIndex(i))
@@ -513,12 +514,19 @@ class AdminInterface(QWidget):
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         tbl.verticalHeader().setVisible(False)
         tbl.setBorderVisible(True)
-        tbl.setBorderRadius(8)
+        tbl.setBorderRadius(10)
+        tbl.setAlternatingRowColors(True)
+        tbl.setShowGrid(False)
+        tbl.setWordWrap(False)
         tbl.setMinimumHeight(310)
         h = tbl.horizontalHeader()
-        h.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        h.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        tbl.setColumnWidth(0, 210)
         for i in range(1, len(headers) - 1):
-            h.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
+            mode = QHeaderView.ResizeMode.Stretch if i == len(headers) - 3 and len(headers) >= 5 else QHeaderView.ResizeMode.Interactive
+            h.setSectionResizeMode(i, mode)
+            if mode != QHeaderView.ResizeMode.Stretch:
+                tbl.setColumnWidth(i, 156 if i == len(headers) - 2 else 128)
         h.setSectionResizeMode(len(headers) - 1, QHeaderView.ResizeMode.Fixed)
         tbl.setColumnWidth(len(headers) - 1, action_width)
         return tbl
@@ -954,6 +962,7 @@ class AdminInterface(QWidget):
         rows = [o for o in self._orgs if not q or q in str(o.get("name") or "").lower() or q in str(o.get("code") or "").lower()]
         self.org_pager.set_total(len(rows), reset_page=reset)
         page = self.org_pager.slice_items(rows)
+        self.org_table.setRowCount(0)
         self.org_table.setRowCount(len(page))
         for i, o in enumerate(page):
             self.org_table.setRowHeight(i, 40)
@@ -970,6 +979,7 @@ class AdminInterface(QWidget):
         rows = [r for r in self._rooms if not q or q in str(r.get("name") or "").lower() or q in str(r.get("location") or "").lower()]
         self.room_pager.set_total(len(rows), reset_page=reset)
         page = self.room_pager.slice_items(rows)
+        self.room_table.setRowCount(0)
         self.room_table.setRowCount(len(page))
         st_map = {"available": "可用", "occupied": "使用中", "maintenance": "维护中"}
         for i, r in enumerate(page):
@@ -990,6 +1000,7 @@ class AdminInterface(QWidget):
         ]
         self.part_pager.set_total(len(rows), reset_page=reset)
         page = self.part_pager.slice_items(rows)
+        self.part_table.setRowCount(0)
         self.part_table.setRowCount(len(page))
         for i, p in enumerate(page):
             self.part_table.setRowHeight(i, 40)
@@ -1006,6 +1017,7 @@ class AdminInterface(QWidget):
         rows = [m for m in self._meetings if not q or q in str(m.get("title") or "").lower() or q in str(m.get("room_name") or "").lower()]
         self.mtg_pager.set_total(len(rows), reset_page=reset)
         page = self.mtg_pager.slice_items(rows)
+        self.mtg_table.setRowCount(0)
         self.mtg_table.setRowCount(len(page))
         for i, m in enumerate(page):
             self.mtg_table.setRowHeight(i, 42)
@@ -1018,6 +1030,7 @@ class AdminInterface(QWidget):
             self.mtg_table.setItem(i, 5, QTableWidgetItem(f"{m.get('transcript_count', 0)}句 / {m.get('action_item_count', 0)}待办"))
 
             box = QWidget()
+            box.setObjectName("TableCellWrap")
             bl = QHBoxLayout(box)
             bl.setContentsMargins(4, 2, 4, 2)
             bl.setSpacing(4)
@@ -1043,6 +1056,7 @@ class AdminInterface(QWidget):
         ]
         self.min_pager.set_total(len(rows), reset_page=reset)
         page = self.min_pager.slice_items(rows)
+        self.min_table.setRowCount(0)
         self.min_table.setRowCount(len(page))
         for i, m in enumerate(page):
             self.min_table.setRowHeight(i, 42)
@@ -1052,6 +1066,7 @@ class AdminInterface(QWidget):
             self.min_table.setItem(i, 3, QTableWidgetItem(MINUTES_STATUS_LABELS.get(str(m.get("status")), str(m.get("status")))))
             self.min_table.setItem(i, 4, QTableWidgetItem(format_datetime(m.get("updated_at"))))
             box = QWidget()
+            box.setObjectName("TableCellWrap")
             bl = QHBoxLayout(box)
             bl.setContentsMargins(4, 2, 4, 2)
             bl.setSpacing(4)
@@ -1079,12 +1094,14 @@ class AdminInterface(QWidget):
         self.act_pager.set_total(len(rows), reset_page=reset)
         page = self.act_pager.slice_items(rows)
         self._action_checks = []
+        self.act_table.setRowCount(0)
         self.act_table.setRowCount(len(page))
         for i, a in enumerate(page):
             self.act_table.setRowHeight(i, 40)
             aid = int(a["id"])
             chk = CheckBox("", self.act_table)
             cb = QWidget()
+            cb.setObjectName("TableCellWrap")
             cl = QHBoxLayout(cb)
             cl.setContentsMargins(8, 0, 0, 0)
             cl.addWidget(chk)
@@ -1113,6 +1130,7 @@ class AdminInterface(QWidget):
         ]
         self.run_pager.set_total(len(rows), reset_page=reset)
         page = self.run_pager.slice_items(rows)
+        self.run_table.setRowCount(0)
         self.run_table.setRowCount(len(page))
         for i, r in enumerate(page):
             self.run_table.setRowHeight(i, 40)
@@ -1180,6 +1198,7 @@ class AdminInterface(QWidget):
     @staticmethod
     def _crud_btns(on_edit, on_del) -> QWidget:
         box = QWidget()
+        box.setObjectName("TableCellWrap")
         lay = QHBoxLayout(box)
         lay.setContentsMargins(4, 2, 4, 2)
         lay.setSpacing(6)

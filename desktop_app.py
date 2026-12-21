@@ -100,14 +100,72 @@ def _show_native_message(title: str, message: str, icon_flag: int = 0x40) -> Non
         pass
 
 
-def _focus_existing_window() -> bool:
-    """Find and bring an existing MeetingMind window to the foreground on Windows."""
-    if sys.platform != "win32":
+_NON_APP_PROCESS_NAMES = frozenset(
+    {
+        "msedge.exe",
+        "chrome.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "iexplore.exe",
+        "explorer.exe",
+        "code.exe",
+        "devenv.exe",
+        "windowsterminal.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+    }
+)
+
+
+def _get_process_image_path(pid: int) -> str:
+    """Resolve the full executable path for a Windows PID without requiring admin privileges."""
+    if sys.platform != "win32" or pid <= 0:
+        return ""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            size = ctypes.c_ulong(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return str(buf.value)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+    return ""
+
+
+def _is_meetingmind_window(title: str, exe_path: str) -> bool:
+    """Strictly verify a top-level window belongs to MeetingMind (never browsers/IDE/Explorer)."""
+    clean_title = (title or "").strip()
+    if not (clean_title == APP_WINDOW_TITLE or clean_title.startswith("MeetingMind —")):
         return False
+    if exe_path:
+        exe_name = Path(exe_path).name.lower()
+        if exe_name in _NON_APP_PROCESS_NAMES:
+            return False
+    return True
+
+
+def _focus_existing_window() -> tuple[bool, str]:
+    """Find and bring an existing MeetingMind window to the foreground on Windows.
+
+    Returns ``(focused, existing_exe_path)`` without ever touching browser/Explorer windows
+    or shrinking maximized windows.
+    """
+    if sys.platform != "win32":
+        return False, ""
     try:
         user32 = ctypes.windll.user32
-        current_pid = os.getpid()
-        found_hwnds: list[int] = []
+        skip_pids = {os.getpid(), os.getppid()}
+        found: list[tuple[int, str]] = []
 
         @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
         def _enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -119,32 +177,29 @@ def _focus_existing_window() -> bool:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value
-            if "MeetingMind" in title:
-                pid = ctypes.c_ulong(0)
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                if pid.value != current_pid:
-                    found_hwnds.append(hwnd)
-                    return False
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in skip_pids:
+                return True
+            exe_path = _get_process_image_path(int(pid.value))
+            if _is_meetingmind_window(title, exe_path):
+                found.append((int(hwnd), exe_path))
+                return False
             return True
 
         user32.EnumWindows(_enum_cb, 0)
-        if not found_hwnds:
-            hwnd = user32.FindWindowW(None, APP_WINDOW_TITLE)
-            if hwnd:
-                found_hwnds.append(hwnd)
 
-        if found_hwnds:
-            hwnd = found_hwnds[0]
+        if found:
+            hwnd, existing_exe = found[0]
             sw_restore = 9
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, sw_restore)
-            else:
-                user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
-            return True
+            return True, existing_exe
     except Exception:
-        return False
-    return False
+        return False, ""
+    return False, ""
 
 
 class SingleInstanceGuard:
@@ -871,10 +926,24 @@ def main(argv: list[str] | None = None) -> int:
     instance_guard = SingleInstanceGuard()
     if not args.smoke_test:
         if not instance_guard.acquire():
-            if not _focus_existing_window():
+            focused, existing_exe = _focus_existing_window()
+            same_binary = False
+            if focused and is_frozen() and existing_exe:
+                try:
+                    same_binary = Path(existing_exe).resolve() == Path(sys.executable).resolve()
+                except Exception:
+                    same_binary = False
+            if not focused:
                 _show_native_message(
                     "MeetingMind",
-                    "MeetingMind 已经在运行中，请检查任务栏或系统托盘。",
+                    "检测到已有 MeetingMind 正在后台运行，请先关闭旧窗口或检查任务栏/系统托盘后再重试。",
+                    icon_flag=0x40,
+                )
+            elif is_frozen() and existing_exe and not same_binary:
+                _show_native_message(
+                    "MeetingMind 已在运行",
+                    "检测到另一版本或路径的 MeetingMind 正在运行，已为您切换至原窗口。\n\n"
+                    "如需启动新下载的版本，请先关闭当前 MeetingMind 窗口后再打开。",
                     icon_flag=0x40,
                 )
             return 0

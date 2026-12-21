@@ -135,21 +135,28 @@ class MeetingsInterface(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.setBorderVisible(True)
-        self.table.setBorderRadius(8)
+        self.table.setBorderRadius(10)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
 
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(1, 88)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(2, 78)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(3, 98)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(4, 185)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(4, 168)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(5, 154)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(6, 174)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(7, 152)
+        self.table.setColumnWidth(7, 144)
         root.addWidget(self.table, 1)
 
         self.pagination = PaginationBar(page_size=15, parent=self)
@@ -171,8 +178,11 @@ class MeetingsInterface(QWidget):
 
         def _ok(res: tuple[dict[str, Any], list[dict[str, Any]]]) -> None:
             dash, meetings = res
-            self.ledger.set_metric("meetings", dash.get("meetings", 0))
-            self.ledger.set_metric("minutes", dash.get("minutes", 0))
+            total_m = int(dash.get("meetings", 0) or 0)
+            total_min = int(dash.get("minutes", 0) or 0)
+            cov = int(round((total_min / total_m) * 100)) if total_m > 0 else 0
+            self.ledger.set_metric("meetings", total_m, sub="多场景统一管理")
+            self.ledger.set_metric("minutes", total_min, sub=f"纪要覆盖率 {cov}%")
             self.ledger.set_metric(
                 "pending",
                 dash.get("pending_action_items", 0),
@@ -219,15 +229,18 @@ class MeetingsInterface(QWidget):
 
     def _render_page(self) -> None:
         rows = self.pagination.slice_items(self._filtered)
+        # Reset to 0 rows first so Qt cleanly destroys previous cellWidgets (prevents ghost badges on theme switch)
+        self.table.setRowCount(0)
         self.table.setRowCount(len(rows))
         for idx, m in enumerate(rows):
-            self.table.setRowHeight(idx, 46)
+            self.table.setRowHeight(idx, 48)
             mid = int(m["id"])
 
             title_item = QTableWidgetItem(str(m.get("title") or ""))
             title_item.setData(Qt.ItemDataRole.UserRole, mid)
-            if m.get("host_name"):
-                title_item.setToolTip(f"主持人：{m['host_name']}")
+            title_item.setToolTip(
+                str(m.get("title") or "") + (f"\n主持人：{m['host_name']}" if m.get("host_name") else "")
+            )
             self.table.setItem(idx, 0, title_item)
 
             scene = str(m.get("scene_type") or "meeting")
@@ -239,9 +252,11 @@ class MeetingsInterface(QWidget):
             tone = {"completed": "success", "in_progress": "accent", "archived": "neutral"}.get(st, "warning")
             self.table.setCellWidget(idx, 2, self._wrap_cell(make_tag(MEETING_STATUS_LABELS.get(st, st), tone)))
 
-            src_l = LANG_LABELS.get(str(m.get("language") or "zh"), str(m.get("language") or "zh")).split(" ")[0]
-            tgt_l = LANG_LABELS.get(str(m.get("target_language") or "en"), str(m.get("target_language") or "en")).split(" ")[0]
-            self.table.setItem(idx, 3, QTableWidgetItem(f"{src_l} → {tgt_l}"))
+            src_code = str(m.get("language") or "zh").upper()
+            tgt_code = str(m.get("target_language") or "en").upper()
+            lang_item = QTableWidgetItem(f"{src_code} → {tgt_code}")
+            lang_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(idx, 3, lang_item)
 
             org_room = " / ".join(x for x in [m.get("organization_name"), m.get("room_name")] if x) or "未指定"
             self.table.setItem(idx, 4, QTableWidgetItem(org_room))
@@ -257,8 +272,9 @@ class MeetingsInterface(QWidget):
 
             # Action buttons cell
             act = QWidget(self.table)
+            act.setObjectName("TableCellWrap")
             act_lay = QHBoxLayout(act)
-            act_lay.setContentsMargins(4, 2, 4, 2)
+            act_lay.setContentsMargins(6, 4, 6, 4)
             act_lay.setSpacing(4)
             open_btn = PushButton("进入", act)
             open_btn.setFixedHeight(28)
@@ -274,9 +290,14 @@ class MeetingsInterface(QWidget):
             act_lay.addWidget(del_btn)
             self.table.setCellWidget(idx, 7, act)
 
+    def reapply_theme(self) -> None:
+        if self._filtered:
+            self._render_page()
+
     @staticmethod
     def _wrap_cell(widget: QWidget) -> QWidget:
         box = QWidget()
+        box.setObjectName("TableCellWrap")
         lay = QHBoxLayout(box)
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
