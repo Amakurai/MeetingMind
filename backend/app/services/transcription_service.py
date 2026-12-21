@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import io
 import json
@@ -10,20 +9,19 @@ import logging
 import math
 import re
 import struct
-import uuid
 import wave
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-import httpx
 from fastapi import WebSocket
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 import app.core.config as app_config
 from app.core.config import get_runtime_settings, utc_now
+from app.services.asr_service import recognition_target, recognize
 from app.models.entities import (
     GlossaryTerm,
     Meeting,
@@ -473,71 +471,8 @@ def inspect_audio_bytes(data: bytes, ext: str) -> AudioMetadata:
 
 
 # ---------------------------------------------------------------------------
-# Rich Multi-Scene Local ASR & Realtime Simulation Corpora (ZH + EN)
-# Covers: meeting / classroom / interview / review (tech architecture review)
+# Example dialogue is reserved for explicit simulations, never for uploaded audio.
 # ---------------------------------------------------------------------------
-_SCENE_SCRIPTS_ZH: dict[str, list[str]] = {
-    "meeting": [
-        "嗯，大家好，今天我们围绕「{title}」同步一下当前研发进展，重点对齐给客户做皮欧西验证前的核心里程碑和风险点。",
-        "那个，语音转写模块这边，威斯珀和本地能量切分VAD都已经联调通过，韦伯索克特实时字幕推流和WAV时长解析都比较稳定。",
-        "知识库和海布瑞德拉格这边进展顺利，我们用BM二五加TF-IDF双路检索覆盖了五类会议知识，决定本周把术语纠偏接入纪要Agent流水线。",
-        "后端法斯特API和西口莱特的核心表已经定稿，文生SQL工具加了只读SELECT白名单校验。不过有个风险点，多人并发写入和离线降级需要再压测一遍。",
-        "前端这边已经接好爱思爱思E流式问答和版本对比。我负责在周五之前完成全工作台交互验证并提交验收报告，请大家同步确认各自的待办事项。",
-        "好，我们正式定稿结论：第一，离线降级引擎列为上线必过项；第二，周四前完成全链路回归测试与客户演示数据准备。",
-    ],
-    "classroom": [
-        "同学们好，今天「{title}」这节课我们重点拆解大模型推理优化与海布瑞德拉格系统工程的核心原理。",
-        "首先看自回归解码阶段的显存瓶颈，嗯，为了避免重复计算历史注意力矩阵，系统通常会维护凯维缓存来加速生成。",
-        "第二个重点是弗莱什注意力算法，它通过分块计算大幅降低 GPU 显存带宽读写开销，在长上下文课堂与会议场景中效果显著。",
-        "那个，助教同学可以补充一下检索部分：在工程落地时，结合BM二五稀疏检索与向量相似度可以明显抑制大模型幻觉。",
-        "在多模态医疗影像与跨语种科研课堂中，实时同传还需要配合专业术语表与时间戳对齐，保证中英文概念准确映射。",
-        "最后布置一下课后实验待办：请大家负责在周五 23:59 前提交不同切片长度对召回率影响的评测报告，注意记录延迟与显存风险点。",
-    ],
-    "interview": [
-        "您好，感谢参与「{title}」访谈交流，今天我们围绕核心业务痛点、技术方案匹配度以及后续落地计划深入聊聊。",
-        "嗯，我们团队每周有大量跨部门与中英双语会议，人工整理纪要耗时太长，而且金融与AI术语经常被通用工具误识，比如把米廷曼德或皮欧西听错。",
-        "在安全合规和工程架构方面我们有一个关键风险关注点：会议音频和纪要必须支持基于西口莱特的私有化本地落库，确保敏感信息不外流。",
-        "明白，我们也评估过团队的并发能力与落地周期，决定下周启动为期两周的私有化皮欧西试点，并同步验证术语纠偏和待办闭环。",
-        "好的，我这边负责在周三前提供内网测试清单、术语样本与评估维度，贵司请在周五前安排第一轮试用反馈与跟进同步。",
-    ],
-    "review": [
-        "各位架构师好，今天「{title}」技术评审聚焦高并发分布式网关、限流熔断与后端微服务稳定性设计。",
-        "嗯，目前主链路采用法斯特API加异步事件驱动模型，内部服务通信通过 gRPC 承载，核心元数据依然保留西口莱特与主库双写校验。",
-        "压测暴露出一个明显风险点：峰值 QPS 超过两万时，下游检索服务与韦伯索克特广播通道出现尾延迟抖动，需要引入令牌桶限流与熔断降级。",
-        "我们经过方案权衡正式决定：第一，在网关层统一增加分布式限流与熔断阈值告警；第二，对海布瑞德拉格热点查询增加只读缓存并保证 SLA 达标。",
-        "待办分工方面，后端负责人周四前完成压测脚本与熔断回归验证，架构组周五前输出终版 RFC 评审纪要并归档至知识库。",
-    ],
-}
-
-_SCENE_SCRIPTS_EN: dict[str, list[str]] = {
-    "meeting": [
-        "Hello everyone, let us kick off '{title}' and align on the key milestones and risks before our upcoming POC validation.",
-        "On the speech pipeline, both whisper and local energy VAD are integrated, keeping websocket live caption latency well within our SLA.",
-        "For the knowledge base, hybrid rag with bm25 and TF-IDF now indexes all five knowledge sources, and we decided to wire terminology correction into step two.",
-        "The fast api backend and sqlite schema are finalized with a strict read-only text to sql sandbox. One risk is overlapping speaker diarization accuracy.",
-        "Action item: I will finish the end-to-end regression suite and submit the verification report by Friday afternoon.",
-    ],
-    "classroom": [
-        "Welcome to '{title}'. Today we examine multimodal foundation models, LLM inference bottlenecks, and enterprise hybrid rag system design.",
-        "During autoregressive decoding, kv cache prevents redundant attention recomputation but becomes memory-bandwidth bound at long context lengths.",
-        "Next, flash attention tiles matrix operations in SRAM to cut HBM traffic while keeping exact attention outputs for medical imaging and long lectures.",
-        "In cross-border clinical seminars, pairing domain glossaries with real-time bilingual translation greatly reduces terminology drift.",
-        "For homework, each student is responsible for benchmarking bm25 plus vector retrieval chunk sizes and submitting the report before Friday.",
-    ],
-    "interview": [
-        "Thank you for joining '{title}'. Could you walk us through your experience with large-scale AI workflows and bilingual meeting analytics?",
-        "Manual note-taking takes over three hours per call, and generic ASR often mangles domain terms like meeting mind and poc.",
-        "Compliance and reliability remain critical risks: all audio files and minutes must stay in a private local sqlite deployment with strict audit trails.",
-        "We decided to launch a two-week private POC next week; our team will prepare the custom glossary, evaluation rubric, and deployment checklist by Wednesday.",
-    ],
-    "review": [
-        "Welcome to the '{title}' architecture design review. Today we assess gateway throughput, circuit breaking, and observability targets.",
-        "The control plane runs on fast api with websocket streaming and gRPC upstreams, while local metadata uses sqlite WAL mode for zero-config deployments.",
-        "Load testing revealed a latency risk under burst traffic: tail p99 rises when hybrid rag queries and realtime SSE streams compete for workers.",
-        "Decision: we will introduce adaptive token-bucket rate limiting, isolate streaming pools, and publish the updated SLA stress report by Thursday.",
-    ],
-}
-
 _SIMULATE_SCRIPTS_ZH: dict[str, list[tuple[str, str]]] = {
     "meeting": [
         ("主持人", "嗯，我们现在切入实时同传演示环节，先核对一下米廷曼德语音转写与知识库联调进度。"),
@@ -684,16 +619,17 @@ class TranscriptConnectionManager:
         return sent
 
     async def broadcast_segments(
-        self, meeting_id: int, segments: list[TranscriptSegmentRead]
+        self, meeting_id: int, segments: list[TranscriptSegmentRead], replaced_existing: bool = False
     ) -> int:
-        """Broadcast newly persisted transcript segments to subscribed clients."""
+        """Tell other clients to discard old rows only once, on a successful replacement."""
         total = 0
-        for seg in segments:
+        for index, seg in enumerate(segments):
             total += await self.broadcast_json(
                 meeting_id,
                 {
                     "type": "transcript",
                     "meeting_id": meeting_id,
+                    "replace_existing": replaced_existing and index == 0,
                     "segment": seg.model_dump(mode="json"),
                 },
             )
@@ -853,20 +789,19 @@ def cleanup_uploaded_audio_file(stored_path: Optional[str]) -> bool:
     """
     if not stored_path:
         return False
-    resolved = resolve_audio_file_path(stored_path)
-    if resolved is None or not resolved.is_file():
-        return False
-    name = resolved.name
-    if name.startswith("demo_") or not name.startswith("meeting_"):
-        return False
     try:
-        uploads_root = get_uploads_dir().resolve()
-        resolved_real = resolved.resolve()
-        if not resolved_real.is_relative_to(uploads_root):
+        # Playback may locate a relocated recording by name. Deletion must never
+        # guess that another file with the same name belongs to this meeting.
+        path = Path(stored_path)
+        if not path.is_absolute():
+            path = get_uploads_dir() / path if path.parent == Path(".") else app_config.BACKEND_DIR / path
+        if (not path.name.startswith("meeting_")
+                or path.parent.resolve() != get_uploads_dir().resolve()
+                or path.is_symlink() or not path.is_file()):
             return False
-        resolved_real.unlink()
+        path.unlink()
         return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -960,220 +895,7 @@ def _safe_auto_translate_text(
                 out = re.sub(re.escape(k), v, out, flags=re.IGNORECASE)
 
     out = re.sub(r"\s{2,}", " ", out).strip()
-    if out == clean:
-        prefix = "[EN] " if to_en else "[中文] "
-        return f"{prefix}{out}"
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Multi-Tier ASR Engines
-# ---------------------------------------------------------------------------
-def _try_openai_whisper_asr(
-    audio_bytes: bytes,
-    filename: str,
-    ext: str,
-    language: str,
-    speakers: list[str],
-    runtime_settings: dict[str, str],
-) -> Optional[tuple[str, list[dict[str, Any]]]]:
-    """Tier 1: Call OpenAI-compatible /audio/transcriptions (verbose_json) if explicitly configured."""
-    asr_mode = (runtime_settings.get("asr_mode") or "local").strip().lower()
-    api_key = (runtime_settings.get("asr_api_key") or "").strip()
-    if asr_mode not in {"openai", "whisper", "whisper_api", "api", "external"}:
-        return None
-    if not api_key:
-        api_key = (runtime_settings.get("llm_api_key") or "").strip()
-    if not api_key:
-        return None
-
-    base_url = (
-        runtime_settings.get("asr_base_url")
-        or runtime_settings.get("llm_base_url")
-        or "https://api.openai.com/v1"
-    ).rstrip("/")
-    model = (runtime_settings.get("asr_model") or "whisper-1").strip()
-    url = f"{base_url}/audio/transcriptions"
-    media_type = AUDIO_MEDIA_TYPES.get(ext, "application/octet-stream")
-
-    try:
-        with httpx.Client(timeout=60.0) as client:
-            resp = client.post(
-                url,
-                headers={"Authorization": f"Bearer {api_key}"},
-                files={"file": (filename, audio_bytes, media_type)},
-                data={
-                    "model": model,
-                    "response_format": "verbose_json",
-                    "language": language,
-                },
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-    except Exception as exc:
-        logger.warning("OpenAI Whisper API unavailable (%s); falling back to local ASR.", exc)
-        return None
-
-    raw_segments = payload.get("segments") or []
-    results: list[dict[str, Any]] = []
-    if raw_segments:
-        for idx, seg in enumerate(raw_segments):
-            txt = str(seg.get("text") or "").strip()
-            if not txt:
-                continue
-            start_t = round(float(seg.get("start", 0.0)), 2)
-            end_t = round(max(start_t + 0.5, float(seg.get("end", start_t + 2.0))), 2)
-            avg_logprob = seg.get("avg_logprob")
-            conf = 0.95
-            if isinstance(avg_logprob, (int, float)):
-                conf = round(max(0.5, min(0.99, math.exp(float(avg_logprob)))), 3)
-            results.append(
-                {
-                    "speaker_name": speakers[idx % len(speakers)],
-                    "start_time": start_t,
-                    "end_time": end_t,
-                    "text": txt,
-                    "language": payload.get("language") or language,
-                    "confidence": conf,
-                    "source": "whisper",
-                }
-            )
-    elif payload.get("text"):
-        txt = str(payload["text"]).strip()
-        dur = float(payload.get("duration") or _estimate_utterance_duration(txt, language))
-        results.append(
-            {
-                "speaker_name": speakers[0],
-                "start_time": 0.0,
-                "end_time": round(max(0.5, dur), 2),
-                "text": txt,
-                "language": payload.get("language") or language,
-                "confidence": 0.95,
-                "source": "whisper",
-            }
-        )
-
-    if not results:
-        return None
-    return "openai_whisper", results
-
-
-def _try_faster_whisper_asr(
-    audio_path: Path,
-    language: str,
-    speakers: list[str],
-    runtime_settings: dict[str, str],
-) -> Optional[tuple[str, list[dict[str, Any]]]]:
-    """Tier 2: Optional local faster-whisper engine when explicitly enabled and installed."""
-    asr_mode = (runtime_settings.get("asr_mode") or "local").strip().lower()
-    if asr_mode not in {"faster_whisper", "faster-whisper", "local_whisper"}:
-        return None
-
-    try:
-        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-    except Exception:
-        logger.info("faster-whisper not installed; falling back to local energy VAD ASR.")
-        return None
-
-    model_name = (runtime_settings.get("asr_model") or "tiny").strip()
-    if model_name == "whisper-1":
-        model_name = "tiny"
-
-    try:
-        model = WhisperModel(model_name, device="cpu", compute_type="int8")
-        segments_iter, info = model.transcribe(
-            str(audio_path), language=language or None, vad_filter=True
-        )
-        results: list[dict[str, Any]] = []
-        for idx, seg in enumerate(segments_iter):
-            txt = (seg.text or "").strip()
-            if not txt:
-                continue
-            conf = 0.94
-            if getattr(seg, "avg_logprob", None) is not None:
-                conf = round(max(0.5, min(0.99, math.exp(float(seg.avg_logprob)))), 3)
-            results.append(
-                {
-                    "speaker_name": speakers[idx % len(speakers)],
-                    "start_time": round(float(seg.start), 2),
-                    "end_time": round(max(float(seg.start) + 0.3, float(seg.end)), 2),
-                    "text": txt,
-                    "language": getattr(info, "language", None) or language,
-                    "confidence": conf,
-                    "source": "whisper",
-                }
-            )
-        if results:
-            return "faster_whisper", results
-    except Exception as exc:
-        logger.warning("faster-whisper execution failed (%s); falling back to local ASR.", exc)
-    return None
-
-
-def _build_local_deterministic_asr(
-    audio_bytes: bytes,
-    metadata: AudioMetadata,
-    meeting: Meeting,
-    language: str,
-    speakers: list[str],
-) -> tuple[str, list[dict[str, Any]]]:
-    """Tier 3 (Default): Deterministic, scene-adaptive local ASR aligned to real audio duration & WAV VAD."""
-    scene = _resolve_scene_key(meeting)
-    is_en = (language or "zh").strip().lower().startswith("en")
-    script_bank = _SCENE_SCRIPTS_EN if is_en else _SCENE_SCRIPTS_ZH
-    templates = script_bank.get(scene, script_bank["meeting"])
-
-    intervals: list[tuple[float, float]] = list(metadata.energy_segments)
-    engine_name = "local_energy_vad" if intervals else "local_deterministic"
-
-    if not intervals:
-        total_dur = max(1.0, float(metadata.duration_sec or 6.0))
-        if total_dur < 3.0:
-            target_count = 2 if total_dur >= 1.5 else 1
-        elif total_dur < 10.0:
-            target_count = 3
-        elif total_dur < 30.0:
-            target_count = 4
-        else:
-            target_count = min(len(templates), max(4, int(round(total_dur / 18.0))))
-
-        slice_len = total_dur / target_count
-        gap = min(0.2, slice_len * 0.1)
-        for i in range(target_count):
-            start_t = round(i * slice_len, 2)
-            end_t = round(min(total_dur, (i + 1) * slice_len - (gap if i < target_count - 1 else 0.0)), 2)
-            if end_t <= start_t:
-                end_t = round(min(total_dur, start_t + 0.5), 2)
-            intervals.append((start_t, end_t))
-
-    digest = hashlib.sha256(audio_bytes[:4096] + str(meeting.id).encode("utf-8")).digest()
-    results: list[dict[str, Any]] = []
-    for idx, (start_t, end_t) in enumerate(intervals):
-        tpl = templates[idx % len(templates)]
-        text = tpl.format(title=meeting.title)
-        if idx >= len(templates):
-            suffix = (
-                f" (Follow-up detail #{idx - len(templates) + 1})"
-                if is_en
-                else f"（补充讨论要点 #{idx - len(templates) + 1}）"
-            )
-            text = f"{text}{suffix}"
-        speaker = speakers[idx % len(speakers)]
-        conf_offset = digest[idx % len(digest)] % 8
-        confidence = round(0.91 + conf_offset * 0.01, 2)
-        results.append(
-            {
-                "speaker_name": speaker,
-                "start_time": round(max(0.0, start_t), 2),
-                "end_time": round(max(start_t + 0.1, end_t), 2),
-                "text": text,
-                "language": language,
-                "confidence": confidence,
-                "source": "local_asr",
-            }
-        )
-
-    return engine_name, results
+    return "[词表参考] " + out if out != clean else "[未翻译，保留原文] " + clean
 
 
 # ---------------------------------------------------------------------------
@@ -1292,142 +1014,106 @@ def parse_dialogue_text(
 # ---------------------------------------------------------------------------
 # Service Functions Called by Routers
 # ---------------------------------------------------------------------------
+class AudioConflict(Exception):
+    """The requested upload would replace another recording or a newer edit."""
+
+
 def transcribe_uploaded_audio(
     db: Session,
     meeting: Meeting,
     filename: str,
-    audio_bytes: Optional[bytes] = None,
+    saved_audio_path: Path,
     content_type: Optional[str] = None,
     language: Optional[str] = None,
     speaker_hints: Optional[str] = None,
     replace_existing: bool = False,
-    saved_audio_path: Optional[Path] = None,
+    replace_audio: bool = False,
+    retry: bool = False,
+    expected_asr_target: str | None = None,
 ) -> dict[str, Any]:
-    """Persist uploaded audio (or use streamed file), inspect real duration/VAD, run multi-tier ASR, and store segments."""
+    """Inspect a staged file or retry the current recording without duplicating it."""
     ext = normalize_audio_extension(filename, content_type)
     if ext not in ALLOWED_AUDIO_EXTENSIONS:
-        raise ValueError(
-            f"不支持的音频格式 '{ext}'，支持格式：{', '.join(sorted(ALLOWED_AUDIO_EXTENSIONS))}"
-        )
+        raise ValueError("不支持的音频格式")
+    audio_path = saved_audio_path.resolve()
+    if not audio_path.is_file() or not audio_path.stat().st_size:
+        raise ValueError("录音文件为空或已移动")
 
-    uploads_dir = get_uploads_dir()
-    uploads_dir.mkdir(parents=True, exist_ok=True)
+    meeting_id, previous, version = meeting.id, meeting.audio_file_path, meeting.updated_at
+    if previous and not retry and not replace_audio:
+        raise AudioConflict("会议已有录音，请先确认是否替换，或新建会议保存这段录音。")
+    lang = (language or meeting.language or "zh").strip()
+    runtime = get_runtime_settings(db)
+    if expected_asr_target is not None and recognition_target(runtime) != expected_asr_target:
+        raise AudioConflict("语音识别模式或地址已变化。未发送录音，请核对更新后的设置再重试。")
+    metadata = inspect_audio_file(audio_path, ext)
+    result = recognize(audio_path, AUDIO_MEDIA_TYPES[ext], lang, metadata.duration_sec, runtime)
+    if previous and not retry and result.status in {"unavailable", "no_speech"}:
+        raise AudioConflict(f"{result.detail} 原录音和文字稿已保留，新录音未替换。")
 
-    if saved_audio_path is not None:
-        audio_path = saved_audio_path
-        if not audio_path.is_file() or audio_path.stat().st_size == 0:
-            raise ValueError("上传的音频文件为空")
-        safe_name = audio_path.name
-        metadata = inspect_audio_file(audio_path, ext)
-        with audio_path.open("rb") as fh:
-            digest_sample = fh.read(4096)
-    else:
-        if not audio_bytes:
-            raise ValueError("上传的音频文件为空")
-        safe_name = f"meeting_{meeting.id}_{uuid.uuid4().hex[:12]}{ext}"
-        audio_path = uploads_dir / safe_name
-        audio_path.write_bytes(audio_bytes)
-        metadata = inspect_audio_bytes(audio_bytes, ext)
-        digest_sample = audio_bytes[:4096]
+    audio_file_path = previous if retry else audio_path.as_posix()
+    duration = round(result.duration or metadata.duration_sec, 3)
+    created: list[TranscriptSegment] = []
+    replaced = bool(replace_existing and result.segments)
+    if not retry or result.segments:
+        # Recognition can be slow. Reserve the write only after it finishes.
+        # An intervening upload/edit must win over this stale response.
+        updated = db.query(Meeting).filter(
+            Meeting.id == meeting_id,
+            Meeting.updated_at == version,
+            Meeting.audio_file_path == previous,
+        ).update({
+            Meeting.audio_file_path: audio_file_path,
+            Meeting.audio_duration_sec: duration,
+            Meeting.updated_at: utc_now(),
+        }, synchronize_session="fetch")
+        if not updated:
+            db.rollback()
+            raise AudioConflict("处理期间会议内容已更改，请刷新后重试。原有内容未被覆盖。")
+        if result.segments:
+            existing = db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting_id)
+            if replaced:
+                existing.delete(synchronize_session=False)
+                first = 1
+            else:
+                first = int(existing.with_entities(func.max(TranscriptSegment.seq_no)).scalar() or 0) + 1
 
-    eff_language = (language or meeting.language or "zh").strip()
-    speakers = _get_meeting_speakers(meeting, speaker_hints)
-    runtime_settings = get_runtime_settings(db)
+            # Whisper does not identify speakers. Only a single explicitly
+            # supplied speaker is an attribution, never cycle participants.
+            hints = _split_csv_hints(speaker_hints)
+            speaker = hints[0] if len(hints) == 1 else "未标注"
+            participant_id = resolve_participant_id(db, meeting, speaker) if len(hints) == 1 else None
+            created = [
+                TranscriptSegment(
+                    meeting_id=meeting_id, seq_no=first + index, speaker_name=speaker,
+                    participant_id=participant_id, source="whisper", **segment,
+                )
+                for index, segment in enumerate(result.segments)
+            ]
+            db.add_all(created)
+            db.flush()
 
-    asr_mode = (runtime_settings.get("asr_mode") or "local").strip().lower()
-    whisper_bytes: Optional[bytes] = audio_bytes
-    if whisper_bytes is None and asr_mode in {"openai", "whisper", "whisper_api", "api", "external"}:
-        whisper_bytes = audio_path.read_bytes()
-
-    asr_result = (
-        _try_openai_whisper_asr(
-            audio_bytes=whisper_bytes,
-            filename=safe_name,
-            ext=ext,
-            language=eff_language,
-            speakers=speakers,
-            runtime_settings=runtime_settings,
-        )
-        if whisper_bytes is not None
-        else None
-    )
-    if asr_result is None:
-        asr_result = _try_faster_whisper_asr(
-            audio_path=audio_path,
-            language=eff_language,
-            speakers=speakers,
-            runtime_settings=runtime_settings,
-        )
-    if asr_result is None:
-        asr_result = _build_local_deterministic_asr(
-            audio_bytes=digest_sample,
-            metadata=metadata,
-            meeting=meeting,
-            language=eff_language,
-            speakers=speakers,
-        )
-
-    engine_name, generated = asr_result
-
-    previous_audio_path = meeting.audio_file_path
-    new_audio_path_str = audio_path.resolve().as_posix()
-    meeting.audio_file_path = new_audio_path_str
-    meeting.audio_duration_sec = round(float(metadata.duration_sec), 3)
-    meeting.updated_at = utc_now()
-
-    if replace_existing:
-        db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting.id).delete(
-            synchronize_session=False
-        )
-        db.flush()
-        next_seq = 1
-    else:
-        max_seq = (
-            db.query(func.max(TranscriptSegment.seq_no))
-            .filter(TranscriptSegment.meeting_id == meeting.id)
-            .scalar()
-        )
-        next_seq = int(max_seq or 0) + 1
-
-    lookup = _build_participant_lookup(db, meeting)
-    created_rows: list[TranscriptSegment] = []
-    for idx, item in enumerate(generated):
-        sp_name = str(item["speaker_name"])
-        seg = TranscriptSegment(
-            meeting_id=meeting.id,
-            seq_no=next_seq + idx,
-            speaker_name=sp_name,
-            participant_id=resolve_participant_id(db, meeting, sp_name, lookup=lookup),
-            start_time=float(item["start_time"]),
-            end_time=float(item["end_time"]),
-            text=str(item["text"]),
-            language=str(item.get("language") or eff_language),
-            confidence=float(item.get("confidence", 0.95)),
-            source=str(item.get("source") or "local_asr"),
-        )
-        db.add(seg)
-        created_rows.append(seg)
-
-    db.commit()
-    for seg in created_rows:
-        db.refresh(seg)
-
-    if previous_audio_path and previous_audio_path != new_audio_path_str:
-        cleanup_uploaded_audio_file(previous_audio_path)
-
-    segment_reads = [TranscriptSegmentRead.model_validate(seg) for seg in created_rows]
-    return {
-        "meeting_id": meeting.id,
-        "audio_file_path": meeting.audio_file_path,
-        "audio_duration_sec": meeting.audio_duration_sec,
+    # Validate while rollback and removal of the staged file are still safe.
+    segments = [TranscriptSegmentRead.model_validate(seg) for seg in created]
+    response = {
+        "meeting_id": meeting_id,
+        "audio_file_path": audio_file_path,
+        "audio_duration_sec": duration,
         "sample_rate": metadata.sample_rate,
         "channels": metadata.channels,
         "format": metadata.format,
-        "engine": engine_name,
-        "segment_count": len(segment_reads),
-        "segments": segment_reads,
-        "message": f"已完成音频解析（时长 {meeting.audio_duration_sec:.2f}s）并生成 {len(segment_reads)} 条带时间戳转写片段",
+        "engine": result.engine,
+        "status": result.status,
+        "energy_segment_count": len(metadata.energy_segments),
+        "segment_count": len(segments),
+        "segments": segments,
+        "replaced_existing": replaced,
+        "message": ("已保留当前录音。" if retry else "录音已保存。") + result.detail,
     }
+    db.commit()
+    if not retry and previous and previous != audio_file_path:
+        cleanup_uploaded_audio_file(previous)
+    return response
 
 
 def append_realtime_segments(
@@ -1499,15 +1185,14 @@ def append_realtime_segments(
         db.add(seg)
         created.append(seg)
 
-    if meeting.audio_duration_sec < cursor_time:
+    if not meeting.audio_file_path and meeting.audio_duration_sec < cursor_time:
         meeting.audio_duration_sec = round(cursor_time, 2)
     meeting.updated_at = utc_now()
 
+    db.flush()
+    segments = [TranscriptSegmentRead.model_validate(seg) for seg in created]
     db.commit()
-    for seg in created:
-        db.refresh(seg)
-
-    return [TranscriptSegmentRead.model_validate(seg) for seg in created]
+    return segments
 
 
 def import_dialogue_text(
@@ -1744,6 +1429,7 @@ def update_transcript_segment(
     for field_name, value in updates.items():
         setattr(segment, field_name, value)
 
+    meeting.updated_at = utc_now()
     db.commit()
     db.refresh(segment)
     return TranscriptSegmentRead.model_validate(segment)

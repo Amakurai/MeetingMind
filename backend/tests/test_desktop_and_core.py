@@ -292,7 +292,7 @@ def test_orphan_audio_cleanup_on_replace_and_delete_preserves_demo_wav(
     r2 = seeded_client.post(
         f"/api/meetings/{mid}/transcripts/upload-audio",
         files={"file": ("second.wav", sample_wav_bytes, "audio/wav")},
-        data={"replace_existing": "true"},
+        data={"replace_audio": "true", "replace_existing": "true"},
     )
     assert r2.status_code == 200
     second_path = Path(r2.json()["audio_file_path"])

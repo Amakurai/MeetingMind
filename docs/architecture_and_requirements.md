@@ -14,7 +14,7 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
 ### 1.2 核心功能需求（FR）
 1. **FR-1 语音转写与实时同传（ASR & Realtime）**
    - 支持音频文件上传（WAV/MP3/M4A/OGG/WEBM/FLAC），纯标准库真实解析 WAV 时长与能量分段（无 ffmpeg 依赖崩溃风险）。
-   - 支持多级 ASR 引擎：OpenAI Whisper API -> 可选本地 faster-whisper -> 本地确定性/场景自适应转写引擎。
+   - 录音使用配置的本地 faster-whisper 或云端识别服务。未安装模型时只保存录音及分段信息，模拟发言由用户单独启动。
    - 支持实时文本/语音片段推流（REST + WebSocket `/ws/meetings/{id}/transcript`）、一键模拟同传流、人工校对编辑、音频回放及 SRT/TXT/JSON 字幕导出。
 2. **FR-2 统一会议知识库与混合 RAG 检索（Knowledge & Hybrid RAG）**
    - 统一覆盖五大知识源：**项目资料**、**历史纪要**、**专业术语表**、**参会人档案**、**会议模板**。
@@ -31,7 +31,7 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
    - 仪表盘统计总览，以及组织、会议室、参会人、会议、纪要审核、待办管理、动态系统配置（LLM/ASR）7 大模块完整 CRUD。
 
 ### 1.3 非功能需求（NFR）
-- **离线确定性降级**：无外网或未配置 LLM/Whisper API Key 时，全链路（转写、混合 RAG、纪要生成、翻译、SQL 问答、SSE 流式回答、邮件草稿）100% 可用且零报错。
+- **离线能力**。带模型构建可使用 Whisper small 和 OPUS-MT 中英互译。无模型构建保留文字稿导入、规则提取与本地检索。词表参考与模型译文在界面中区分，详见[离线工作流](offline-workflow.md)。
 - **数据安全与防注入**：SQL Agent 强制只读 `SELECT` 白名单与 AST/正则防注入校验，严禁任何写操作、`PRAGMA`、`ATTACH` 或多语句拼接。
 - **跨平台轻量部署**：后端兼容 Python 3.11+（含 Python 3.14 Windows），核心依赖纯 Python 或官方预编译轮子，避免强制编译 C 扩展。
 
@@ -218,7 +218,8 @@ erDiagram
 ### 5.2 语音转写与实时字幕 (`routers/transcription.py`)
 | 方法与路径 | 说明 |
 | --- | --- |
-| `POST /api/meetings/{id}/transcripts/upload-audio` | 上传音频并解析时长/能量分段转写 |
+| `POST /api/meetings/{id}/transcripts/upload-audio` | 上传、保存并按所选模式识别录音。替换录音与覆盖旧稿分别确认 |
+| `POST /api/meetings/{id}/transcripts/retranscribe` | 使用现有附件重新识别，可用 `replace_existing=true` 在成功后覆盖旧稿 |
 | `POST /api/meetings/{id}/transcripts/realtime` | 实时文本片段写入、可选 `auto_translate` 与 WebSocket 广播 |
 | `POST /api/meetings/{id}/transcripts/simulate-stream` | 场景化模拟同传流演示（支持中英文场景） |
 | `POST /api/meetings/{id}/transcripts/import-text` | 批量对话文本解析导入（兼容 `[00:15] 说话人：内容` 与多行格式） |
@@ -285,7 +286,9 @@ erDiagram
 │   │   ├── seed/seed_data.py              # 幂等升级演示数据（5组织/6会议室/12人/6模板/34术语/10文档/6场会议/3WAV）
 │   │   ├── prompts/templates.py           # 9 大场景结构化提示词库
 │   │   ├── services/
-│   │   │   ├── transcription_service.py   # 录音解析、VAD切分、统计/文本导入与多级ASR引擎
+│   │   │   ├── transcription_service.py   # 录音保存、重试、分段、统计与文本导入
+│   │   │   ├── asr_service.py             # 本地与云端识别适配
+│   │   │   ├── offline_translation.py     # 本地 OPUS-MT 中英互译与结构保留
 │   │   │   ├── rag_service.py             # 中英文混合分词、切片、术语挖掘与 BM25+TF-IDF 混合检索
 │   │   │   ├── llm_service.py             # OpenAI兼容API + 离线确定性NLP双向翻译降级引擎
 │   │   │   └── agent_service.py           # 9大Agent工具编排、连通性检测、HTML报告导出与只读SQL沙箱

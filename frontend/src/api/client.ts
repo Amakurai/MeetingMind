@@ -2,6 +2,7 @@ import type {
   ActionItem,
   AdminAnalytics,
   AgentRunLog,
+  AudioUploadResult,
   DashboardStats,
   EmailDraft,
   GlossarySuggestResponse,
@@ -114,6 +115,24 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
   });
   const s = sp.toString();
   return s ? `?${s}` : '';
+}
+
+function readSettings(raw: SystemSettings): SystemSettings {
+  const mode = raw.asr_mode?.trim().toLowerCase() || 'local';
+  const asr_mode = ['openai', 'whisper', 'whisper_api', 'api', 'external'].includes(mode)
+    ? 'openai_whisper'
+    : ['faster-whisper', 'local_whisper'].includes(mode) ? 'faster_whisper' : mode;
+  // Missing keys mean "keep the stored value". Only an explicit empty string clears a key.
+  return {
+    llm_base_url: raw.llm_base_url,
+    llm_model: raw.llm_model,
+    has_llm_api_key: raw.has_llm_api_key,
+    asr_mode,
+    asr_base_url: raw.asr_base_url,
+    asr_model: raw.asr_model,
+    has_asr_api_key: raw.has_asr_api_key,
+    has_offline_model: raw.has_offline_model,
+  };
 }
 
 export const api = {
@@ -258,31 +277,13 @@ export const api = {
   },
 
   async getSettings(): Promise<SystemSettings> {
-    const raw = await request<Record<string, unknown>>('/admin/settings');
-    const settingsObj = (raw.settings as Record<string, string>) || (raw as Record<string, string>);
-    return {
-      llm_base_url: settingsObj.llm_base_url || '',
-      llm_api_key: settingsObj.llm_api_key || '',
-      llm_model: settingsObj.llm_model || 'gpt-4o-mini',
-      asr_mode: settingsObj.asr_mode || 'local',
-      embedding_api_key: settingsObj.embedding_api_key || '',
-      embedding_model: settingsObj.embedding_model || '',
-    };
+    return readSettings(await request<SystemSettings>('/admin/settings'));
   },
   async updateSettings(data: Partial<SystemSettings>): Promise<SystemSettings> {
-    const raw = await request<Record<string, unknown>>('/admin/settings', {
+    return readSettings(await request<SystemSettings>('/admin/settings', {
       method: 'PUT',
-      body: JSON.stringify(data),
-    });
-    const settingsObj = (raw.settings as Record<string, string>) || (raw as Record<string, string>);
-    return {
-      llm_base_url: settingsObj.llm_base_url || data.llm_base_url || '',
-      llm_api_key: settingsObj.llm_api_key || data.llm_api_key || '',
-      llm_model: settingsObj.llm_model || data.llm_model || 'gpt-4o-mini',
-      asr_mode: settingsObj.asr_mode || data.asr_mode || 'local',
-      embedding_api_key: settingsObj.embedding_api_key || '',
-      embedding_model: settingsObj.embedding_model || '',
-    };
+      body: JSON.stringify(data, (key, value) => key.startsWith('has_') ? undefined : value),
+    }));
   },
 
   // Transcription, Stats, Import & Audio
@@ -318,23 +319,28 @@ export const api = {
   async uploadAudio(
     meetingId: number,
     file: File,
-    opts?: { language?: string; speaker_hints?: string; replace_existing?: boolean }
-  ): Promise<{ segments: TranscriptSegment[]; audio_duration_sec?: number; engine?: string; message?: string }> {
+    opts?: { language?: string; replace_existing?: boolean; expected_audio?: string | null; expected_asr_target?: string }
+  ): Promise<AudioUploadResult> {
     const fd = new FormData();
     fd.append('file', file);
     if (opts?.language) fd.append('language', opts.language);
-    if (opts?.speaker_hints) fd.append('speaker_hints', opts.speaker_hints);
-    if (opts?.replace_existing !== undefined) fd.append('replace_existing', String(opts.replace_existing));
-    const raw = await request<Record<string, unknown>>(
-      `/meetings/${meetingId}/transcripts/upload-audio`,
-      { method: 'POST', body: fd }
-    );
-    return {
-      segments: unwrapList<TranscriptSegment>(raw),
-      audio_duration_sec: raw.audio_duration_sec as number | undefined,
-      engine: raw.engine as string | undefined,
-      message: raw.message as string | undefined,
-    };
+    if (opts?.replace_existing) fd.append('replace_existing', 'true');
+    if (opts?.expected_asr_target) fd.append('expected_asr_target', opts.expected_asr_target);
+    if (opts?.expected_audio) {
+      fd.append('replace_audio', 'true');
+      fd.append('expected_audio', opts.expected_audio);
+    }
+    return request(`/meetings/${meetingId}/transcripts/upload-audio`, { method: 'POST', body: fd });
+  },
+  async retranscribeAudio(
+    meetingId: number, replace: boolean, expectedAudio?: string | null, expectedTarget?: string,
+  ): Promise<AudioUploadResult> {
+    const fd = new FormData();
+    if (expectedAudio) fd.append('expected_audio', expectedAudio);
+    if (expectedTarget) fd.append('expected_asr_target', expectedTarget);
+    return request(`/meetings/${meetingId}/transcripts/retranscribe?replace_existing=${replace}`, {
+      method: 'POST', body: fd,
+    });
   },
   async pushRealtimeTranscript(
     meetingId: number,
@@ -538,7 +544,7 @@ export const api = {
 
   async generateMinutes(
     meetingId: number,
-    payload?: { template_id?: number | null; language?: string; custom_instructions?: string }
+    payload?: { template_id?: number | null; language?: string; custom_instructions?: string; expected_version?: number }
   ): Promise<{
     minutes: MinutesDocument;
     action_items?: ActionItem[];
@@ -584,6 +590,7 @@ export const api = {
     payload: {
       title?: string;
       summary?: string;
+      expected_version?: number;
       sections_json?: unknown;
       decisions_json?: unknown;
       risks_json?: unknown;
@@ -617,11 +624,12 @@ export const api = {
   async rollbackMinutesVersion(
     meetingId: number,
     versionNumber: number,
-    changeNote?: string
+    changeNote?: string,
+    expectedVersion?: number
   ): Promise<MinutesDocument> {
     return request(`/agent/meetings/${meetingId}/minutes/versions/${versionNumber}/rollback`, {
       method: 'POST',
-      body: JSON.stringify({ change_note: changeNote || `回滚至版本 v${versionNumber}` }),
+      body: JSON.stringify({ change_note: changeNote || `回滚至版本 v${versionNumber}`, expected_version: expectedVersion }),
     });
   },
 

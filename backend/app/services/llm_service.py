@@ -18,6 +18,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import get_runtime_settings, utc_now
+from app.services.offline_translation import translate_local
 from app.prompts.templates import (
     ACTION_ITEMS_PROMPT,
     DATABASE_SCHEMA_DESCRIPTION,
@@ -555,62 +556,181 @@ _EN_WEEKDAY_MAP = {
 
 
 def parse_due_date(text: str, reference: datetime | None = None) -> Optional[str]:
-    """Extract an explicit or relative due date expression and normalize to YYYY-MM-DD."""
-    ref = reference or utc_now()
-    # Explicit YYYY-MM-DD or YYYY/MM/DD
-    m = re.search(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})日?", text)
-    if m:
-        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-
-    # MM月DD日
-    m = re.search(r"(\d{1,2})月(\d{1,2})日", text)
-    if m:
-        month, day = int(m.group(1)), int(m.group(2))
-        if 1 <= month <= 12 and 1 <= day <= 31:
-            return f"{ref.year:04d}-{month:02d}-{day:02d}"
-
-    # 下周X / 本周X / 周X
-    m = re.search(r"(下周|本周|这周|周)([一二三四五六日天])", text)
-    if m:
-        prefix, wd_char = m.group(1), m.group(2)
-        target_wd = _WEEKDAY_MAP[wd_char]
-        cur_wd = ref.weekday()
-        if prefix == "下周":
-            delta = (7 - cur_wd) + target_wd
-        else:
-            delta = target_wd - cur_wd
-            if delta < 0:
-                delta += 7
-        return (ref + timedelta(days=delta)).strftime("%Y-%m-%d")
-
-    if "今天" in text or "今日" in text or re.search(r"\btoday\b", text, re.I):
-        return ref.strftime("%Y-%m-%d")
-    if "明天" in text or "明日" in text or re.search(r"\btomorrow\b", text, re.I):
-        return (ref + timedelta(days=1)).strftime("%Y-%m-%d")
-    if "后天" in text:
-        return (ref + timedelta(days=2)).strftime("%Y-%m-%d")
-    if "本周内" in text or "本周" in text or re.search(r"\bthis week\b", text, re.I):
-        delta = max(1, 4 - ref.weekday())
-        return (ref + timedelta(days=delta)).strftime("%Y-%m-%d")
-    if "下周" in text or re.search(r"\bnext week\b", text, re.I):
-        return (ref + timedelta(days=7)).strftime("%Y-%m-%d")
-    if "月底" in text or "本月底" in text:
-        next_month = (ref.replace(day=28) + timedelta(days=4)).replace(day=1)
-        return (next_month - timedelta(days=1)).strftime("%Y-%m-%d")
-
-    m_en = re.search(
-        r"\b(next\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    """Resolve a specified calendar day. Leave a vague week or an invalid date unset."""
+    ref = (reference or utc_now()).date()
+    explicit = re.search(
+        r"(?<!\d)(?:(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?|(\d{1,2})月(\d{1,2})[日号])(?!\d)",
         text,
-        re.IGNORECASE,
     )
-    if m_en:
-        is_next = bool(m_en.group(1))
-        target_wd = _EN_WEEKDAY_MAP[m_en.group(2).lower()]
-        cur_wd = ref.weekday()
-        delta = ((7 - cur_wd) + target_wd) if is_next else ((target_wd - cur_wd) % 7 or 7)
-        return (ref + timedelta(days=delta)).strftime("%Y-%m-%d")
+    if explicit:
+        year, month, day, month_only, day_only = explicit.groups()
+        try:
+            return ref.replace(
+                year=int(year or ref.year), month=int(month or month_only), day=int(day or day_only)
+            ).isoformat()
+        except ValueError:
+            return None
 
+    weekday = re.search(
+        r"(?<![上每下])([下本这]?)(?:周|个?星期|礼拜)([一二三四五六日天])|"
+        r"\b(?:(next|this|last|every)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+        text, re.I,
+    )
+    if weekday:
+        prefix, zh_day, modifier, en_day = weekday.groups()
+        modifier = (modifier or prefix or "").lower()
+        if modifier in {"last", "every"}:
+            return None
+        target = _WEEKDAY_MAP[zh_day] if zh_day else _EN_WEEKDAY_MAP[en_day.lower()]
+        delta = target - ref.weekday()
+        if modifier in {"下", "next"} or (not modifier and delta < 0):
+            delta += 7
+        return (ref + timedelta(days=delta)).isoformat()
+
+    if "后天" in text or re.search(r"\bday after tomorrow\b", text, re.I):
+        return (ref + timedelta(days=2)).isoformat()
+    if "明天" in text or "明日" in text or re.search(r"\btomorrow\b", text, re.I):
+        return (ref + timedelta(days=1)).isoformat()
+    if re.search(r"(?<![上下每])月底", text):
+        next_month = (ref.replace(day=28) + timedelta(days=4)).replace(day=1)
+        return (next_month - timedelta(days=1)).isoformat()
+    if "今天" in text or "今日" in text or re.search(r"\btoday\b", text, re.I):
+        return ref.isoformat()
     return None
+
+
+# Shared transcript handling for the deterministic, extractive minutes fallback.
+_SENTENCE_BOUNDARY = re.compile(
+    r"(?<=[。！？!?])\s*|(?<!\bMr\.)(?<!\bMs\.)(?<!\bMrs\.)(?<!\bDr\.)(?<=\.)\s+|[\r\n]+",
+    re.I,
+)
+
+
+def _sentences(text: str) -> list[str]:
+    return [part.strip() for part in _SENTENCE_BOUNDARY.split(text) if part.strip()]
+
+
+def _segment_text(segment: dict[str, Any]) -> str:
+    return (segment.get("cleaned_text") or "").strip() or (segment.get("text") or "").strip()
+
+
+def _speaker_name(segment: dict[str, Any]) -> str:
+    name = (segment.get("speaker_name") or "").strip()
+    if re.fullmatch(
+        r"未标注|未识别|未知(?:发言人)?|unknown|unlabeled|(?:发言人|说话人|speaker)[ _-]*[A-Z0-9]*", name, re.I,
+    ):
+        return ""
+    return name
+
+
+def _statement_key(text: str) -> str:
+    return re.sub(r"\s+", " ", text).rstrip("。.!！").casefold()
+
+
+_DECISION = re.compile(
+    r"决定|拍板|决议|已定稿|已批准|获得批准|达成共识|结论是|正式启动|统一采用|最终确定|确认将|"
+    r"(?:一致|表决|全票|审议)通过|\b(?:decided|agreed|approved|finalized|voted to|reached (?:a )?consensus)\b|"
+    r"\bdecision\s*:", re.I,
+)
+_TENTATIVE = re.compile(
+    r"[?？]|是否|能否|要不要|尚未|并未|没有|还没|未曾|不确定|不批准|未批准|未决定|未达成|未定稿|"
+    r"未通过|待定|待确认|待批准|再讨论|建议|考虑|如果|假如|可能|拟议|尚待|"
+    r"(?:需要|准备|尚无|尚待|未作出|再|请|将|如何|等待)(?:做出|作出)?决定|"
+    r"\b(?:if|whether|might|maybe|perhaps|considering|pending|undecided|(?:has|have|was|were)n['’]t)\b|"
+    r"\b(?:not|never|no)\s+(?:yet\s+)?(?:decided|agreed|approved|finalized|reached|decision|consensus)\b",
+    re.I,
+)
+_RISK = re.compile(
+    r"风险|阻塞|延期|隐患|瓶颈|担心|串人|报错|中断|漏召回|召回率偏低|错误率高|泄露|痛点|卡点|超支|"
+    r"\b(?:risks?|blockers?|blocked|delays?|delayed|concerns?|bottlenecks?|outages?|budget overrun)\b", re.I,
+)
+_NO_RISK = re.compile(
+    r"[?？]|(?:没有|暂无|无|未发现|不存在|避免|已排除|无需|不必).{0,8}(?:风险|阻塞|延期|隐患|报错|担心)|"
+    r"(?:风险|阻塞|隐患).{0,5}(?:解除|消除|解决|排除)|(?:讨论|梳理|评估|对齐).{0,30}风险点?[。.]?$|"
+    r"\b(?:no|without|not)\b.{0,24}\b(?:risks?|blockers?|blocked|delays?|delayed|concerns?)\b|"
+    r"\b(?:risks?|blockers?|concerns?)\b.{0,16}\b(?:resolved|removed|cleared|mitigated)\b", re.I,
+)
+
+_ACTION = re.compile(
+    r"负责|跟进|提交|完成|补充|准备|发送|发给|整理|发布|验收|压测|优化|排查|修复|联调|交付|制定|推进|"
+    r"安排|提供|更新|联系|确认|检查|审核|跟踪|转发|待办|行动项|"
+    r"\b(?:action item|todo|follow up|submit|deliver|complete|prepare|send|share|review|fix|update|"
+    r"schedule|contact|check|test|publish|release|draft|provide|confirm|investigate|finish)\b", re.I,
+)
+_COMMITMENT = re.compile(
+    r"(?<![申邀])请(?!求)|麻烦|负责|需要|务必|必须|待办|行动项|我来|我会|我将|(?:明天|后天|周[一二三四五六日天])前|"
+    r"\b(?:please|must|will|shall|needs? to|has to|is responsible for|assigned to|action item|todo)\b|"
+    r"['’]ll\b|^(?:submit|send|deliver|prepare|follow up|review|schedule|complete|fix|update)\b", re.I,
+)
+_NOT_ACTION = re.compile(
+    r"不(?:用|必|需|要|再|会|负责|提交|发布|执行)|无需|取消|暂不|请勿|已经|已(?:于|在|经|完成|发送|提交|发布|交付|修复)|"
+    r"完成了|提交了|发送了|发过了|"
+    r"\b(?:already|completed|submitted|delivered|cancelled|canceled|did not|do not|will not|not to|"
+    r"no longer|no need|not required|not needed|won['’]t|don['’]t|didn['’]t)\b", re.I,
+)
+
+
+def _is_decision(clause: str) -> bool:
+    return bool(_DECISION.search(clause) and not _TENTATIVE.search(clause))
+
+
+def _is_risk(clause: str) -> bool:
+    return bool(_RISK.search(clause) and not _NO_RISK.search(clause))
+
+
+def _is_action(clause: str) -> bool:
+    return bool(
+        _ACTION.search(clause) and _COMMITMENT.search(clause)
+        and not _TENTATIVE.search(clause) and not _NOT_ACTION.search(clause)
+    )
+
+
+def _participant_index(participants: list[dict[str, Any]]) -> dict[str, tuple[str, int | None] | None]:
+    # A shared alias cannot identify a unique person.
+    index: dict[str, tuple[str, int | None] | None] = {}
+    for person in participants:
+        name = (person.get("name") or "").strip()
+        if name:
+            value = (name, person.get("id"))
+            for alias in [name, *re.split(r"[,，/|;；]", person.get("aliases") or "")]:
+                key = alias.strip().casefold()
+                if key:
+                    index[key] = value if index.get(key, value) == value else None
+    return index
+
+
+def _action_owner(
+    clause: str, speaker: str, roster: dict[str, tuple[str, int | None] | None]
+) -> tuple[str, int | None]:
+    unknown = ("待分配", None)
+    if re.search(r"我(?:会|将|来|负责)|\bi(?: will|['’]ll| am responsible for)\b", clause, re.I):
+        if not speaker:
+            return unknown
+        return roster.get(speaker.casefold(), (speaker, None)) or unknown
+
+    # Require an assignment context. A name elsewhere may be the recipient, e.g.
+    # "Please send the report to Kim", rather than the person doing the work.
+    for alias in sorted(roster, key=len, reverse=True):
+        name = re.escape(alias)
+        if re.search(
+            rf"(?:请|麻烦|由)\s*{name}(?![a-z])|"
+            rf"(?:^|[，,：:])\s*{name}\s*(?:[,，]\s*)?(?:请|负责|将|明天|后天|[本下]?周|"
+            rf"\b(?:please|will|must|needs to|is responsible for)\b)|"
+            rf"\bassigned to\s+{name}\b", clause, re.I,
+        ):
+            return roster[alias] or unknown
+
+    # Audio uploads often have no roster. Preserve explicit role-based addressees
+    # and named responsibility statements without inventing a database identity.
+    match = re.search(
+        r"(?:请|麻烦|由)\s*([\u4e00-\u9fff](?:经理|主任|老师|博士|总监|同学|主管|组长|总))|"
+        r"由\s*([\u4e00-\u9fff]{2,4})\s*负责|"
+        r"^(?!(?:Today|Tomorrow|Next|Now|Also|Finally|Then|First)\b)([A-Z][a-z]+(?: [A-Z][a-z]+)?),\s*please\b",
+        clause,
+    )
+    if match:
+        return next(value for value in match.groups() if value), None
+    return unknown
 
 
 # ---------------------------------------------------------------------------
@@ -1128,6 +1248,21 @@ class LLMService:
     ) -> str:
         if not content or not content.strip():
             return ""
+        llm_config = llm_config or get_llm_config(db)
+        if not llm_config.is_configured:
+            return self._offline_translate(content, source_language, target_language, glossary_terms or [], polish)
+        if len(content) > 6000:
+            # Do not quietly drop the tail of a long report at the prompt limit.
+            pieces = []
+            while len(content) > 6000:
+                boundary = content.rfind("\n", 0, 6000)
+                cut = boundary + 1 if boundary >= 3000 else 6000
+                pieces.append(content[:cut])
+                content = content[cut:]
+            pieces.append(content)
+            return "\n".join(self.translate_text(
+                db, piece, source_language, target_language, glossary_terms, polish, llm_config,
+            ) for piece in pieces)
         glossary_lines = "\n".join(
             f"- {g.get('source_term', '')} => {g.get('target_term', '')}"
             for g in (glossary_terms or [])[:40]
@@ -1139,7 +1274,7 @@ class LLMService:
             source_language=source_language,
             target_language=target_language,
             glossary=glossary_lines or "None",
-            content=content[:6000],
+            content=content,
         )
         llm_out = self.chat_completion_sync(
             [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
@@ -1429,57 +1564,27 @@ class LLMService:
         risks: list[dict[str, Any]],
         language: str = "zh",
     ) -> str:
-        scene_label_zh = {"meeting": "会议", "classroom": "课堂", "interview": "访谈"}.get(
-            scene_type, "会议"
+        # Quoting the transcript keeps names, figures and the speaker's language intact.
+        english = language.lower().startswith("en")
+        sentences = dict.fromkeys(
+            sentence for seg in segments for sentence in _sentences(_segment_text(seg))
         )
-        speakers = list(dict.fromkeys(s.get("speaker_name") for s in segments if s.get("speaker_name")))
-        if not speakers and participants:
-            speakers = participants[:5]
+        if not sentences:
+            return "No transcript available." if english else "暂无可用转写。"
 
-        max_end = max((float(s.get("end_time") or 0.0) for s in segments), default=0.0)
-        duration_hint = f"（记录时长约 {format_timestamp(max_end)}）" if max_end > 0 else ""
+        def score(sentence: str) -> tuple[bool, bool, int]:
+            salient = _is_decision(sentence) or _is_risk(sentence) or _is_action(sentence)
+            return salient, bool(re.search(r"\d", sentence)), min(len(sentence), 90)
 
-        # Rank sentences by informativeness
-        scored_sentences: list[tuple[float, int, str]] = []
-        salience_re = re.compile(
-            r"(决定|决议|拍板|结论|进展|完成|核心|重点|痛点|风险|目标|优化|突破|达到|采用|上线|启动|架构|实验|SLA|POC|RAG|\d+%|\d+ms)",
-            re.IGNORECASE,
-        )
-        for idx, seg in enumerate(segments):
-            txt = (seg.get("cleaned_text") or seg.get("text") or "").strip()
-            if not txt:
-                continue
-            clauses = [c.strip() for c in re.split(r"[。！？!?]", txt) if len(c.strip()) >= 8]
-            for cl in clauses:
-                hits = len(salience_re.findall(cl))
-                pos_bonus = 1.2 if idx == 0 or idx == len(segments) - 1 else 0.4
-                length_score = min(len(cl), 90) / 60.0
-                scored_sentences.append((hits * 2.0 + pos_bonus + length_score, idx, f"{seg.get('speaker_name', '发言人')}指出{cl}" if idx > 0 and len(cl) < 42 else cl))
-
-        scored_sentences.sort(key=lambda x: x[0], reverse=True)
-        picked = sorted(scored_sentences[:3], key=lambda x: x[1])
-        core_points = "；".join(p[2].rstrip("。；;") for p in picked)
-
-        if language.lower().startswith("en"):
-            base_zh = self._offline_generate_summary(
-                meeting_title, scene_type, segments, participants, rag_context, decisions, risks, language="zh"
-            )
-            return self._offline_translate(base_zh, "zh", "en", [], polish=True)
-
-        speaker_str = "、".join(speakers[:5]) if speakers else "与会成员"
-        summary_parts = [
-            f"本次《{meeting_title}》{scene_label_zh}{duration_hint}由{speaker_str}共同参与，围绕核心议题展开深入交流。"
-        ]
-        if core_points:
-            summary_parts.append(f"讨论聚焦于：{core_points}。")
-        if decisions:
-            dec_preview = "；".join(d.get("decision", "")[:45] for d in decisions[:2])
-            summary_parts.append(f"共形成 {len(decisions)} 项关键决议（包括：{dec_preview}）。")
-        if risks:
-            summary_parts.append(f"同时识别出 {len(risks)} 项需重点关注的风险/阻塞项，并已明确责任人跟进闭环。")
-        elif rag_context and "参考" in rag_context:
-            summary_parts.append("纪要已结合企业知识库历史资料与术语规范完成校验。")
-        return "".join(summary_parts)
+        # Rank first, then restore the original order, including within one ASR segment.
+        selected = set(sorted(sentences, key=score, reverse=True)[:3])
+        excerpt = " ".join(s for s in sentences if s in selected)
+        limit = 700 if english else 350
+        if len(excerpt) > limit:
+            excerpt = excerpt[:limit].rstrip() + "…"
+        if not meeting_title:
+            return excerpt
+        return f"{meeting_title} — {excerpt}" if english else f"《{meeting_title}》{excerpt}"
 
     def _offline_generate_sections(
         self,
@@ -1488,92 +1593,49 @@ class LLMService:
         template_sections: list[dict[str, Any]],
         language: str = "zh",
     ) -> list[dict[str, Any]]:
-        if not segments:
-            return [
-                {
-                    "title": "一、议题概览",
-                    "timestamp": "00:00 - 00:00",
-                    "summary": "当前会议尚无转写片段，后续补充转写后可重新生成完整章节。",
-                    "points": ["等待转写输入或音频上传"],
-                    "speakers": [],
-                }
-            ]
+        english = language.lower().startswith("en")
+        entries = [(seg, text) for seg in segments if (text := _segment_text(seg))]
+        if not entries:
+            return []
 
-        topic_rules: list[tuple[str, str]] = [
-            ("语音转写、音频解析与实时字幕", r"语音|音频|转写|字幕|Whisper|VAD|WAV|WebSocket|声纹|说话人|麦克风|ASR"),
-            ("知识库 Hybrid RAG 与术语治理", r"知识库|RAG|BM25|TF-IDF|检索|召回|术语|向量|切片|overlap|模板"),
-            ("后端架构、数据安全与 SQL Agent", r"后端|FastAPI|SQLite|数据库|SQL|白名单|注入|接口|配置|权限|私有化|内网|合规|部署"),
-            ("前端工作台与交互体验", r"前端|工作台|界面|UI|React|双语|同传|版本|Diff|回滚|SSE|流式|问答|抽屉"),
-            ("大模型推理原理与系统优化", r"KV Cache|FlashAttention|Transformer|Prefill|Decode|显存|SRAM|HBM|注意力|推理|实验"),
-            ("客户业务痛点与合作试点推进", r"客户|访谈|痛点|路演|投研|金融|POC|试点|采购|交付|报价|安全团队"),
-            ("核心决议、排期与交付验收", r"决议|拍板|结论|排期|周五|周四|周三|下周|验收|压测|上线|准出|作业|报告"),
-        ]
-
-        buckets: dict[str, list[dict[str, Any]]] = {}
-        bucket_order: list[str] = []
-
-        for seg in segments:
-            txt = (seg.get("cleaned_text") or seg.get("text") or "").strip()
-            if not txt:
-                continue
-            matched_title = None
-            best_hits = 0
-            for title, pattern in topic_rules:
-                hits = len(re.findall(pattern, txt, flags=re.IGNORECASE))
-                if hits > best_hits:
-                    best_hits = hits
-                    matched_title = title
-            if not matched_title:
-                if scene_type == "classroom":
-                    matched_title = "课程核心概念与师生讨论"
-                elif scene_type == "interview":
-                    matched_title = "客户需求洞察与沟通记录"
-                else:
-                    matched_title = "项目背景与综合进展对齐"
-
-            if matched_title not in buckets:
-                buckets[matched_title] = []
-                bucket_order.append(matched_title)
-            buckets[matched_title].append(seg)
-
-        # If all segments fell into 1 bucket and we have >= 4 segments, split chronologically into 2-3 coherent parts
-        if len(bucket_order) == 1 and len(segments) >= 4:
-            tpl_titles = [
-                str(t.get("title"))
-                for t in template_sections
-                if isinstance(t, dict) and t.get("title")
-            ]
-            mid = len(segments) // 2
-            t1 = tpl_titles[0] if len(tpl_titles) >= 1 else "背景对齐与进展同步"
-            t2 = tpl_titles[1] if len(tpl_titles) >= 2 else "深入讨论与下一步安排"
-            buckets = {t1: segments[:mid], t2: segments[mid:]}
-            bucket_order = [t1, t2]
-
-        cn_nums = ["一", "二", "三", "四", "五", "六", "七", "八"]
+        # Keep chapters contiguous. Topic buckets used to mix unrelated turns and
+        # give overlapping time ranges, sometimes dropping the seventh topic.
+        count = min(6, (len(entries) + 2) // 3)
         sections: list[dict[str, Any]] = []
-        for idx, title in enumerate(bucket_order[:6]):
-            segs = buckets[title]
-            start_t = min(float(s.get("start_time") or 0.0) for s in segs)
-            end_t = max(float(s.get("end_time") or 0.0) for s in segs)
-            speakers = list(dict.fromkeys(s.get("speaker_name") or "发言人" for s in segs))
-            points: list[str] = []
-            for s in segs:
-                txt = (s.get("cleaned_text") or s.get("text") or "").strip()
-                ts = format_timestamp(s.get("start_time"))
-                sp = s.get("speaker_name") or "发言人"
-                points.append(f"[{ts}] {sp}：{txt}")
-            first_txt = (segs[0].get("cleaned_text") or segs[0].get("text") or "").strip()
-            sec_summary = first_txt[:95] + ("…" if len(first_txt) > 95 else "")
-            prefix = f"{cn_nums[idx]}、" if idx < len(cn_nums) and not language.startswith("en") else f"{idx + 1}. "
-            sec_title = title if title.startswith(tuple(cn_nums)) else f"{prefix}{title}"
-            if language.lower().startswith("en"):
-                sec_title = self._offline_translate(sec_title, "zh", "en", [])
-                sec_summary = self._offline_translate(sec_summary, "zh", "en", [])
+        for idx in range(count):
+            group = entries[idx * len(entries) // count : (idx + 1) * len(entries) // count]
+            start = min(float(seg.get("start_time") or 0) for seg, _ in group)
+            end = max(float(seg.get("end_time") or seg.get("start_time") or 0) for seg, _ in group)
+            speakers = []
+            points = []
+            for seg, text in group:
+                speaker = _speaker_name(seg)
+                if speaker and speaker not in speakers:
+                    speakers.append(speaker)
+                label = speaker + (": " if english else "：") if speaker else ""
+                points.append(f"[{format_timestamp(seg.get('start_time'))}] {label}{text}")
+
+            # Only describe topics for which there is evidence in this chapter.
+            sentences = [s for _, text in group for s in _sentences(text)]
+            topics = [
+                ("Decisions" if english else "决议", _is_decision),
+                ("Risks" if english else "风险", _is_risk),
+                ("Follow-up" if english else "待办", _is_action),
+            ]
+            labels = [label for label, predicate in topics if any(map(predicate, sentences))]
+            heading = (" / " if english else "、").join(labels) or ("Discussion" if english else "讨论记录")
+            # Short chapters are already covered in full by the timestamped points.
+            summary = ""
+            if len(group) >= 3:
+                summary = next((s for s in sentences if _is_decision(s) or _is_risk(s)), sentences[0])
+                if len(summary) > 180:
+                    summary = summary[:180].rstrip() + "…"
+            prefix = f"{idx + 1}. " if english else "一二三四五六"[idx] + "、"
             sections.append(
                 {
-                    "title": sec_title,
-                    "timestamp": f"{format_timestamp(start_t)} - {format_timestamp(end_t)}",
-                    "summary": sec_summary,
+                    "title": prefix + heading,
+                    "timestamp": f"{format_timestamp(start)} - {format_timestamp(end)}",
+                    "summary": summary,
                     "points": points,
                     "speakers": speakers,
                 }
@@ -1581,90 +1643,56 @@ class LLMService:
         return sections
 
     def _offline_extract_decisions(self, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        decision_re = re.compile(
-            r"(决定|拍板|定稿|通过|批准|正式决议|达成共识|结论是|正式启动|列为.*必过|统一采用|确定|确认将|建议.*接入|"
-            r"\bdecided\b|\bdecide\b|\bagreed\b|\bapproved\b|\bfinalized\b|\bconsensus\b)",
-            re.IGNORECASE,
-        )
-        enum_re = re.compile(r"(?:第一|第二|第三|第四|[1-4][\.、])[,，：:\s]*")
-
         decisions: list[dict[str, Any]] = []
         seen: set[str] = set()
-
         for seg in segments:
-            text = (seg.get("cleaned_text") or seg.get("text") or "").strip()
-            if not text:
-                continue
-            ts = format_timestamp(seg.get("start_time"))
-            speaker = seg.get("speaker_name") or "发言人"
-
-            # Split into sentences first
-            sentences = [s.strip() for s in re.split(r"[。！？!?]", text) if s.strip()]
-            for sent in sentences:
-                if not decision_re.search(sent):
-                    continue
-                # Expand enumerated clauses ("第一，...；第二，...")
-                if "；" in sent or ";" in sent:
-                    sub_clauses = [c.strip() for c in re.split(r"[；;]", sent) if len(c.strip()) >= 8]
-                else:
-                    sub_clauses = [sent]
-
-                for clause in sub_clauses:
-                    cleaned = re.sub(r"^(好[,，]?\s*)?(我们)?(正式决议如下|正式拍板结论|正式拍板)[：:\s]*", "", clause)
-                    cleaned = enum_re.sub("", cleaned).strip(" ，,：:。")
-                    if len(cleaned) < 8:
+            for sentence in _sentences(_segment_text(seg)):
+                # A formal numbered resolution can span several semicolon-delimited
+                # clauses. Do not promote unrelated clauses just because they follow it.
+                enumerated = False
+                for clause in re.split(r"[；;]\s*", sentence):
+                    clause = clause.strip()
+                    if _is_decision(clause):
+                        enumerated = True
+                    elif not (
+                        enumerated and re.match(r"第[一二三四五六七八九十]+[，、,]|[0-9]+[、.]\s", clause)
+                        and not _TENTATIVE.search(clause)
+                    ):
+                        enumerated = False
                         continue
-                    norm = re.sub(r"\s+", "", cleaned).lower()[:40]
-                    if norm in seen:
-                        continue
-                    seen.add(norm)
-                    decisions.append(
-                        {
-                            "decision": cleaned + ("。" if re.search(r"[\u4e00-\u9fff]", cleaned) else "."),
-                            "owner": speaker,
-                            "rationale": f"由 {speaker} 在 [{ts}] 明确提出并确认",
-                            "timestamp": ts,
-                        }
-                    )
+                    key = _statement_key(clause)
+                    if key and key not in seen:
+                        seen.add(key)
+                        decisions.append(
+                            {
+                                "decision": clause,
+                                "owner": "",
+                                "rationale": "",
+                                "timestamp": format_timestamp(seg.get("start_time")),
+                            }
+                        )
         return decisions
 
     def _offline_extract_risks(self, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        risk_re = re.compile(
-            r"(风险|阻塞|延期|隐患|瓶颈|担心|串人|报错|中断|误差|漏召回|召回率偏低|错误率高|受限|红线|严禁|外流|合规|安全|痛点|超时|卡点|注意|"
-            r"\brisk\b|\bblocker\b|\bdelay\b|\bconcern\b|\bbottleneck\b|\bcompliance\b|\berror rate\b|\bissue\b)",
-            re.IGNORECASE,
-        )
-        high_re = re.compile(r"(严禁|红线|合规|安全|中断|报错|阻塞|注入|外流|必过|critical|blocker)", re.IGNORECASE)
-        mitigation_re = re.compile(r"(需要|需|通过|补充|确保|结合|采用|方案|策略|避免)(.{4,50})")
-
         risks: list[dict[str, Any]] = []
         seen: set[str] = set()
-
         for seg in segments:
-            text = (seg.get("cleaned_text") or seg.get("text") or "").strip()
-            if not text:
-                continue
-            ts = format_timestamp(seg.get("start_time"))
-            speaker = seg.get("speaker_name") or "发言人"
-
-            for sent in re.split(r"[。！？!?]", text):
-                sent = sent.strip()
-                if len(sent) < 8 or not risk_re.search(sent):
+            for sentence in _sentences(_segment_text(seg)):
+                if not _is_risk(sentence):
                     continue
-                norm = re.sub(r"\s+", "", sent).lower()[:40]
-                if norm in seen:
+                key = _statement_key(sentence)
+                if key in seen:
                     continue
-                seen.add(norm)
-                severity = "high" if high_re.search(sent) else "medium"
-                m_mit = mitigation_re.search(sent)
-                mitigation = m_mit.group(0).strip(" ，,；;") if m_mit else "建议在下一阶段迭代中指定专人跟踪并制定预案。"
+                seen.add(key)
+                high = re.search(r"高风险|严重|中断|阻塞|\b(?:high risk|critical|blocker)\b", sentence, re.I)
+                mitigation = re.search(r"(?:缓解措施|应对方案|mitigation)\s*[:：]\s*(.+)", sentence, re.I)
                 risks.append(
                     {
-                        "risk": sent + ("。" if re.search(r"[\u4e00-\u9fff]", sent) else "."),
-                        "severity": severity,
-                        "mitigation": mitigation,
-                        "owner": speaker,
-                        "timestamp": ts,
+                        "risk": sentence,
+                        "severity": "high" if high else "medium",
+                        "mitigation": mitigation.group(1) if mitigation else "",
+                        "owner": "",
+                        "timestamp": format_timestamp(seg.get("start_time")),
                     }
                 )
         return risks
@@ -1675,102 +1703,40 @@ class LLMService:
         participants: list[dict[str, Any]],
         meeting_date: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        action_re = re.compile(
-            r"(负责|跟进|提交|完成|补充|准备|发送|发给|整理|发布|验收|压测|优化|排查|修复|联调|交付|制定|推进|安排|待办|行动项|"
-            r"本周[一二三四五六日天内]|下周[一二三四五六日天]?|周[一二三四五六日天]前|明天|后天|"
-            r"\baction item\b|\btodo\b|\bfollow up\b|\bsubmit\b|\bdeliver\b|\bcomplete\b|\bprepare\b|\bsend\b|\bby friday\b|\bby thursday\b)",
-            re.IGNORECASE,
-        )
-        urgent_re = re.compile(r"(紧急|立刻|马上|必过|P0|红线|安全团队|阻塞|回归压测|urgent|asap)", re.IGNORECASE)
-        high_re = re.compile(r"(重点|尽快|周三|周四|本周|核心|验收|试点|POC|平滑|联调|high|priority)", re.IGNORECASE)
-        non_action_re = re.compile(r"^(大家好|同学们好|非常好的问题|结论是肯定的|顾总您好)")
-
         items: list[dict[str, Any]] = []
-        seen_titles: set[str] = set()
-
+        seen: set[tuple[str, str, str | None]] = set()
+        roster = _participant_index(participants)
         for seg in segments:
-            text = (seg.get("cleaned_text") or seg.get("text") or "").strip()
-            if not text:
-                continue
-            speaker = seg.get("speaker_name") or "发言人"
-            start_time = float(seg.get("start_time") or 0.0)
-
-            clauses = [c.strip() for c in re.split(r"[。！？!?；;]", text) if len(c.strip()) >= 8]
-            for clause in clauses:
-                if non_action_re.search(clause) or not action_re.search(clause):
-                    continue
-                # Skip purely retrospective "已完成" status reports unless paired with a future deadline/assignment
-                if re.search(r"(已完成|均已打通|已定稿|已压缩)", clause) and not re.search(
-                    r"(将|会|请|前完成|前提交|前补充|负责|待办|跟进|下周|本周|周[一二三四五]|明天)", clause
-                ):
-                    continue
-
-                cleaned = re.sub(r"^(好[,，]?\s*)?(我们)?(正式决议如下|正式拍板结论)[：:\s]*", "", clause)
-                cleaned = re.sub(r"^(?:第一|第二|第三|第四|[1-4][\.、])[,，：:\s]*", "", cleaned).strip()
-                if len(cleaned) < 8:
-                    continue
-
-                # Determine assignee
-                assignee_p = None
-                for p in participants:
-                    pname = str(p.get("name") or "").strip()
-                    aliases = [
-                        a.strip() for a in re.split(r"[,，/|;；]", str(p.get("aliases") or "")) if a.strip()
-                    ]
-                    candidates = [pname] + aliases
-                    if any(c and c in cleaned for c in candidates):
-                        assignee_p = p
-                        break
-
-                if assignee_p:
-                    assignee_name = assignee_p["name"]
-                    assignee_id = assignee_p["id"]
-                elif re.search(r"(^|[,，\s])我(会|将|负责|来|这边)", cleaned):
-                    sp_match = self._match_participant(speaker, participants)
-                    assignee_name = sp_match["name"] if sp_match else speaker
-                    assignee_id = sp_match["id"] if sp_match else None
-                elif "全体同学" in cleaned:
-                    assignee_name = "全体同学"
-                    assignee_id = None
-                else:
-                    sp_match = self._match_participant(speaker, participants)
-                    assignee_name = sp_match["name"] if sp_match else speaker
-                    assignee_id = sp_match["id"] if sp_match else None
-
-                due_date = parse_due_date(cleaned, meeting_date)
-                if urgent_re.search(cleaned):
-                    priority = "urgent"
-                elif high_re.search(cleaned):
-                    priority = "high"
-                else:
+            for sentence in _sentences(_segment_text(seg)):
+                for clause in re.split(r"[；;]\s*|[，,]\s*(?=我(?:负责|来|会|将)|需要)", sentence):
+                    clause = clause.strip()
+                    if not _is_action(clause):
+                        continue
+                    name, participant_id = _action_owner(clause, _speaker_name(seg), roster)
+                    due = parse_due_date(clause, meeting_date)
+                    key = (_statement_key(clause), name, due)
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     priority = "medium"
+                    if re.search(r"紧急|立刻|马上|阻塞|\b(?:p0|urgent|asap)\b", clause, re.I):
+                        priority = "urgent"
+                    elif re.search(r"重点|尽快|本周|\bhigh priority\b", clause, re.I):
+                        priority = "high"
+                    elif re.search(r"后续|可选|\blow priority\b", clause, re.I):
+                        priority = "low"
 
-                # Build crisp title
-                title = cleaned
-                title = re.sub(r"^由?" + re.escape(assignee_name) + r"(?:在|于|将在|将于)?", "", title).strip(" ，,：:")
-                title = re.sub(r"^请" + re.escape(assignee_name) + r"?", "", title).strip(" ，,：:")
-                title = re.sub(r"^我(?:会|将)(?:在|于)?", "", title).strip(" ，,：:")
-                if len(title) < 6:
-                    title = cleaned
-                title = title[:120]
-
-                norm_key = re.sub(r"[\s，,。\.：:]+", "", title).lower()[:30]
-                if norm_key in seen_titles:
-                    continue
-                seen_titles.add(norm_key)
-
-                items.append(
-                    {
-                        "title": title,
-                        "description": cleaned,
-                        "assignee_name": assignee_name,
-                        "assignee_id": assignee_id,
-                        "due_date": due_date,
-                        "priority": priority,
-                        "source_timestamp": start_time,
-                    }
-                )
-
+                    items.append(
+                        {
+                            "title": clause.rstrip("。.!！")[:120],
+                            "description": clause,
+                            "assignee_name": name,
+                            "assignee_id": participant_id,
+                            "due_date": due,
+                            "priority": priority,
+                            "source_timestamp": float(seg.get("start_time") or 0),
+                        }
+                    )
         return items
 
     def _offline_translate(
@@ -1785,6 +1751,12 @@ class LLMService:
         tgt = (target_language or "en").lower()
         if src == tgt:
             return content.strip()
+        local = translate_local(content, src, tgt, glossary_terms)
+        if local:
+            return local
+        if not ((src.startswith("zh") and tgt.startswith("en")) or
+                (src.startswith("en") and tgt.startswith("zh"))):
+            return "[未配置此语种翻译，保留原文] " + content
 
         # Build glossary mapping (longest first)
         glossary_pairs: list[tuple[str, str]] = []
@@ -1889,7 +1861,7 @@ class LLMService:
 
             out_lines.append(f"{prefix}{translated}")
 
-        return "\n".join(out_lines)
+        return "[词表参考] " + "\n".join(out_lines)
 
     def _offline_question_to_sql(
         self, question: str, meeting_id: int | None = None

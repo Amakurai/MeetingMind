@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 import app.core.config as app_config
-from app.core.config import set_setting, utc_now
+from app.core.config import utc_now
 from app.models.entities import (
     ActionItem,
     AgentRunLog,
@@ -29,7 +29,6 @@ from app.models.entities import (
     MinutesVersion,
     Organization,
     Participant,
-    SystemSetting,
     TranscriptSegment,
 )
 
@@ -109,28 +108,13 @@ def _generate_pleasant_demo_wav(
     return target_path.resolve().as_posix(), round(total_frames / sample_rate, 2)
 
 
-def seed_demo_data(db: Session, force: bool = False) -> dict[str, Any]:
-    """Populate or idempotently upgrade realistic multi-scene demo data."""
+def seed_demo_data(db: Session, force: bool = False, *, commit: bool = True) -> dict[str, Any]:
+    """Populate demo data. Pass commit=False to include it in the caller's transaction."""
     had_existing_data = db.query(Organization).count() > 0 or db.query(Meeting).count() > 0
     added = 0
     now = utc_now()
 
-    def _ensure_setting(key: str, value: str) -> None:
-        nonlocal added
-        existing = db.get(SystemSetting, key)
-        if existing is None or force:
-            set_setting(db, key, value, commit=False)
-            added += 1
-
-    # 1. Default System Settings
-    for k, v in (
-        ("llm_base_url", "https://api.openai.com/v1"),
-        ("llm_model", "gpt-4o-mini"),
-        ("asr_mode", "local"),
-        ("default_language", "zh"),
-        ("default_target_language", "en"),
-    ):
-        _ensure_setting(k, v)
+    # 1. Leave system settings unset so environment defaults remain effective.
 
     # 2. Organizations (5)
     def _ensure_org(code: str, **kwargs: Any) -> Organization:
@@ -2697,7 +2681,7 @@ def seed_demo_data(db: Session, force: bool = False) -> dict[str, Any]:
             ]
         )
 
-    db.commit()
+    db.flush()
 
     orgs_total = db.query(Organization).count()
     rooms_total = db.query(MeetingRoom).count()
@@ -2706,6 +2690,9 @@ def seed_demo_data(db: Session, force: bool = False) -> dict[str, Any]:
     glossary_total = db.query(GlossaryTerm).count()
     docs_total = db.query(KnowledgeDocument).count()
     meetings_total = db.query(Meeting).count()
+
+    if commit:
+        db.commit()
 
     if added == 0 and not force:
         return {

@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 import app.core.database as app_database
-from app.core.config import settings, utc_now
+from app.core.config import get_bundled_demo_wavs_dir, settings, utc_now
 from app.core.database import get_db
 from app.models.entities import Meeting, TranscriptSegment
 from app.schemas.api_schemas import (
@@ -37,6 +37,7 @@ from app.schemas.api_schemas import (
 from app.services.transcription_service import (
     ALLOWED_AUDIO_EXTENSIONS,
     AUDIO_MEDIA_TYPES,
+    AudioConflict,
     append_realtime_segments,
     compute_transcript_stats,
     export_transcripts_content,
@@ -66,6 +67,9 @@ class AudioUploadResponse(BaseModel):
     channels: Optional[int] = None
     format: str
     engine: str
+    status: str
+    energy_segment_count: int
+    replaced_existing: bool
     segment_count: int
     segments: list[TranscriptSegmentRead]
     message: str
@@ -165,12 +169,15 @@ async def upload_audio_and_transcribe(
     language: Optional[str] = Form(default=None),
     speaker_hints: Optional[str] = Form(default=None),
     replace_existing: bool = Form(default=False),
+    replace_audio: bool = Form(default=False),
+    expected_audio: Optional[str] = Form(default=None),
+    expected_asr_target: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
 ) -> AudioUploadResponse:
-    def _check_meeting_exists() -> None:
-        _require_meeting(db, meeting_id)
+    def _check_meeting_exists() -> str | None:
+        return _require_meeting(db, meeting_id).audio_file_path
 
-    await anyio.to_thread.run_sync(_check_meeting_exists)
+    previous = await anyio.to_thread.run_sync(_check_meeting_exists)
 
     filename = file.filename or "recording.wav"
     ext = normalize_audio_extension(filename, file.content_type)
@@ -180,6 +187,12 @@ async def upload_audio_and_transcribe(
             detail=f"不支持的音频格式 '{ext}'，支持格式：{', '.join(sorted(ALLOWED_AUDIO_EXTENSIONS))}",
         )
 
+    if file.size == 0:
+        raise HTTPException(status_code=400, detail="上传的音频文件为空")
+    if previous and not replace_audio:
+        raise HTTPException(status_code=409, detail="会议已有录音。请先确认替换，或新建会议。")
+    if expected_audio and previous != expected_audio:
+        raise HTTPException(status_code=409, detail="录音已更新，请刷新后重新确认。")
     max_bytes = max(1, int(settings.max_audio_upload_mb)) * 1024 * 1024
     uploads_dir = get_uploads_dir()
     uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -214,6 +227,8 @@ async def upload_audio_and_transcribe(
 
     def _run_transcribe() -> dict[str, Any]:
         meeting = _require_meeting(db, meeting_id)
+        if meeting.audio_file_path != previous:
+            raise AudioConflict("上传期间录音已更新，请刷新后重试。")
         return transcribe_uploaded_audio(
             db=db,
             meeting=meeting,
@@ -222,11 +237,16 @@ async def upload_audio_and_transcribe(
             language=language,
             speaker_hints=speaker_hints,
             replace_existing=replace_existing,
+            replace_audio=replace_audio,
             saved_audio_path=target_path,
+            expected_asr_target=expected_asr_target,
         )
 
     try:
         result = await anyio.to_thread.run_sync(_run_transcribe)
+    except AudioConflict as exc:
+        target_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         target_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -237,7 +257,40 @@ async def upload_audio_and_transcribe(
         target_path.unlink(missing_ok=True)
         raise
 
-    await ws_manager.broadcast_segments(meeting_id, result["segments"])
+    await ws_manager.broadcast_segments(meeting_id, result["segments"], result["replaced_existing"])
+    return AudioUploadResponse(**result)
+
+
+@router.post("/api/meetings/{meeting_id}/transcripts/retranscribe", response_model=AudioUploadResponse)
+async def retranscribe_current_audio(
+    meeting_id: int,
+    replace_existing: bool = Query(default=False),
+    expected_audio: Optional[str] = Form(default=None),
+    expected_asr_target: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+) -> AudioUploadResponse:
+    """Retry the recording attached to this meeting with the current ASR settings."""
+    def _retry() -> dict[str, Any]:
+        meeting = _require_meeting(db, meeting_id)
+        if expected_audio and expected_audio != meeting.audio_file_path:
+            raise AudioConflict("当前录音已变更，请刷新后重新确认。")
+        path = resolve_audio_file_path(meeting.audio_file_path)
+        if path is None or path.resolve().parent not in {
+            get_uploads_dir().resolve(), get_bundled_demo_wavs_dir().resolve(),
+        }:
+            raise HTTPException(status_code=404, detail="当前会议没有可用于识别的录音。")
+        return transcribe_uploaded_audio(
+            db, meeting, path.name, path, retry=True, replace_existing=replace_existing,
+            expected_asr_target=expected_asr_target,
+        )
+
+    try:
+        result = await anyio.to_thread.run_sync(_retry)
+    except AudioConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_manager.broadcast_segments(meeting_id, result["segments"], result["replaced_existing"])
     return AudioUploadResponse(**result)
 
 
@@ -334,7 +387,7 @@ async def import_transcript_text(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await ws_manager.broadcast_segments(meeting_id, created)
+    await ws_manager.broadcast_segments(meeting_id, created, payload.replace_existing)
     return created
 
 
@@ -451,7 +504,7 @@ def delete_transcript_segment(
     seg_id: int,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    _require_meeting(db, meeting_id)
+    meeting = _require_meeting(db, meeting_id)
     segment = (
         db.query(TranscriptSegment)
         .filter(
@@ -466,6 +519,7 @@ def delete_transcript_segment(
             detail=f"会议 ID={meeting_id} 下未找到转写片段 ID={seg_id}",
         )
     db.delete(segment)
+    meeting.updated_at = utc_now()
     db.commit()
     return {"deleted": True, "id": seg_id, "meeting_id": meeting_id}
 

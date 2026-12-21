@@ -171,6 +171,7 @@ export interface MinutesRisk {
 
 export interface MinutesDocument {
   id: number;
+  prefer_markdown?: boolean;
   meeting_id: number;
   title: string;
   current_version: number;
@@ -382,14 +383,30 @@ export interface AdminAnalytics {
   glossary_count: number;
 }
 
+export interface AudioUploadResult {
+  status: 'transcribed' | 'audio_only' | 'no_speech' | 'unavailable';
+  engine: string;
+  audio_file_path: string;
+  audio_duration_sec: number;
+  energy_segment_count: number;
+  replaced_existing: boolean;
+  segments: TranscriptSegment[];
+  message: string;
+}
+
 export interface SystemSettings {
   llm_base_url: string;
-  llm_api_key: string;
+  llm_api_key?: string;
   llm_model: string;
   asr_mode: string;
+  asr_base_url?: string;
+  asr_api_key?: string;
+  asr_model?: string;
+  has_asr_api_key?: boolean;
+  has_llm_api_key?: boolean;
+  has_offline_model?: boolean;
   embedding_api_key?: string;
   embedding_model?: string;
-  [key: string]: string | undefined;
 }
 
 export interface TestConnectionResult {

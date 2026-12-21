@@ -106,6 +106,13 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def desktop_time(value: datetime) -> datetime:
+    """Convert a UTC database timestamp to the desktop's local calendar."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone()
+
+
 def get_database_url(db_path: Path | None = None) -> URL | str:
     """Return a SQLAlchemy database URL safe for Windows Unicode/Chinese and special-char paths."""
     if db_path is None:

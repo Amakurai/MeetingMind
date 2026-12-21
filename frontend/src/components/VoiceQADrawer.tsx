@@ -162,6 +162,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
 
   const stopStreaming = () => {
     abortRef.current?.abort();
+    setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
     setStreaming(false);
   };
 
@@ -194,12 +195,26 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     let finalText = '';
+    const isCurrent = () => abortRef.current === ctrl && !ctrl.signal.aborted;
+    const handleError = (err: Error) => {
+      if (!isCurrent()) return;
+      abortRef.current = null;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? { ...m, streaming: false, content: m.content || `问答请求异常：${err.message}` }
+            : m
+        )
+      );
+      setStreaming(false);
+    };
 
     await api.streamMeetingQA(
       meetingId,
       q,
       {
         onTrace: (trace: ToolTrace) => {
+          if (!isCurrent()) return;
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId ? { ...m, traces: [...(m.traces || []), trace] } : m
@@ -207,6 +222,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
           );
         },
         onToken: (token: string) => {
+          if (!isCurrent()) return;
           finalText += token;
           setMessages((prev) =>
             prev.map((m) =>
@@ -215,6 +231,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
           );
         },
         onCitations: (citations: QACitation[]) => {
+          if (!isCurrent()) return;
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
@@ -224,11 +241,14 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
           );
         },
         onSqlResult: (sqlResult: SqlResultData) => {
+          if (!isCurrent()) return;
           setMessages((prev) =>
             prev.map((m) => (m.id === assistantId ? { ...m, sqlResult } : m))
           );
         },
         onDone: () => {
+          if (!isCurrent()) return;
+          abortRef.current = null;
           setMessages((prev) =>
             prev.map((m) => (m.id === assistantId ? { ...m, streaming: false } : m))
           );
@@ -237,23 +257,10 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
             speakText(finalText);
           }
         },
-        onError: (err) => {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId
-                ? {
-                    ...m,
-                    streaming: false,
-                    content: m.content || `问答请求异常：${err.message}`,
-                  }
-                : m
-            )
-          );
-          setStreaming(false);
-        },
+        onError: handleError,
       },
       ctrl.signal
-    );
+    ).catch(handleError);
   };
 
   const toggleVoiceInput = () => {

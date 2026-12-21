@@ -16,10 +16,11 @@ from collections.abc import AsyncGenerator
 from typing import Any, Optional
 
 import anyio
+from markdown_it import MarkdownIt
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
-from app.core.config import utc_now
+from app.core.config import desktop_time, utc_now
 from app.models.entities import (
     ActionItem,
     AgentRunLog,
@@ -570,6 +571,33 @@ def _require_meeting(db: Session, meeting_id: int) -> Meeting:
 _load_meeting_for_agent = _require_meeting
 
 
+class MeetingWriteConflict(RuntimeError):
+    """The user or another pipeline changed the source while a write was pending."""
+
+
+def _begin_meeting_write(db: Session, meeting: Meeting, expected_version: int | None = None) -> None:
+    # Wait for external services before taking the SQLite write lock. The timestamp
+    # catches edits during inference, expected_version catches an older open editor.
+    with db.no_autoflush:
+        changed = (
+            db.query(Meeting)
+            .filter(Meeting.id == meeting.id, Meeting.updated_at == meeting.updated_at)
+            .update({Meeting.updated_at: utc_now()}, synchronize_session="fetch")
+        )
+        if changed != 1:
+            db.rollback()
+            raise MeetingWriteConflict("会议内容已更新，请刷新后再试。本次操作没有覆盖最新内容。")
+        if expected_version is not None:
+            version = db.query(MinutesDocument.current_version).filter(
+                MinutesDocument.meeting_id == meeting.id
+            ).scalar() or 0
+            if version != expected_version:
+                db.rollback()
+                raise MeetingWriteConflict(
+                    f"纪要已更新到 v{version}。请先复制保留草稿，再刷新并合并最新内容。"
+                )
+
+
 def _record_agent_run(
     db: Session,
     meeting_id: int | None,
@@ -590,7 +618,6 @@ def _record_agent_run(
     )
     db.add(log)
     db.commit()
-    db.refresh(log)
     return log
 
 
@@ -700,6 +727,13 @@ def _meeting_participants_as_dicts(meeting: Meeting) -> list[dict[str, Any]]:
     return result
 
 
+_UNKNOWN_SPEAKERS = {"", "未标注", "待分配", "未指定", "发言人", "unknown", "unassigned", "tbd"}
+
+
+def _markdown_cell(value: Any) -> str:
+    return " ".join(str(value or "").splitlines()).replace("|", "｜").strip()
+
+
 def _render_minutes_markdown(
     title: str,
     summary: str,
@@ -707,61 +741,72 @@ def _render_minutes_markdown(
     decisions: list[dict[str, Any]],
     risks: list[dict[str, Any]],
     action_items: list[dict[str, Any]] | None = None,
+    language: str = "zh",
 ) -> str:
-    lines: list[str] = [f"# {title}", "", "## 执行摘要", summary or "暂无摘要。", ""]
+    en = language.lower().startswith("en")
+    lines = [f"# {title}", "", "## Summary" if en else "## 执行摘要",
+             summary or ("No summary available." if en else "暂无摘要。"), ""]
 
     if sections:
-        lines.append("## 核心议题与章节要点")
+        lines.append("## Topics" if en else "## 核心议题与章节要点")
         for sec in sections:
             ts = f" `({sec['timestamp']})`" if sec.get("timestamp") else ""
-            lines.append(f"### {sec.get('title', '章节')}{ts}")
+            heading = sec.get("title") or ("Topic" if en else "章节")
+            lines.append(f"### {heading}{ts}")
             if sec.get("summary"):
                 lines.append(f"> {sec['summary']}")
             for pt in sec.get("points") or sec.get("bullets") or []:
                 lines.append(f"- {pt}")
             lines.append("")
 
-    lines.append("## 关键决议事项")
+    lines.append("## Decisions" if en else "## 关键决议事项")
     if decisions:
         for idx, d in enumerate(decisions, 1):
             if isinstance(d, dict):
                 txt = d.get("decision") or d.get("content") or ""
                 meta = []
-                if d.get("owner"):
-                    meta.append(f"确认人：{d['owner']}")
+                owner = str(d.get("owner") or "").strip()
+                if owner.casefold() not in _UNKNOWN_SPEAKERS:
+                    meta.append(("Owner: " if en else "确认人：") + owner)
                 if d.get("timestamp"):
-                    meta.append(f"时间：{d['timestamp']}")
-                suffix = f"（{'，'.join(meta)}）" if meta else ""
+                    meta.append(("Time: " if en else "时间：") + str(d["timestamp"]))
+                suffix = ""
+                if meta:
+                    suffix = f" ({', '.join(meta)})" if en else f"（{'，'.join(meta)}）"
                 lines.append(f"{idx}. {txt}{suffix}")
             else:
                 lines.append(f"{idx}. {d}")
     else:
-        lines.append("- 本次会议暂无明确书面决议。")
+        lines.append("- No explicit decisions identified in the transcript." if en else "- 文字稿中未识别到明确决议。")
     lines.append("")
 
-    lines.append("## 风险点与阻塞项")
+    lines.append("## Risks and blockers" if en else "## 风险点与阻塞项")
     if risks:
         for r in risks:
             if isinstance(r, dict):
                 txt = r.get("risk") or r.get("content") or ""
-                sev = r.get("severity", "medium")
-                mit = f" | 建议措施：{r['mitigation']}" if r.get("mitigation") else ""
-                lines.append(f"- **[{sev.upper()}]** {txt}{mit}")
+                severity = str(r.get("severity") or "").strip().upper()
+                label = f"**[{severity}]** " if severity else ""
+                mitigation = str(r.get("mitigation") or "").strip()
+                mit = ((" | Mitigation: " if en else " | 建议措施：") + mitigation) if mitigation else ""
+                lines.append(f"- {label}{txt}{mit}")
             else:
                 lines.append(f"- {r}")
     else:
-        lines.append("- 当前未识别到显著项目风险或阻塞项。")
+        lines.append("- No explicit risks identified in the transcript." if en else "- 文字稿中未识别到明确风险。")
     lines.append("")
 
     if action_items:
-        lines.append("## 行动待办清单")
-        lines.append("| 待办事项 | 负责人 | 截止日期 | 优先级 |")
+        lines.append("## Action items" if en else "## 行动待办清单")
+        lines.append("| Task | Owner | Due | Priority |" if en else "| 待办事项 | 负责人 | 截止日期 | 优先级 |")
         lines.append("| --- | --- | --- | --- |")
-        for a in action_items:
-            lines.append(
-                f"| {a.get('title', '')} | {a.get('assignee_name') or '待分配'} | "
-                f"{a.get('due_date') or '待定'} | {a.get('priority', 'medium')} |"
-            )
+        for action in action_items:
+            owner = str(action.get("assignee_name") or "").strip()
+            if owner.casefold() in _UNKNOWN_SPEAKERS:
+                owner = "Unassigned" if en else "待分配"
+            cells = (action.get("title"), owner, action.get("due_date") or ("TBD" if en else "待定"),
+                     action.get("priority") or "medium")
+            lines.append("| " + " | ".join(map(_markdown_cell, cells)) + " |")
         lines.append("")
 
     return "\n".join(lines).strip() + "\n"
@@ -791,14 +836,23 @@ def _organize_transcript_core(
                 prev = kept[-1]
                 gap = float(seg.start_time) - float(prev.end_time)
                 prev_raw = (prev.cleaned_text or prev.text or "").strip()
-                same_speaker = (prev.speaker_name or "").strip() == (seg.speaker_name or "").strip()
+                speaker = (prev.speaker_name or "").strip()
+                same_speaker = (
+                    speaker.casefold() not in _UNKNOWN_SPEAKERS
+                    and speaker == (seg.speaker_name or "").strip()
+                    and prev.participant_id == seg.participant_id
+                )
+                can_merge = (
+                    not (prev.cleaned_text or seg.cleaned_text or prev.translated_text or seg.translated_text)
+                    and prev.source == seg.source and prev.language == seg.language
+                )
                 # Merge short fragmented utterances from the same speaker within 2.5s
                 is_fragment = (
                     len(prev_raw) < 28
                     and (not prev_raw or prev_raw[-1] not in "。！？.!?")
                     and len(prev_raw) + len(seg.text or "") <= 260
                 )
-                if same_speaker and gap <= 2.5 and is_fragment:
+                if same_speaker and can_merge and 0 <= gap <= 2.5 and is_fragment:
                     prev.text = f"{prev.text.rstrip()} {seg.text.lstrip()}".strip()
                     prev.cleaned_text = None
                     prev.end_time = max(float(prev.end_time), float(seg.end_time))
@@ -819,9 +873,6 @@ def _organize_transcript_core(
             seg.cleaned_text = cleaned
             updated_count += 1
 
-    db.commit()
-    for seg in kept:
-        db.refresh(seg)
     return kept, updated_count, merged_count
 
 
@@ -833,6 +884,8 @@ def organize_transcript(
     segments, updated_count, merged_count = _organize_transcript_core(
         db, meeting, merge_adjacent=merge_adjacent
     )
+    if db.dirty or merged_count:
+        _begin_meeting_write(db, meeting)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     summary = (
@@ -1124,9 +1177,6 @@ def _correct_terminology_core(
             seg.cleaned_text = working
             updated_segments += 1
 
-    db.commit()
-    for seg in segments:
-        db.refresh(seg)
     return segments, diffs, updated_segments
 
 
@@ -1134,6 +1184,8 @@ def correct_terminology(db: Session, meeting_id: int) -> dict[str, Any]:
     t0 = time.perf_counter()
     meeting = _require_meeting(db, meeting_id)
     segments, diffs, updated_segments = _correct_terminology_core(db, meeting)
+    if updated_segments:
+        _begin_meeting_write(db, meeting)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     if diffs:
@@ -1238,11 +1290,7 @@ def retrieve_knowledge(
 # ---------------------------------------------------------------------------
 # Tool 6: Extract Action Items
 # ---------------------------------------------------------------------------
-def _extract_action_items_core(
-    db: Session,
-    meeting: Meeting,
-    minutes_id: int | None = None,
-) -> tuple[list[ActionItem], int, int]:
+def _propose_action_items(db: Session, meeting: Meeting, language: str | None = None) -> list[dict[str, Any]]:
     segments = [
         _segment_to_dict(s)
         for s in sorted(meeting.transcripts, key=lambda x: (x.seq_no, x.start_time))
@@ -1257,50 +1305,57 @@ def _extract_action_items_core(
                     {"id": p.id, "name": p.name, "email": p.email, "aliases": p.aliases, "role_title": p.role_title}
                 )
 
-    extracted = llm_service.extract_action_items(
+    return llm_service.extract_action_items(
         db=db,
         meeting_title=meeting.title,
         segments=segments,
         participants=participants,
-        meeting_date=meeting.scheduled_start or meeting.created_at or utc_now(),
-        language=meeting.language or "zh",
+        meeting_date=desktop_time(meeting.scheduled_start or meeting.created_at or utc_now()),
+        language=language or meeting.language or "zh",
     )
 
-    existing_items = db.query(ActionItem).filter(ActionItem.meeting_id == meeting.id).all()
-    existing_norms = [
-        re.sub(r"[\s，,。\.：:]+", "", (a.title or "").lower()) for a in existing_items
-    ]
 
-    def is_duplicate(title: str) -> bool:
-        norm = re.sub(r"[\s，,。\.：:]+", "", title.lower())
-        for ex in existing_norms:
-            if not ex:
-                continue
-            if norm == ex or norm in ex or ex in norm:
-                return True
-            if difflib.SequenceMatcher(None, norm, ex).ratio() >= 0.78:
-                return True
-        return False
+def _action_key(title: str, assignee_id: int | None, owner: str, due_date: str | None) -> tuple:
+    # Only disregard spacing and sentence-ending punctuation. Preserve version
+    # numbers, quantities and names such as "Project A" versus "Project B".
+    normalized = " ".join(title.casefold().split()).rstrip("，,。.！!？?")
+    owner_name = (owner or "").strip().casefold()
+    if owner_name in _UNKNOWN_SPEAKERS:
+        owner_name = ""
+    return normalized, assignee_id or owner_name, (due_date or "").strip()
+
+
+def _store_action_items(
+    db: Session,
+    meeting: Meeting,
+    extracted: list[dict[str, Any]],
+    minutes_id: int | None = None,
+) -> tuple[list[ActionItem], int, int]:
+    existing = db.query(ActionItem).filter(ActionItem.meeting_id == meeting.id).all()
+    seen = {_action_key(a.title, a.assignee_id, a.assignee_name, a.due_date) for a in existing}
 
     created: list[ActionItem] = []
     skipped = 0
     resolved_minutes_id = minutes_id or (meeting.minutes.id if meeting.minutes else None)
 
     for item in extracted:
-        title = str(item.get("title") or "").strip()
+        title = str(item.get("title") or "").strip()[:300]
         if not title:
             continue
-        if is_duplicate(title):
+        owner = str(item.get("assignee_name") or "待分配").strip()[:120]
+        due_date = str(item.get("due_date") or "").strip()[:64] or None
+        key = _action_key(title, item.get("assignee_id"), owner, due_date)
+        if key in seen:
             skipped += 1
             continue
         ai = ActionItem(
             meeting_id=meeting.id,
             minutes_id=resolved_minutes_id,
-            title=title[:300],
+            title=title,
             description=str(item.get("description") or title),
-            assignee_name=str(item.get("assignee_name") or "待分配")[:120],
+            assignee_name=owner,
             assignee_id=item.get("assignee_id"),
-            due_date=item.get("due_date"),
+            due_date=due_date,
             priority=item.get("priority") if item.get("priority") in {"low", "medium", "high", "urgent"} else "medium",
             status="pending_confirm",
             source_timestamp=item.get("source_timestamp"),
@@ -1309,9 +1364,9 @@ def _extract_action_items_core(
         )
         db.add(ai)
         created.append(ai)
-        existing_norms.append(re.sub(r"[\s，,。\.：:]+", "", title.lower()))
+        seen.add(key)
 
-    db.commit()
+    db.flush()
     all_items = (
         db.query(ActionItem)
         .filter(ActionItem.meeting_id == meeting.id)
@@ -1324,7 +1379,9 @@ def _extract_action_items_core(
 def extract_action_items(db: Session, meeting_id: int) -> dict[str, Any]:
     t0 = time.perf_counter()
     meeting = _require_meeting(db, meeting_id)
-    all_items, newly_created, skipped = _extract_action_items_core(db, meeting)
+    proposed = _propose_action_items(db, meeting)
+    _begin_meeting_write(db, meeting)
+    all_items, newly_created, skipped = _store_action_items(db, meeting, proposed)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     summary = f"待办抽取完成：新增 {newly_created} 条待确认待办（去重跳过 {skipped} 条，当前共 {len(all_items)} 条）"
@@ -1361,18 +1418,37 @@ def generate_minutes(
     custom_instructions: str | None = None,
     extract_actions: bool = True,
     change_note: str | None = None,
+    expected_version: int | None = None,
+) -> dict[str, Any]:
+    try:
+        with db.no_autoflush:
+            return _generate_minutes(
+                db, meeting_id, template_id, language, custom_instructions,
+                extract_actions, change_note, expected_version,
+            )
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _generate_minutes(
+    db: Session,
+    meeting_id: int,
+    template_id: int | None,
+    language: str | None,
+    custom_instructions: str | None,
+    extract_actions: bool,
+    change_note: str | None,
+    expected_version: int | None,
 ) -> dict[str, Any]:
     meeting = _require_meeting(db, meeting_id)
-    lang = (language or meeting.language or "zh").strip()
+    lang = (language or meeting.language or "zh").strip().lower()
     traces: list[dict[str, Any]] = []
 
     # Resolve template
     template: Optional[MeetingTemplate] = None
     if template_id is not None:
         template = db.get(MeetingTemplate, template_id)
-        if template and meeting.template_id != template.id:
-            meeting.template_id = template.id
-            db.flush()
     if template is None and meeting.template:
         template = meeting.template
     if template is None:
@@ -1385,7 +1461,10 @@ def generate_minutes(
 
     # Step 1: Organize Transcript
     t1 = time.perf_counter()
-    segments, updated_cnt, merged_cnt = _organize_transcript_core(db, meeting, merge_adjacent=True)
+    # Full generation must leave speaker boundaries, source text and timecodes intact.
+    segments, updated_cnt, _ = _organize_transcript_core(db, meeting, merge_adjacent=False)
+    if not any((s.cleaned_text or s.text or "").strip() for s in segments):
+        raise ValueError("尚无文字稿，请先识别录音、导入文字稿或添加发言，再生成纪要。")
     traces.append(
         _make_trace(
             1,
@@ -1404,7 +1483,7 @@ def generate_minutes(
             "correct_terminology",
             f"命中并修正 {len(term_diffs)} 处专业术语别名（涉及 {term_seg_cnt} 条转写）"
             if term_diffs
-            else "完成术语表核查，转写术语准确",
+            else "未发现与术语表匹配的待纠正别名",
             int((time.perf_counter() - t2) * 1000),
             detail={"corrected_count": len(term_diffs)},
         )
@@ -1526,7 +1605,13 @@ def generate_minutes(
     decisions_json = json.dumps(decisions, ensure_ascii=False)
     risks_json = json.dumps(risks, ensure_ascii=False)
 
-    # Step 5: Extract Action Items (before rendering final Markdown so table is included)
+    # Step 5: finish all inference first. Save transcript cleanup, actions, document,
+    # snapshot and run log together, including when this is the first version.
+    t5 = time.perf_counter()
+    proposed = _propose_action_items(db, meeting, lang) if extract_actions else []
+    _begin_meeting_write(db, meeting, expected_version)
+    if template_id is not None and template and template.id == template_id:
+        meeting.template_id = template.id
     doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
     if doc is None:
         next_version = 1
@@ -1554,6 +1639,8 @@ def generate_minutes(
         )
         next_version = max(doc.current_version, max_ver[0] if max_ver else 0) + 1
         doc.title = minutes_title
+        doc.status = "draft"
+        doc.translated_markdown = None
         doc.current_version = next_version
         doc.summary = summary
         doc.sections_json = sections_json
@@ -1564,11 +1651,8 @@ def generate_minutes(
     action_items_orm: list[ActionItem] = []
     newly_created_actions = 0
     if extract_actions:
-        t5 = time.perf_counter()
-        # Refresh meeting transcripts before extraction
-        meeting = _require_meeting(db, meeting_id)
-        action_items_orm, newly_created_actions, skipped_actions = _extract_action_items_core(
-            db, meeting, minutes_id=doc.id
+        action_items_orm, newly_created_actions, skipped_actions = _store_action_items(
+            db, meeting, proposed, minutes_id=doc.id
         )
         act_trace = _make_trace(
             5,
@@ -1597,14 +1681,16 @@ def generate_minutes(
         decisions=decisions,
         risks=risks,
         action_items=action_dicts,
+        language=lang,
     )
     doc.markdown_content = markdown_content
     doc.updated_at = utc_now()
 
     # Create immutable MinutesVersion snapshot
+    template_note = f"（模板：{template.name}）" if template else ""
     note = change_note or (
-        f"AI 纪要 Agent 首次自动生成（模板：{template.name}）"
-        if next_version == 1 and template
+        f"AI 纪要 Agent 首次自动生成{template_note}"
+        if next_version == 1
         else f"AI 纪要 Agent 重新编排生成 v{next_version}"
     )
     version_snapshot = MinutesVersion(
@@ -1622,9 +1708,6 @@ def generate_minutes(
         created_at=utc_now(),
     )
     db.add(version_snapshot)
-    db.commit()
-    db.refresh(doc)
-    invalidate_rag_cache()
 
     traces.append(
         _make_trace(
@@ -1650,6 +1733,7 @@ def generate_minutes(
         output_summary=out_summary,
         tool_traces=traces,
     )
+    invalidate_rag_cache()
 
     return {
         "minutes": doc,
@@ -1678,8 +1762,8 @@ def translate_and_polish(
     src_lang = (source_language or meeting.language or "zh").strip()
     tgt_lang = (target_language or meeting.target_language or ("en" if src_lang.startswith("zh") else "zh")).strip()
 
-    if tgt_lang and meeting.target_language != tgt_lang:
-        meeting.target_language = tgt_lang
+    if src_lang.lower() == tgt_lang.lower():
+        raise ValueError("请选择不同的源语言和目标语言。")
 
     glossary_rows = db.query(GlossaryTerm).all()
     glossary_dicts = [
@@ -1699,67 +1783,54 @@ def translate_and_polish(
     )
 
     llm_cfg = get_llm_config(db)
-    translated_count = 0
-    if include_transcripts:
-        work_items: list[tuple[int, str]] = []
-        for idx, seg in enumerate(segments):
-            src_text = (seg.cleaned_text or seg.text or "").strip()
-            if src_text:
-                work_items.append((idx, src_text))
-
-        if llm_cfg.is_configured and len(work_items) > 1:
-            def _translate_one(text_item: str) -> str:
-                return llm_service.translate_text(
-                    db=None,
-                    content=text_item,
-                    source_language=src_lang,
-                    target_language=tgt_lang,
-                    glossary_terms=glossary_dicts,
-                    polish=polish,
-                    llm_config=llm_cfg,
-                )
-
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                translated_outputs = list(pool.map(_translate_one, [txt for _, txt in work_items]))
-            for (seg_idx, _), tr_text in zip(work_items, translated_outputs):
-                segments[seg_idx].translated_text = tr_text
-                translated_count += 1
-        else:
-            for seg_idx, src_text in work_items:
-                segments[seg_idx].translated_text = llm_service.translate_text(
-                    db=None,
-                    content=src_text,
-                    source_language=src_lang,
-                    target_language=tgt_lang,
-                    glossary_terms=glossary_dicts,
-                    polish=polish,
-                    llm_config=llm_cfg,
-                )
-                translated_count += 1
-
-    translated_markdown: Optional[str] = None
-    doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
-    if include_minutes and doc and doc.markdown_content:
-        translated_markdown = llm_service.translate_text(
-            db=None,
-            content=doc.markdown_content,
-            source_language=src_lang,
-            target_language=tgt_lang,
-            glossary_terms=glossary_dicts,
-            polish=polish,
-            llm_config=llm_cfg,
+    def _translate_one(text: str) -> str:
+        return llm_service.translate_text(
+            db=None, content=text, source_language=src_lang, target_language=tgt_lang,
+            glossary_terms=glossary_dicts, polish=polish, llm_config=llm_cfg,
         )
+
+    work = [(seg, (seg.cleaned_text or seg.text or "").strip()) for seg in segments] if include_transcripts else []
+    work = [(seg, value) for seg, value in work if value]
+    texts = list(dict.fromkeys(value for _, value in work))
+    if llm_cfg.is_configured and len(texts) > 1:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outputs = dict(zip(texts, pool.map(_translate_one, texts), strict=True))
+    else:
+        outputs = {value: _translate_one(value) for value in texts}
+
+    doc = meeting.minutes
+    translated_markdown = None
+    if include_minutes and doc and doc.markdown_content:
+        translated_markdown = _translate_one(doc.markdown_content)
+
+    def is_reference(value: str) -> bool:
+        return any(tag in value for tag in ("[词表参考]", "[未配置此语种翻译", "[请核对原文]", "[Check original]"))
+
+    # An unavailable model must never replace previously reviewed translations
+    # with a glossary-only result, even after a partial cloud failure.
+    if any(seg.translated_text and is_reference(outputs[value]) for seg, value in work) or (
+        doc and doc.translated_markdown and translated_markdown and is_reference(translated_markdown)
+    ):
+        raise ValueError("部分译文未能完整生成，已保留原有译文。请检查语言和模型配置。")
+    if any("[未配置此语种翻译" in result for result in [*outputs.values(), translated_markdown or ""]):
+        raise ValueError("本地翻译支持中英互译，其他语种请先配置支持该语种的模型。")
+
+    for seg, value in work:
+        seg.translated_text = outputs[value]
+    translated_count = len(work)
+    if translated_markdown and doc:
         doc.translated_markdown = translated_markdown
         doc.updated_at = utc_now()
-
-    db.commit()
-    for seg in segments:
-        db.refresh(seg)
+    if translated_count or translated_markdown:
+        meeting.target_language = tgt_lang
+    _begin_meeting_write(db, meeting)
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    needs_review = any(is_reference(result) for result in [*outputs.values(), translated_markdown or ""])
     summary = (
-        f"双语翻译与润色完成（{src_lang} → {tgt_lang}）：翻译 {translated_count} 条转写片段"
-        + ("并同步生成纪要双语译文" if translated_markdown else "")
+        f"已处理 {translated_count} 条转写片段（{src_lang} → {tgt_lang}）"
+        + ("和纪要正文" if translated_markdown else "")
+        + ("。部分内容仅供词表参考或保留原文，请核对。" if needs_review else "")
     )
     traces = [_make_trace(1, "translate_and_polish", summary, elapsed_ms)]
     run_log = _record_agent_run(
@@ -2119,15 +2190,13 @@ def generate_email_draft(
     decisions: list[Any] = []
     risks: list[Any] = []
     if meeting.minutes:
-        summary = meeting.minutes.summary or ""
-        try:
-            decisions = json.loads(meeting.minutes.decisions_json or "[]")
-        except Exception:
-            decisions = []
-        try:
-            risks = json.loads(meeting.minutes.risks_json or "[]")
-        except Exception:
-            risks = []
+        doc = meeting.minutes
+        summary = doc.summary or ""
+        if prefers_saved_markdown(db, doc):
+            summary = doc.markdown_content.strip() or summary
+        else:
+            decisions = _parse_json_list_safe(doc.decisions_json)
+            risks = _parse_json_list_safe(doc.risks_json)
     elif meeting.transcripts:
         seg_dicts = [_segment_to_dict(s) for s in meeting.transcripts]
         summary = llm_service.generate_summary(
@@ -2151,7 +2220,7 @@ def generate_email_draft(
         }
         for a in meeting.action_items
     ]
-    meeting_date = (meeting.scheduled_start or meeting.created_at or utc_now()).strftime("%Y-%m-%d")
+    meeting_date = desktop_time(meeting.scheduled_start or meeting.created_at or utc_now()).strftime("%Y-%m-%d")
 
     subject, body_markdown = llm_service.generate_email_draft(
         db=db,
@@ -2217,8 +2286,10 @@ def update_minutes_with_version(
     status: str | None = None,
     change_note: str = "人工编辑更新",
     created_by: str = "user",
+    expected_version: int | None = None,
 ) -> MinutesDocument:
     meeting = _require_meeting(db, meeting_id)
+    _begin_meeting_write(db, meeting, expected_version)
     doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
     now = utc_now()
 
@@ -2258,8 +2329,9 @@ def update_minutes_with_version(
             doc.decisions_json = decisions_json
         if risks_json is not None:
             doc.risks_json = risks_json
-        if markdown_content is not None:
+        if markdown_content is not None and markdown_content != doc.markdown_content:
             doc.markdown_content = markdown_content
+            doc.translated_markdown = None
         if translated_markdown is not None:
             doc.translated_markdown = translated_markdown
         if status is not None:
@@ -2370,8 +2442,10 @@ def rollback_minutes_version(
     version_number: int,
     change_note: str | None = None,
     created_by: str = "user",
+    expected_version: int | None = None,
 ) -> MinutesDocument:
-    _require_meeting(db, meeting_id)
+    meeting = _require_meeting(db, meeting_id)
+    _begin_meeting_write(db, meeting, expected_version)
     doc = db.query(MinutesDocument).filter(MinutesDocument.meeting_id == meeting_id).first()
     if not doc:
         raise LookupError(f"会议 #{meeting_id} 尚未生成纪要文档")
@@ -2399,6 +2473,8 @@ def rollback_minutes_version(
     doc.decisions_json = target.decisions_json
     doc.risks_json = target.risks_json
     doc.markdown_content = target.markdown_content
+    doc.translated_markdown = None
+    doc.status = "draft"
     doc.current_version = new_ver
     doc.updated_at = now
 
@@ -2548,6 +2624,26 @@ def _parse_json_list_safe(raw: str | None) -> list[Any]:
         return []
 
 
+def prefers_saved_markdown(db: Session, doc: MinutesDocument) -> bool:
+    """A body-only revision must not be shadowed by its older structured extract.
+
+    Compare immutable snapshots in SQLite so old databases and rollbacks work
+    without a migration or loading every version into the application.
+    """
+    if not any(_parse_json_list_safe(raw) for raw in (doc.sections_json, doc.decisions_json, doc.risks_json)):
+        return bool(doc.markdown_content)
+    if doc.current_version <= 1:
+        return False
+    return db.query(MinutesVersion.id).filter(
+        MinutesVersion.minutes_id == doc.id,
+        MinutesVersion.version_number < doc.current_version,
+        MinutesVersion.markdown_content != doc.markdown_content,
+        MinutesVersion.sections_json == doc.sections_json,
+        MinutesVersion.decisions_json == doc.decisions_json,
+        MinutesVersion.risks_json == doc.risks_json,
+    ).first() is not None
+
+
 def export_minutes_report(
     db: Session,
     meeting_id: int,
@@ -2580,6 +2676,7 @@ def export_minutes_report(
         "cancelled": "已取消",
     }
 
+    saved_body = prefers_saved_markdown(db, doc)
     sections = _parse_json_list_safe(doc.sections_json)
     decisions = _parse_json_list_safe(doc.decisions_json)
     risks = _parse_json_list_safe(doc.risks_json)
@@ -2590,9 +2687,9 @@ def export_minutes_report(
     scene_label = scene_labels.get(meeting.scene_type, meeting.scene_type)
     doc_status_label = status_labels.get(doc.status, doc.status)
     meeting_time = (
-        (meeting.scheduled_start or meeting.created_at or utc_now()).strftime("%Y-%m-%d %H:%M")
+        desktop_time(meeting.scheduled_start or meeting.created_at or utc_now()).strftime("%Y-%m-%d %H:%M")
     )
-    updated_time = (doc.updated_at or utc_now()).strftime("%Y-%m-%d %H:%M")
+    updated_time = desktop_time(doc.updated_at or utc_now()).strftime("%Y-%m-%d %H:%M")
 
     if fmt == "md":
         lines: list[str] = [
@@ -2616,57 +2713,59 @@ def export_minutes_report(
             doc.summary or "暂无摘要。",
             "",
         ]
-        if sections:
-            lines.append("## 章节议题与核心要点")
-            for idx, sec in enumerate(sections, 1):
-                if isinstance(sec, dict):
-                    stitle = sec.get("title") or f"章节 {idx}"
-                    ts = f" `({sec['timestamp']})`" if sec.get("timestamp") else ""
-                    lines.append(f"### {stitle}{ts}")
-                    if sec.get("summary"):
-                        lines.append(f"> {sec['summary']}")
-                    for pt in sec.get("points") or sec.get("bullets") or []:
-                        lines.append(f"- {pt}")
-                    lines.append("")
-                else:
-                    lines.append(f"- {sec}")
-
-        lines.append("## 关键决议事项")
-        if decisions:
-            for idx, d in enumerate(decisions, 1):
-                if isinstance(d, dict):
-                    txt = d.get("decision") or d.get("content") or d.get("title") or ""
-                    meta = " · ".join(x for x in [d.get("owner"), d.get("timestamp")] if x)
-                    lines.append(f"{idx}. {txt}" + (f" *({meta})*" if meta else ""))
-                else:
-                    lines.append(f"{idx}. {d}")
+        if saved_body:
+            lines.extend(["## 本版纪要正文", "", doc.markdown_content, ""])
         else:
-            lines.append("- 暂无明确决议事项。")
-        lines.append("")
+            if sections:
+                lines.append("## 章节议题与核心要点")
+                for idx, sec in enumerate(sections, 1):
+                    if isinstance(sec, dict):
+                        stitle = sec.get("title") or f"章节 {idx}"
+                        ts = f" `({sec['timestamp']})`" if sec.get("timestamp") else ""
+                        lines.append(f"### {stitle}{ts}")
+                        if sec.get("summary"):
+                            lines.append(f"> {sec['summary']}")
+                        for pt in sec.get("points") or sec.get("bullets") or []:
+                            lines.append(f"- {pt}")
+                        lines.append("")
+                    else:
+                        lines.append(f"- {sec}")
 
-        lines.append("## 风险点与阻塞项")
-        if risks:
-            for r in risks:
-                if isinstance(r, dict):
-                    txt = r.get("risk") or r.get("content") or r.get("title") or ""
-                    sev = str(r.get("severity") or "medium").upper()
-                    mit = f"（缓解建议：{r['mitigation']}）" if r.get("mitigation") else ""
-                    lines.append(f"- **[{sev}]** {txt}{mit}")
-                else:
-                    lines.append(f"- {r}")
-        else:
-            lines.append("- 当前未识别到显著风险或阻塞项。")
-        lines.append("")
+            lines.append("## 关键决议事项")
+            if decisions:
+                for idx, d in enumerate(decisions, 1):
+                    if isinstance(d, dict):
+                        txt = d.get("decision") or d.get("content") or d.get("title") or ""
+                        meta = " · ".join(x for x in [d.get("owner"), d.get("timestamp")] if x)
+                        lines.append(f"{idx}. {txt}" + (f" *({meta})*" if meta else ""))
+                    else:
+                        lines.append(f"{idx}. {d}")
+            else:
+                lines.append("- 暂无明确决议事项。")
+            lines.append("")
+
+            lines.append("## 风险点与阻塞项")
+            if risks:
+                for r in risks:
+                    if isinstance(r, dict):
+                        txt = r.get("risk") or r.get("content") or r.get("title") or ""
+                        sev = str(r.get("severity") or "medium").upper()
+                        mit = f"（缓解建议：{r['mitigation']}）" if r.get("mitigation") else ""
+                        lines.append(f"- **[{sev}]** {txt}{mit}")
+                    else:
+                        lines.append(f"- {r}")
+            else:
+                lines.append("- 当前未识别到显著风险或阻塞项。")
+            lines.append("")
 
         lines.append("## 待办事项清单")
         if meeting.action_items:
             lines.append("| 待办事项 | 负责人 | 截止日期 | 优先级 | 状态 |")
             lines.append("| --- | --- | --- | --- | --- |")
             for a in meeting.action_items:
-                lines.append(
-                    f"| {a.title} | {a.assignee_name or '待分配'} | {a.due_date or '待定'} | "
-                    f"{priority_labels.get(a.priority, a.priority)} | {action_status_labels.get(a.status, a.status)} |"
-                )
+                cells = (a.title, a.assignee_name or "待分配", a.due_date or "待定",
+                         priority_labels.get(a.priority, a.priority), action_status_labels.get(a.status, a.status))
+                lines.append("| " + " | ".join(map(_markdown_cell, cells)) + " |")
         else:
             lines.append("- 本次会议暂无待办事项。")
         lines.append("")
@@ -2775,6 +2874,30 @@ def export_minutes_report(
             "</section>"
         )
 
+    if saved_body:
+        # Use the same saved source as the editor. Keep printable reports
+        # self-contained, with embedded HTML and remote images disabled.
+        body_html = MarkdownIt("js-default").disable("image").render(doc.markdown_content)
+        minutes_block = f'<section class="block edited-body">{body_html}</section>'
+        action_heading = "当前行动待办与责任追踪"
+    else:
+        minutes_block = f"""<section class="block">
+        <h2 class="block-title">二、章节议题与核心要点 ({len(sections)})</h2>
+        {sections_block}
+      </section>
+
+      <section class="two-col">
+        <div class="panel panel-dec">
+          <h2>三、关键决议事项 ({len(decisions)})</h2>
+          {decisions_block}
+        </div>
+        <div class="panel panel-risk">
+          <h2>四、风险点与阻塞项 ({len(risks)})</h2>
+          {risks_block}
+        </div>
+      </section>"""
+        action_heading = "五、行动待办与责任追踪"
+
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -2802,6 +2925,17 @@ def export_minutes_report(
       -webkit-print-color-adjust: exact;
       print-color-adjust: exact;
     }}
+    .edited-body {{ overflow-wrap: anywhere; }}
+    .edited-body h1, .edited-body h2, .edited-body h3 {{
+      break-after: avoid; margin: 1em 0 .4em; line-height: 1.35; color: #312e81;
+    }}
+    .edited-body h1 {{ font-size: 1.35em; }}
+    .edited-body h2 {{ font-size: 1.15em; }}
+    .edited-body pre {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
+    .edited-body blockquote {{ margin: 10px 0; padding-left: 12px; border-left: 3px solid #a5b4fc; }}
+    .edited-body table {{ border-collapse: collapse; width: 100%; table-layout: fixed; }}
+    .edited-body td, .edited-body th {{ padding: 6px; border: 1px solid var(--slate-200); }}
+    .edited-body th {{ background: var(--slate-50); }}
     .report-shell {{
       max-width: 920px;
       margin: 0 auto;
@@ -3081,24 +3215,10 @@ def export_minutes_report(
         <div class="summary-box">{esc(doc.summary or "暂无摘要。")}</div>
       </section>
 
-      <section class="block">
-        <h2 class="block-title">二、章节议题与核心要点 ({len(sections)})</h2>
-        {sections_block}
-      </section>
-
-      <section class="two-col">
-        <div class="panel panel-dec">
-          <h2>三、关键决议事项 ({len(decisions)})</h2>
-          {decisions_block}
-        </div>
-        <div class="panel panel-risk">
-          <h2>四、风险点与阻塞项 ({len(risks)})</h2>
-          {risks_block}
-        </div>
-      </section>
+      {minutes_block}
 
       <section class="block">
-        <h2 class="block-title">五、行动待办与责任追踪 ({len(meeting.action_items)})</h2>
+        <h2 class="block-title">{action_heading} ({len(meeting.action_items)})</h2>
         {actions_block}
       </section>
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   DoorOpen,
@@ -59,6 +59,34 @@ import { Modal } from '../components/Modal';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 import type { WorkbenchTab } from './WorkbenchPage';
+
+function KeyInput({ label, stored, value, onChange }: {
+  label: string;
+  stored?: boolean;
+  value?: string;
+  onChange: (value?: string) => void;
+}) {
+  const clearing = stored && value === '';
+  return (
+    <div>
+      <div className="flex justify-between items-center mb-1">
+        <label htmlFor={label} className="font-medium text-slate-700">{label}</label>
+        {stored && (
+          <button type="button" className="text-xs text-indigo-600 hover:underline"
+            onClick={() => onChange(clearing ? undefined : '')}>
+            {clearing ? '撤销清除' : '清除已保存的密钥'}
+          </button>
+        )}
+      </div>
+      <input
+        id={label} type="password" autoComplete="new-password" value={value ?? ''}
+        onChange={(e) => onChange(e.target.value || undefined)}
+        placeholder={clearing ? '保存后将清除密钥' : stored ? '已配置，留空保留原密钥' : '未配置'}
+        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+      />
+    </div>
+  );
+}
 
 export type AdminModule =
   | 'organizations'
@@ -140,9 +168,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [minutesList, setMinutesList] = useState<MinutesDocument[]>([]);
   const [actionItems, setActionItems] = useState<ActionItem[]>([]);
+  const savedSettings = useRef<SystemSettings | null>(null);
   const [settings, setSettings] = useState<SystemSettings>({
     llm_base_url: '',
-    llm_api_key: '',
     llm_model: 'gpt-4o-mini',
     asr_mode: 'local',
   });
@@ -208,7 +236,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         api.listMeetings().catch(() => []),
         api.listAdminMinutes().catch(() => []),
         api.listActionItems().catch(() => []),
-        api.getSettings().catch(() => settings),
+        api.getSettings().catch(() => null),
       ]);
       setDashboard(dash);
       setAnalytics(ana);
@@ -218,7 +246,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setMeetings(m);
       setMinutesList(min);
       setActionItems(act);
-      setSettings(st);
+      if (st) {
+        savedSettings.current = st;
+        setSettings(st);
+      } else {
+        notify('未能读取系统设置，请刷新后重试', 'error');
+      }
     } catch (err) {
       notify(`加载管理数据失败：${(err as Error).message}`, 'error');
     } finally {
@@ -553,7 +586,16 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const saveSettings = async () => {
     setSaving(true);
     try {
-      const updated = await api.updateSettings(settings);
+      const saved = savedSettings.current;
+      if (!saved) {
+        notify('设置尚未加载，请刷新后重试', 'error');
+        return;
+      }
+      const changes = Object.fromEntries(
+        Object.entries(settings).filter(([key, value]) => value !== saved[key as keyof SystemSettings])
+      );
+      const updated = await api.updateSettings(changes);
+      savedSettings.current = updated;
       setSettings(updated);
       onHealthChanged?.();
       notify('系统配置已保存并立即生效', 'success');
@@ -569,7 +611,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     try {
       const res = await api.testConnection({
         llm_base_url: settings.llm_base_url || undefined,
-        llm_api_key: settings.llm_api_key || undefined,
+        llm_api_key: settings.llm_api_key,
         llm_model: settings.llm_model || undefined,
       });
       setConnResult(res);
@@ -585,9 +627,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     const ok = await confirm({
       title: '重置全部演示数据',
       message:
-        '此操作将清空当前数据库并重新灌入全部 5 组织、6 会议室、12 参会人、30+ 术语、10 资料文档及 6 场完整跨场景演示会议（含可播放 WAV 音频）。确定继续吗？',
-      confirmText: '确认重置演示库',
-      tone: 'warning',
+        '将永久删除现有会议、录音、纪要、待办、知识库和已保存的系统设置，并重新载入演示数据。数据库备份不包含录音。确定继续吗？',
+      confirmText: '删除当前数据并重置',
+      tone: 'danger',
     });
     if (!ok) return;
     setResettingDemo(true);
@@ -1443,7 +1485,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-slate-900">大模型与语音转写引擎配置</h3>
                 <p className="text-slate-500 mt-1">
-                  支持配置任意 OpenAI-compatible 接口（如 DeepSeek、Qwen、OpenAI、Ollama）。若未填写 API Key，系统自动启用内置智能离线引擎，全流程稳定可用。
+                  纪要和语音识别分别配置。未设置大模型时，纪要使用本地规则提取。选择云端识别会将录音发送至指定服务。
                 </p>
               </div>
 
@@ -1459,16 +1501,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">LLM API Key</label>
-                  <input
-                    type="password"
-                    value={settings.llm_api_key}
-                    onChange={(e) => setSettings({ ...settings, llm_api_key: e.target.value })}
-                    placeholder="留空则使用内置智能离线 Fallback 引擎"
-                    className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
-                  />
-                </div>
+                <KeyInput label="LLM API Key" stored={settings.has_llm_api_key}
+                  value={settings.llm_api_key}
+                  onChange={(value) => setSettings({ ...settings, llm_api_key: value })} />
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div>
@@ -1482,24 +1517,56 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block font-medium text-slate-700 mb-1">语音转写模式 (ASR Mode)</label>
+                    <label htmlFor="asr-mode" className="block font-medium text-slate-700 mb-1">语音识别模式</label>
                     <select
+                      id="asr-mode"
                       value={settings.asr_mode}
-                      onChange={(e) => setSettings({ ...settings, asr_mode: e.target.value })}
+                      onChange={(e) => {
+                        const mode = e.target.value;
+                        const original = savedSettings.current;
+                        setSettings({ ...settings, asr_mode: mode,
+                          asr_model: mode === original?.asr_mode ? original.asr_model
+                            : mode === 'faster_whisper' ? '' : 'whisper-1',
+                        });
+                      }}
                       className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white"
                     >
-                      <option value="local">内置离线智能分段转写（推荐 / 零依赖）</option>
-                      <option value="faster_whisper">本地 faster-whisper 引擎（自动降级）</option>
-                      <option value="openai_whisper">OpenAI Whisper 云端 API（需 Key）</option>
+                      <option value="local">{settings.has_offline_model ? '内置离线 Whisper' : '本地录音与分段（无识别模型）'}</option>
+                      <option value="faster_whisper">自定义本地 Whisper 模型</option>
+                      <option value="openai_whisper">云端语音识别（兼容 OpenAI）</option>
                     </select>
                   </div>
                 </div>
+                {settings.asr_mode === 'openai_whisper' && (
+                  <>
+                    <label className="block font-medium text-slate-700">
+                      语音识别服务地址
+                      <input type="url" value={settings.asr_base_url ?? ''}
+                        onChange={(e) => setSettings({ ...settings, asr_base_url: e.target.value })}
+                        placeholder="https://api.openai.com/v1"
+                        className="mt-1 w-full h-9 px-3 rounded-xl border border-slate-200 font-mono" />
+                    </label>
+                    <KeyInput label="ASR API Key" stored={settings.has_asr_api_key}
+                      value={settings.asr_api_key}
+                      onChange={(value) => setSettings({ ...settings, asr_api_key: value })} />
+                    <p className="text-slate-500">留空时，仅在两个服务地址相同时沿用大模型密钥。下方连通性检测仅测试大模型。</p>
+                  </>
+                )}
+                {settings.asr_mode !== 'local' && (
+                  <label className="block font-medium text-slate-700">
+                    {settings.asr_mode === 'openai_whisper' ? '语音识别模型' : '已下载的模型目录或本地缓存名称'}
+                    <input type="text" value={settings.asr_model ?? ''}
+                      onChange={(e) => setSettings({ ...settings, asr_model: e.target.value })}
+                      placeholder={settings.asr_mode === 'openai_whisper' ? 'whisper-1' : '留空使用内置模型或本地 tiny 缓存'}
+                      className="mt-1 w-full h-9 px-3 rounded-xl border border-slate-200 font-mono" />
+                  </label>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 pt-2">
                 <button
                   onClick={saveSettings}
-                  disabled={saving}
+                  disabled={saving || !savedSettings.current}
                   className="h-9 px-5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
@@ -1598,7 +1665,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   演示环境维护与一键重置
                 </div>
                 <p className="text-xs text-amber-900/80 leading-relaxed">
-                  在演示或测试修改数据后，可随时一键恢复完整预置数据集（包含 5 个组织、6 间会议室、12 位参会人、6 套模板、30+ 专业术语、10 份知识文档及 6 场多场景中英双语会议与预置 WAV 音频）。
+                  重置会删除现有会议、用户录音、知识库及已保存的设置，再载入 6 场演示会议。SQLite 备份只包含数据库，请另行保存所需录音。
                 </p>
                 <button
                   onClick={handleResetDemo}

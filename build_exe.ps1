@@ -10,6 +10,8 @@
 .EXAMPLE
     .\build_exe.ps1
     .\build_exe.ps1 -Mode onedir
+    .\build_exe.ps1 -Mode onedir -OfflineASR
+    .\build_exe.ps1 -Mode onedir -OfflineASR -OfflineTranslation
     .\build_exe.ps1 -SkipFrontendBuild
 #>
 
@@ -17,6 +19,8 @@
 param(
     [ValidateSet("onefile", "onedir")]
     [string]$Mode = "onefile",
+    [switch]$OfflineASR,
+    [switch]$OfflineTranslation,
     [switch]$SkipFrontendBuild,
     [switch]$RecreateVenv,
     [switch]$SkipSmokeTest
@@ -31,12 +35,18 @@ $DistDir = Join-Path $ProjectRoot "dist"
 $SpecFile = Join-Path $ProjectRoot "MeetingMind.spec"
 $VenvDir = Join-Path $env:LOCALAPPDATA "MeetingMindBuildVenv"
 $WorkDir = Join-Path $env:TEMP "mm_pyinstaller_work"
+$ModelDir = Join-Path $env:LOCALAPPDATA "MeetingMindModels\whisper-small"
+$TranslationDir = Join-Path $env:LOCALAPPDATA "MeetingMindModels\translation"
+if ($Mode -eq "onedir" -and (Test-Path -LiteralPath (Join-Path $DistDir "MeetingMind\MeetingMindData"))) {
+    throw "目标目录内有便携版用户数据。请先备份并移出 MeetingMindData，再更新程序。"
+}
 
 function Resolve-BasePython {
     $candidates = @(
-        "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe",
-        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
         "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
+        "$env:APPDATA\uv\python\cpython-3.12-windows-x86_64-none\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe",
         "$env:APPDATA\uv\python\cpython-3.12.13-windows-x86_64-none\python.exe"
     )
     foreach ($p in $candidates) {
@@ -62,11 +72,11 @@ if (-not $SkipFrontendBuild) {
     Push-Location $FrontendDir
     try {
         if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
-            Write-Host "      检测到缺少 node_modules，正在执行 npm install ..." -ForegroundColor Yellow
-            npm install
-            if ($LASTEXITCODE -ne 0) { throw "npm install 失败 (exit $LASTEXITCODE)" }
+            Write-Host "      检测到缺少 node_modules，正在执行 npm ci ..." -ForegroundColor Yellow
+            npm.cmd ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "npm ci 失败 (exit $LASTEXITCODE)" }
         }
-        npm run build
+        npm.cmd run build
         if ($LASTEXITCODE -ne 0) { throw "npm run build 失败 (exit $LASTEXITCODE)" }
     } finally {
         Pop-Location
@@ -115,6 +125,24 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "      复用已有洁净构建环境 (传 -RecreateVenv 可强制重建)" -ForegroundColor DarkGray
 }
 
+# 老版本构建环境不含人工修订稿的打印渲染器。
+& $VenvPython -m pip install --disable-pip-version-check "markdown-it-py>=3.0,<5"
+if ($LASTEXITCODE -ne 0) { throw "Markdown 打印依赖安装失败" }
+
+if ($OfflineASR -or $OfflineTranslation) {
+    Write-Host "      准备本地模型依赖 ..." -ForegroundColor Yellow
+    & $VenvPython -m pip install -r (Join-Path $ProjectRoot "backend\requirements-offline.txt")
+    if ($LASTEXITCODE -ne 0) { throw "本地模型依赖安装失败" }
+}
+if ($OfflineTranslation) {
+    & $VenvPython (Join-Path $ProjectRoot "scripts\prepare_translation_models.py") $TranslationDir
+    if ($LASTEXITCODE -ne 0) { throw "离线翻译模型准备失败" }
+}
+if ($OfflineASR) {
+    & $VenvPython (Join-Path $ProjectRoot "scripts\prepare_offline_model.py") $ModelDir
+    if ($LASTEXITCODE -ne 0) { throw "离线识别模型下载或校验失败" }
+}
+
 # Ensure build icon exists
 $IconIco = Join-Path $ProjectRoot "assets\app_icon.ico"
 if (-not (Test-Path $IconIco)) {
@@ -128,14 +156,21 @@ if (Test-Path $WorkDir) {
 }
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
+$PreviousMode = $env:MEETINGMIND_BUILD_MODE
+$PreviousModelDir = $env:MEETINGMIND_BUILD_MODEL_DIR
+$PreviousTranslationDir = $env:MEETINGMIND_BUILD_TRANSLATION_DIR
 $env:MEETINGMIND_BUILD_MODE = $Mode
+$env:MEETINGMIND_BUILD_MODEL_DIR = if ($OfflineASR) { $ModelDir } else { $null }
+$env:MEETINGMIND_BUILD_TRANSLATION_DIR = if ($OfflineTranslation) { $TranslationDir } else { $null }
 Push-Location $ProjectRoot
 try {
     & $VenvPython -m PyInstaller --clean --noconfirm --workpath $WorkDir --distpath $DistDir $SpecFile
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败 (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
-    Remove-Item Env:\MEETINGMIND_BUILD_MODE -ErrorAction SilentlyContinue
+    $env:MEETINGMIND_BUILD_MODE = $PreviousMode
+    $env:MEETINGMIND_BUILD_MODEL_DIR = $PreviousModelDir
+    $env:MEETINGMIND_BUILD_TRANSLATION_DIR = $PreviousTranslationDir
 }
 
 if ($Mode -eq "onefile") {
@@ -160,7 +195,7 @@ if (-not $SkipSmokeTest) {
     if (Test-Path $SmokeOut) { Remove-Item -Force $SmokeOut }
     if (Test-Path $SmokeDataDir) { Remove-Item -Recurse -Force $SmokeDataDir }
 
-    $proc = Start-Process -FilePath $ExePath -ArgumentList @(
+    $proc = Start-Process -WindowStyle Hidden -FilePath $ExePath -ArgumentList @(
         "--smoke-test",
         "--port", "0",
         "--data-dir", $SmokeDataDir,
@@ -183,7 +218,7 @@ if (-not $SkipSmokeTest) {
                 Copy-Item -Recurse -Force (Join-Path $DistDir "MeetingMind") (Join-Path $SmokeStageDir "MeetingMind")
                 $StageExe = Join-Path $SmokeStageDir "MeetingMind\MeetingMind.exe"
             }
-            $proc = Start-Process -FilePath $StageExe -ArgumentList @(
+            $proc = Start-Process -WindowStyle Hidden -FilePath $StageExe -ArgumentList @(
                 "--smoke-test",
                 "--port", "0",
                 "--data-dir", $SmokeDataDir,

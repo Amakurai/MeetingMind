@@ -34,7 +34,7 @@ const SOURCE_LABELS: Record<string, string> = {
   audio: '录音转写',
   asr: 'ASR 转写',
   whisper: 'Whisper',
-  local_asr: '本地 ASR',
+  local_asr: '旧版模拟台词 · 请核对',
   realtime: '实时输入',
   websocket: 'WS 实时',
   web_speech: '语音听写',
@@ -492,9 +492,9 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                             {SOURCE_LABELS[seg.source] || seg.source}
                           </span>
                         )}
-                        {seg.confidence != null && (
+                        {seg.source === 'whisper' && seg.confidence != null && seg.confidence > 0 && (
                           <span className="text-[10px] text-slate-400 font-mono">
-                            置信度 {Math.round(seg.confidence * 100)}%
+                            识别评分 {Math.round(seg.confidence * 100)}%
                           </span>
                         )}
                       </div>

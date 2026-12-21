@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   Loader2,
@@ -56,10 +56,21 @@ interface MinutesEditorProps {
   runs: AgentRunLog[];
   liveTraces: ToolTrace[];
   ragCitations: QACitation[];
-  onRefresh: () => Promise<void>;
+  onRefresh: (updated: MinutesDocument) => Promise<void>;
   onOpenEmailModal: () => void;
   onGenerateComplete?: (traces: ToolTrace[], citations?: QACitation[]) => void;
-  onDirtyChange?: (dirty: boolean) => void;
+  onDirtyChange?: (dirty: boolean, discardIfUnchanged?: () => void) => void;
+  writingDisabled?: boolean;
+  onWritingChange?: (writing: boolean) => void;
+}
+
+interface MinutesDraft {
+  baseVersion: number;
+  title: string;
+  summary: string;
+  markdown: string;
+  status: string;
+  changeNote: string;
 }
 
 const TOOL_LABELS: Record<string, string> = {
@@ -86,8 +97,14 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   onOpenEmailModal,
   onGenerateComplete,
   onDirtyChange,
+  writingDisabled,
+  onWritingChange,
 }) => {
-  const { notify } = useToast();
+  const { notify: showToast } = useToast();
+  const mounted = useRef(false);
+  const notify: typeof showToast = (...args) => {
+    if (mounted.current) showToast(...args);
+  };
   const confirm = useConfirm();
   const reportIframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -111,11 +128,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   const [loadingRefs, setLoadingRefs] = useState(false);
 
   // Edit state
-  const [editTitle, setEditTitle] = useState('');
-  const [editSummary, setEditSummary] = useState('');
-  const [editMarkdown, setEditMarkdown] = useState('');
-  const [editStatus, setEditStatus] = useState('draft');
-  const [changeNote, setChangeNote] = useState('');
+  const [draft, setDraft] = useState<MinutesDraft | null>(null);
   const [editorName, setEditorName] = useState('产品经理');
   const [saving, setSaving] = useState(false);
 
@@ -127,51 +140,49 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   const [diffResult, setDiffResult] = useState<MinutesVersionDiff | null>(null);
   const [rollingBack, setRollingBack] = useState<number | null>(null);
 
-  // Reset per-meeting template, refs, report preview, and editor fields when meeting changes
+  const writePending = writingDisabled || generating || saving || rollingBack !== null;
+  const saved: MinutesDraft = {
+    baseVersion: minutes?.current_version ?? 0,
+    title: minutes?.title || `${meetingTitle} - 会议纪要`,
+    summary: minutes?.summary || '',
+    markdown: minutes?.markdown_content || '',
+    status: minutes?.status || 'draft',
+    changeNote: '',
+  };
+  const fields = draft ?? saved;
+  const {
+    title: editTitle, summary: editSummary, markdown: editMarkdown, status: editStatus, changeNote,
+  } = fields;
+  const updateDraft = (change: Partial<MinutesDraft>) =>
+    setDraft((current) => ({ ...(current ?? saved), ...change }));
+  const isDirty = Boolean(
+    minutes && mode === 'markdown' && draft && (
+      editTitle !== saved.title || editSummary !== saved.summary ||
+      editMarkdown !== saved.markdown || editStatus !== saved.status || changeNote !== ''
+    )
+  );
+
   useEffect(() => {
     setSelectedTemplateId(defaultTemplateId ? String(defaultTemplateId) : '');
-    setFetchedRefs([]);
-    setShowRagRefs(false);
-    setReportModalOpen(false);
-    setReportHtml('');
-    setChangeNote('');
-    setMode('structured');
-  }, [meetingId, defaultTemplateId]);
+  }, [defaultTemplateId]);
 
   useEffect(() => {
-    if (minutes) {
-      setEditTitle(minutes.title || `${meetingTitle} - 会议纪要`);
-      setEditSummary(minutes.summary || '');
-      setEditMarkdown(minutes.markdown_content || '');
-      setEditStatus(minutes.status || 'draft');
-    } else {
-      setEditTitle('');
-      setEditSummary('');
-      setEditMarkdown('');
-      setEditStatus('draft');
-    }
-  }, [minutes, meetingTitle]);
+    if (!isDirty && !writePending) setDraft(null);
+  }, [isDirty, writePending]);
 
-  const isDirty = useMemo(() => {
-    if (!minutes || mode !== 'markdown') return false;
-    const baseTitle = minutes.title || `${meetingTitle} - 会议纪要`;
-    const baseSummary = minutes.summary || '';
-    const baseMarkdown = minutes.markdown_content || '';
-    const baseStatus = minutes.status || 'draft';
-    return (
-      editTitle !== baseTitle ||
-      editSummary !== baseSummary ||
-      editMarkdown !== baseMarkdown ||
-      editStatus !== baseStatus
-    );
-  }, [minutes, mode, meetingTitle, editTitle, editSummary, editMarkdown, editStatus]);
+  // A confirmed replacement only covers the draft visible when the request began.
+  const discardIfUnchanged = useCallback(() => {
+    setDraft((current) => (current === draft ? null : current));
+  }, [draft]);
 
   useEffect(() => {
-    onDirtyChange?.(isDirty);
-  }, [isDirty, onDirtyChange]);
+    onDirtyChange?.(isDirty, isDirty ? discardIfUnchanged : undefined);
+  }, [discardIfUnchanged, isDirty, onDirtyChange]);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       onDirtyChange?.(false);
     };
   }, [onDirtyChange]);
@@ -244,14 +255,9 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
         cancelText: '继续编辑',
         tone: 'warning',
       });
-      if (!ok) return;
-      if (minutes) {
-        setEditTitle(minutes.title || `${meetingTitle} - 会议纪要`);
-        setEditSummary(minutes.summary || '');
-        setEditMarkdown(minutes.markdown_content || '');
-        setEditStatus(minutes.status || 'draft');
-      }
+      if (!ok || !mounted.current) return;
     }
+    if (nextMode === 'structured') setDraft(null);
     setMode(nextMode);
   };
 
@@ -261,21 +267,26 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
         title: '重新生成纪要将覆盖当前草稿',
         message: '您有尚未保存的人工编辑内容，重新运行纪要 Agent 将生成全新版本。确定继续吗？',
         confirmText: '确认重新生成',
+        cancelText: '继续编辑',
         tone: 'warning',
       });
-      if (!ok) return;
+      if (!ok || !mounted.current) return;
     }
+    onWritingChange?.(true);
     setGenerating(true);
     try {
       const res = await api.generateMinutes(meetingId, {
         template_id: selectedTemplateId ? Number(selectedTemplateId) : undefined,
+        expected_version: minutes?.current_version ?? 0,
       });
+      discardIfUnchanged();
       onGenerateComplete?.(res.tool_traces || [], res.rag_citations || []);
-      await onRefresh();
+      await onRefresh(res.minutes);
       notify(`全流程纪要 Agent 运行成功，已生成版本 v${res.minutes?.current_version ?? ''}`, 'success');
     } catch (err) {
       notify(`生成纪要失败：${(err as Error).message}`, 'error');
     } finally {
+      onWritingChange?.(false);
       setGenerating(false);
     }
   };
@@ -285,22 +296,32 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
       notify('纪要内容不能为空', 'error');
       return;
     }
+    onWritingChange?.(true);
     setSaving(true);
     try {
       const updated = await api.updateMeetingMinutes(meetingId, {
         title: editTitle.trim() || `${meetingTitle} - 会议纪要`,
         summary: editSummary,
         markdown_content: editMarkdown,
+        expected_version: fields.baseVersion,
         status: editStatus,
         change_note: changeNote.trim() || '人工校对与内容补充',
         created_by: editorName.trim() || '人工编辑',
       });
-      setChangeNote('');
-      await onRefresh();
+      setDraft((current) => {
+        if (!current || current === draft) return null;
+        return {
+          ...current,
+          baseVersion: updated.current_version,
+          changeNote: current.changeNote === changeNote ? '' : current.changeNote,
+        };
+      });
+      await onRefresh(updated);
       notify(`已保存为新版本 v${updated.current_version}`, 'success');
     } catch (err) {
       notify(`保存新版本失败：${(err as Error).message}`, 'error');
     } finally {
+      onWritingChange?.(false);
       setSaving(false);
     }
   };
@@ -390,18 +411,32 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   };
 
   const handleRollback = async (versionNumber: number) => {
+    if (isDirty) {
+      const ok = await confirm({
+        title: `回滚至 v${versionNumber} 将覆盖当前草稿`,
+        message: '回滚成功后将替换未保存的纪要修改，确定继续吗？',
+        confirmText: '确认回滚',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok || !mounted.current) return;
+    }
+    onWritingChange?.(true);
     setRollingBack(versionNumber);
     try {
       const updated = await api.rollbackMinutesVersion(
         meetingId,
         versionNumber,
-        `从版本面板一键回滚至 v${versionNumber}`
+        `从版本面板一键回滚至 v${versionNumber}`,
+        minutes?.current_version ?? 0
       );
-      await onRefresh();
+      discardIfUnchanged();
+      await onRefresh(updated);
       notify(`已回滚至 v${versionNumber}（当前最新版本 v${updated.current_version}）`, 'success');
     } catch (err) {
       notify(`回滚失败：${(err as Error).message}`, 'error');
     } finally {
+      onWritingChange?.(false);
       setRollingBack(null);
     }
   };
@@ -428,7 +463,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
 
           <button
             onClick={() => void handleGenerate()}
-            disabled={generating}
+            disabled={writePending}
             className="h-9 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50"
           >
             {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
@@ -479,7 +514,8 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
               <button
                 type="button"
                 onClick={() => void handleExportMd()}
-                disabled={exportingMd}
+                disabled={exportingMd || writePending || isDirty}
+                title={isDirty ? '请先保存修改，再导出本版正文' : '导出已保存的纪要'}
                 className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
               >
                 {exportingMd ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
@@ -489,7 +525,9 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
               <button
                 type="button"
                 onClick={() => void handleOpenHtmlReport()}
-                className="h-9 px-3 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium inline-flex items-center gap-1.5"
+                disabled={writePending || isDirty}
+                title={isDirty ? '请先保存修改，再预览打印版' : '预览已保存的纪要'}
+                className="disabled:opacity-50 h-9 px-3 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium inline-flex items-center gap-1.5"
               >
                 <Printer className="w-3.5 h-3.5" /> 打印版 HTML 报告
               </button>
@@ -623,7 +661,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
               </p>
               <button
                 onClick={() => void handleGenerate()}
-                disabled={generating}
+                disabled={writePending}
                 className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5"
               >
                 {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
@@ -655,104 +693,112 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                 </p>
               </div>
 
-              {/* Structured Sections */}
-              {sections.length > 0 && (
-                <div>
-                  <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2.5">
-                    章节议题与核心要点 ({sections.length})
-                  </h4>
-                  <div className="space-y-3">
-                    {sections.map((sec, idx) => (
-                      <div key={idx} className="rounded-xl border border-slate-200/80 p-4 bg-white">
-                        <div className="flex items-center justify-between gap-2 mb-2">
-                          <h5 className="text-sm font-semibold text-slate-900">
-                            {idx + 1}. {sec.title}
-                          </h5>
-                          {sec.timestamp && (
-                            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-500 font-mono text-[11px]">
-                              {sec.timestamp}
-                            </span>
-                          )}
-                        </div>
-                        {sec.summary && (
-                          <p className="text-xs text-slate-600 mb-2 leading-relaxed">{sec.summary}</p>
-                        )}
-                        {sec.points && sec.points.length > 0 && (
-                          <ul className="space-y-1.5">
-                            {sec.points.map((pt, j) => (
-                              <li key={j} className="text-xs text-slate-700 flex items-start gap-2 leading-relaxed">
-                                <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0 mt-1.5" />
-                                <span>{pt}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
+              {minutes.prefer_markdown ? (
+                <div className="text-sm text-slate-800 break-words">
+                  <MarkdownRenderer content={minutes.markdown_content} />
+                </div>
+              ) : (
+                <>
+                  {/* Structured Sections */}
+                  {sections.length > 0 && (
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2.5">
+                        章节议题与核心要点 ({sections.length})
+                      </h4>
+                      <div className="space-y-3">
+                        {sections.map((sec, idx) => (
+                          <div key={idx} className="rounded-xl border border-slate-200/80 p-4 bg-white">
+                            <div className="flex items-center justify-between gap-2 mb-2">
+                              <h5 className="text-sm font-semibold text-slate-900">
+                                {idx + 1}. {sec.title}
+                              </h5>
+                              {sec.timestamp && (
+                                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-500 font-mono text-[11px]">
+                                  {sec.timestamp}
+                                </span>
+                              )}
+                            </div>
+                            {sec.summary && (
+                              <p className="text-xs text-slate-600 mb-2 leading-relaxed">{sec.summary}</p>
+                            )}
+                            {sec.points && sec.points.length > 0 && (
+                              <ul className="space-y-1.5">
+                                {sec.points.map((pt, j) => (
+                                  <li key={j} className="text-xs text-slate-700 flex items-start gap-2 leading-relaxed">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0 mt-1.5" />
+                                    <span>{pt}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                    </div>
+                  )}
+
+                  {/* Decisions & Risks Grid */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/30 p-4">
+                      <div className="text-xs font-semibold text-emerald-800 flex items-center gap-1.5 mb-2.5">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        核心决议事项 ({decisions.length})
+                      </div>
+                      {decisions.length === 0 ? (
+                        <p className="text-xs text-slate-400">暂无明确决议记录</p>
+                      ) : (
+                        <ul className="space-y-2">
+                          {decisions.map((d, i) => {
+                            const text =
+                              typeof d === 'string'
+                                ? d
+                                : (d as { decision?: string; content?: string; title?: string }).decision ||
+                                  (d as { content?: string }).content ||
+                                  (d as { title?: string }).title ||
+                                  JSON.stringify(d);
+                            return (
+                              <li key={i} className="text-xs text-slate-800 flex items-start gap-2 leading-relaxed">
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-mono text-[10px] shrink-0">
+                                  D{i + 1}
+                                </span>
+                                <span>{text}</span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-amber-200/80 bg-amber-50/30 p-4">
+                      <div className="text-xs font-semibold text-amber-800 flex items-center gap-1.5 mb-2.5">
+                        <ShieldAlert className="w-4 h-4 text-amber-600" />
+                        风险点与阻塞项 ({risks.length})
+                      </div>
+                      {risks.length === 0 ? (
+                        <p className="text-xs text-slate-400">暂无识别风险项</p>
+                      ) : (
+                        <ul className="space-y-2">
+                          {risks.map((r, i) => {
+                            const text =
+                              typeof r === 'string'
+                                ? r
+                                : (r as { risk?: string; content?: string; title?: string }).risk ||
+                                  (r as { content?: string }).content ||
+                                  (r as { title?: string }).title ||
+                                  JSON.stringify(r);
+                            return (
+                              <li key={i} className="text-xs text-slate-800 flex items-start gap-2 leading-relaxed">
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                                <span>{text}</span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
                   </div>
-                </div>
+                </>
               )}
-
-              {/* Decisions & Risks Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/30 p-4">
-                  <div className="text-xs font-semibold text-emerald-800 flex items-center gap-1.5 mb-2.5">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                    核心决议事项 ({decisions.length})
-                  </div>
-                  {decisions.length === 0 ? (
-                    <p className="text-xs text-slate-400">暂无明确决议记录</p>
-                  ) : (
-                    <ul className="space-y-2">
-                      {decisions.map((d, i) => {
-                        const text =
-                          typeof d === 'string'
-                            ? d
-                            : (d as { decision?: string; content?: string; title?: string }).decision ||
-                              (d as { content?: string }).content ||
-                              (d as { title?: string }).title ||
-                              JSON.stringify(d);
-                        return (
-                          <li key={i} className="text-xs text-slate-800 flex items-start gap-2 leading-relaxed">
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-mono text-[10px] shrink-0">
-                              D{i + 1}
-                            </span>
-                            <span>{text}</span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-amber-200/80 bg-amber-50/30 p-4">
-                  <div className="text-xs font-semibold text-amber-800 flex items-center gap-1.5 mb-2.5">
-                    <ShieldAlert className="w-4 h-4 text-amber-600" />
-                    风险点与阻塞项 ({risks.length})
-                  </div>
-                  {risks.length === 0 ? (
-                    <p className="text-xs text-slate-400">暂无识别风险项</p>
-                  ) : (
-                    <ul className="space-y-2">
-                      {risks.map((r, i) => {
-                        const text =
-                          typeof r === 'string'
-                            ? r
-                            : (r as { risk?: string; content?: string; title?: string }).risk ||
-                              (r as { content?: string }).content ||
-                              (r as { title?: string }).title ||
-                              JSON.stringify(r);
-                        return (
-                          <li key={i} className="text-xs text-slate-800 flex items-start gap-2 leading-relaxed">
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
-                            <span>{text}</span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-              </div>
             </div>
           ) : (
             /* Markdown Editor + Live Split / Preview Mode */
@@ -763,7 +809,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                   <input
                     type="text"
                     value={editTitle}
-                    onChange={(e) => setEditTitle(e.target.value)}
+                    onChange={(e) => updateDraft({ title: e.target.value })}
                     className="w-full h-9 px-3 rounded-lg border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
                   />
                 </div>
@@ -771,7 +817,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                   <label className="block font-medium text-slate-700 mb-1">审核状态</label>
                   <select
                     value={editStatus}
-                    onChange={(e) => setEditStatus(e.target.value)}
+                    onChange={(e) => updateDraft({ status: e.target.value })}
                     className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
                   >
                     <option value="draft">草稿 (draft)</option>
@@ -786,7 +832,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                 <textarea
                   rows={2}
                   value={editSummary}
-                  onChange={(e) => setEditSummary(e.target.value)}
+                  onChange={(e) => updateDraft({ summary: e.target.value })}
                   className="w-full p-2.5 rounded-xl border border-slate-200 leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
                 />
               </div>
@@ -830,7 +876,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                     <textarea
                       rows={16}
                       value={editMarkdown}
-                      onChange={(e) => setEditMarkdown(e.target.value)}
+                      onChange={(e) => updateDraft({ markdown: e.target.value })}
                       className="w-full p-3 rounded-xl border border-slate-200 font-mono text-xs leading-relaxed text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
                     />
                   )}
@@ -857,13 +903,13 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                 <input
                   type="text"
                   value={changeNote}
-                  onChange={(e) => setChangeNote(e.target.value)}
+                  onChange={(e) => updateDraft({ changeNote: e.target.value })}
                   placeholder="填写本次修订变更说明（例如：补充灰度上线截止日期与风险对策）"
                   className="h-9 flex-1 min-w-[200px] px-3 rounded-lg border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
                 />
                 <button
                   onClick={() => void handleSaveNewVersion()}
-                  disabled={saving}
+                  disabled={writePending}
                   className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
@@ -968,7 +1014,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                           {!isCurrent && (
                             <button
                               onClick={() => void handleRollback(ver.version_number)}
-                              disabled={rollingBack === ver.version_number}
+                              disabled={writePending}
                               className="px-2 py-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 text-[11px] text-amber-800 font-medium inline-flex items-center gap-1 disabled:opacity-50"
                             >
                               {rollingBack === ver.version_number ? (

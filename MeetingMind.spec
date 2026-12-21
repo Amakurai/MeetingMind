@@ -8,7 +8,7 @@ and directory (`MEETINGMIND_BUILD_MODE=onedir` -> dist/MeetingMind/MeetingMind.e
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dynamic_libs, copy_metadata
 
 PROJECT_ROOT = Path(SPECPATH).resolve()
 BACKEND_DIR = PROJECT_ROOT / "backend"
@@ -17,7 +17,7 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 UPLOADS_DIR = BACKEND_DIR / "uploads"
 
 BUILD_MODE = os.environ.get("MEETINGMIND_BUILD_MODE", "onefile").strip().lower()
-if BUILD_MODE not in {"onefile", "onedir"}:
+if BUILD_MODE not in {"onefile", "onedir", "both"}:
     BUILD_MODE = "onefile"
 
 if not (FRONTEND_DIST_DIR / "index.html").is_file():
@@ -52,13 +52,15 @@ hiddenimports = [
     "app.core.database",
     "app.models",
     "app.models.entities",
-    "app.models.schemas",
+    "app.schemas.api_schemas",
     "app.routers",
     "app.routers.admin",
     "app.routers.transcription",
     "app.routers.knowledge",
     "app.routers.agent",
     "app.services",
+    "app.services.asr_service",
+    "app.services.offline_translation",
     "app.services.transcription_service",
     "app.services.rag_service",
     "app.services.agent_service",
@@ -91,7 +93,6 @@ hiddenimports = [
     "websockets.legacy.server",
     "websockets.asyncio",
     "websockets.asyncio.server",
-    "websockets.sansio",
     "websockets.server",
     "sqlalchemy.dialects.sqlite",
     "sqlalchemy.sql.default_comparator",
@@ -138,7 +139,6 @@ excludes = [
     "_tkinter",
     "matplotlib",
     "scipy",
-    "numpy",
     "pandas",
     "PySide6",
     "PyQt6",
@@ -158,6 +158,42 @@ excludes = [
     "sphinx",
 ]
 
+model_dir = os.environ.get("MEETINGMIND_BUILD_MODEL_DIR", "").strip()
+translation_dir = os.environ.get("MEETINGMIND_BUILD_TRANSLATION_DIR", "").strip()
+if translation_dir:
+    for direction in ("zh-en", "en-zh"):
+        for name in ("config.json", "model.bin", "shared_vocabulary.json", "source.spm", "target.spm",
+                     "LICENSE", "NOTICE.txt", "README.md", "SHA256SUMS"):
+            datas.append((str(Path(translation_dir) / direction / name), f"translation/{direction}"))
+    hiddenimports += ["sentencepiece", "sentencepiece._sentencepiece"]
+    datas += copy_metadata("sentencepiece")
+else:
+    excludes += ["sentencepiece"]
+
+if model_dir or translation_dir:
+    binaries += collect_dynamic_libs("ctranslate2")
+    datas += copy_metadata("ctranslate2")
+    datas += copy_metadata("numpy")
+else:
+    excludes += ["numpy", "ctranslate2"]
+
+if model_dir:
+    # Bundle only the four verified model artifacts, never a whole local cache.
+    for name in ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt"):
+        datas.append((str(Path(model_dir) / name), "whisper_model"))
+    datas.append((str(PROJECT_ROOT / "docs" / "Whisper-LICENSE.txt"), "whisper_model"))
+    datas += collect_data_files("faster_whisper", includes=["assets/*.onnx"])
+    datas += collect_data_files("opencc")
+    for name in ("faster-whisper", "onnxruntime", "opencc-python-reimplemented",
+                 "huggingface-hub", "tokenizers", "av"):
+        datas += copy_metadata(name)
+    hiddenimports += [
+        "faster_whisper", "av", "onnxruntime", "opencc", "ctranslate2.models",
+        "huggingface_hub._snapshot_download", "huggingface_hub.file_download",
+    ]
+else:
+    excludes += ["faster_whisper", "onnxruntime", "opencc", "av"]
+
 icon_path = str(ASSETS_DIR / "app_icon.ico") if (ASSETS_DIR / "app_icon.ico").is_file() else None
 
 a = Analysis(
@@ -176,7 +212,7 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
-if BUILD_MODE == "onefile":
+if BUILD_MODE in {"onefile", "both"}:
     exe = EXE(
         pyz,
         a.scripts,
@@ -198,7 +234,7 @@ if BUILD_MODE == "onefile":
         entitlements_file=None,
         icon=icon_path,
     )
-else:
+if BUILD_MODE in {"onedir", "both"}:
     exe = EXE(
         pyz,
         a.scripts,

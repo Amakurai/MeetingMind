@@ -153,7 +153,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
           <button
             onClick={handleTranslate}
-            disabled={translating || (segments.length === 0 && !minutes)}
+            disabled={translating || sourceLang === targetLang || (segments.length === 0 && !minutes)}
             className="h-9 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-2 shadow-sm transition-all disabled:opacity-50"
           >
             {translating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
@@ -162,6 +162,11 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
         </div>
       </div>
 
+      <p className="text-xs text-slate-600">
+        {sourceLang === targetLang
+          ? '请选择不同的源语言和目标语言。'
+          : '机器译文请对照原文核对人名、金额和日期。标有「词表参考」的内容只做了词语替换。'}
+      </p>
       {/* Transcripts Bilingual Cards */}
       {viewMode === 'transcripts' ? (
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-soft overflow-hidden">
@@ -221,7 +226,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                         <p className="text-sm text-slate-700 leading-relaxed">{seg.translated_text}</p>
                       ) : (
                         <p className="text-xs text-slate-400 italic">
-                          尚未翻译，点击右上角「AI 双语翻译与润色」生成高质量双语译文
+                          尚未翻译，点击右上角「AI 双语翻译与润色」生成参考译文
                         </p>
                       )}
                     </div>
