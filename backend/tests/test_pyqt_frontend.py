@@ -264,12 +264,28 @@ def test_knowledge_rag_search_and_admin_connectivity(qtbot, live_pyqt_server: st
         kb._run_rag_search()
         qtbot.waitUntil(
             lambda: (not kb.rag_scroll.isHidden())
-            and "命中" in kb.rag_meta_lbl.text()
-            and kb.rag_hits_lay.count() >= 1,
+            and kb.rag_hits_lay.count() >= 1
+            and kb.rag_meta_lbl.text() == f"匹配 {kb.rag_hits_lay.count()} 条",
             timeout=8000,
         )
+        assert kb.stack.isHidden() and not kb.rag_clear_btn.isHidden()
+        kb.rag_clear_btn.click()
+        assert not kb.stack.isHidden() and kb.rag_scroll.isHidden() and not kb.rag_meta_lbl.text()
         kb.shutdown()
         kb.close()
+
+        from qt_frontend.views.admin_view import _AgentDefinitionsDialog
+        prompts, tools = client.get_agent_definitions()
+        assert {"summary", "sections", "risks", "decisions", "action_items", "translation_polish"} <= {
+            p["key"] for p in prompts
+        }
+        inspector = _AgentDefinitionsDialog(prompts, tools, None)
+        qtbot.addWidget(inspector)
+        assert "rag_context" in inspector.viewer.toPlainText()
+        inspector.mode.widget("tools").click()
+        assert inspector.choose.count() == len(tools)
+        assert tools[0]["description"] in inspector.viewer.toPlainText()
+        inspector.close()
 
         adm = AdminInterface(client)
         qtbot.addWidget(adm)
@@ -386,4 +402,124 @@ def test_meeting_dialog_timezone_roundtrip_and_email_and_caption_in_place(qtbot,
         wb.shutdown()
         wb.close()
     finally:
+        client.close()
+
+
+def test_demo_minutes_review_and_followup(qtbot, live_pyqt_server: str, monkeypatch) -> None:
+    """The text route works end to end even when neither speech model is installed."""
+    import json
+
+    import qt_frontend.views.workbench_view as work
+    from qt_frontend.api_client import BackendClient
+    from qt_frontend.dialogs.voice_qa_dialog import VoiceQADialog
+
+    client = BackendClient(live_pyqt_server)
+    wb = work.WorkbenchInterface(client)
+    qtbot.addWidget(wb)
+
+    def idle():
+        qtbot.waitUntil(lambda: not wb.busy and not wb._loading and not wb._workers._workers, timeout=18000)
+
+    monkeypatch.setattr(work, "confirm_dialog", lambda *_a, **_kw: False)
+    try:
+        wb.start_sample("text", client.get_settings())
+        idle()
+        mid = wb._meeting_id
+        assert mid and len(wb._segments) == 5 and wb._next_action == "generate"
+        wb.next_btn.click()
+        idle()
+        original = wb._minutes
+        assert len(json.loads(original["decisions_json"])) == len(json.loads(original["risks_json"])) == 1
+        assert original["current_version"] == 1
+        evidence = wb.evidence_browser.toPlainText()
+        assert "会议大脑 → MeetingMind" in evidence and "检索到的资料" in evidence
+        assert "整理 → 纠偏 → 检索 → 纪要 → 待办" in evidence
+        assert len(wb._act_checks) == 2
+        wb._switch_minutes_mode(1)
+        summary = "在教室试用双语字幕，网络不稳定时使用备用录音。"
+        wb.card_summary_edit.setPlainText(summary)
+        assert wb.has_unsaved_or_recording and not wb.can_change_meeting()
+        wb.min_save_btn.click()
+        idle()
+        assert wb._minutes["summary"] == summary
+        assert wb._minutes["current_version"] == 2 and len(wb._versions) == 2
+        assert summary in wb.diff_browser.toPlainText()
+        assert wb._minutes["decisions_json"] == original["decisions_json"]
+        assert wb._minutes["risks_json"] == original["risks_json"]
+        assert "行动待办清单" in wb._minutes["markdown_content"]
+        qa = VoiceQADialog(client, wb._meeting)
+        qtbot.addWidget(qa)
+        qa.ask_question("请问这次会议有哪些代办事项，分别由谁负责？")
+        qtbot.waitUntil(lambda: bool(qa._history) and qa.send_btn.isEnabled(), timeout=12000)
+        assert len(qa._current_card._sql_data["rows"]) == 2
+        assert all(name in qa._current_card.answer_text for name in ("王老师", "李老师"))
+        qa.close()
+        wb.go_to("actions")
+        first, second = [aid for aid, _ in wb._act_checks]
+        wb._act_checks[0][1].click()
+        assert wb._next_action == "confirm" and "勾选" in wb.next_btn.text()
+        monkeypatch.setattr(work, "confirm_dialog", lambda *_a, **_kw: True)
+        wb.next_btn.click()
+        idle()
+        assert [aid for aid, _ in wb._act_checks] == [second]
+        client.update_action_item(second, {"status": "completed"})
+        wb.next_btn.click()  # The other window finished it before the stale selection arrived.
+        idle()
+        states = {a["id"]: a["status"] for a in wb._action_items}
+        assert states == {first: "confirmed", second: "completed"}
+        body = client.generate_email_draft(mid, {"language": "zh"})["body_markdown"]
+        assert body.count(summary) == 1 and "核心议题与章节要点" not in body
+        assert len(client.list_email_drafts(mid)) == 1
+    finally:
+        wb.shutdown()
+        client.close()
+
+
+def test_demo_live_text_preserves_translation_and_proofread(qtbot, live_pyqt_server: str, monkeypatch) -> None:
+    import qt_frontend.views.workbench_view as work
+    from qt_frontend.api_client import BackendClient
+
+    client = BackendClient(live_pyqt_server)
+    wb = work.WorkbenchInterface(client)
+    qtbot.addWidget(wb)
+
+    def idle():
+        qtbot.waitUntil(lambda: not wb.busy and not wb._loading and not wb._workers._workers, timeout=15000)
+
+    try:
+        mid = client.create_meeting({"title": "同步与校对测试", "language": "zh", "target_language": "en"})["id"]
+        wb.load_meeting(mid)
+        idle()
+        wb._settings = {}
+        wb.push_txt_edit.setText("第一句发言。")
+        wb._push_realtime_line()
+        idle()
+        assert len(wb._segments) == 1
+        seg = wb._segments[0]
+        wb.bi_table.item(0, 2).setText("First sentence.")
+        wb.push_txt_edit.setText("第二句发言。")
+        wb._push_realtime_line()
+        idle()
+        wb._on_ws_segment(dict(wb._segments[-1]), False)
+        wb.load_meeting(mid)
+        idle()
+        assert len(wb._segments) == wb.bi_table.rowCount() == 2
+        assert wb.bi_table.item(0, 2).text() == "First sentence." and wb._has_translation_draft()
+        wb._save_bilingual_row(0, seg["id"])
+        idle()
+        assert not wb._has_translation_draft()
+        wb.tr_table.selectRow(0)
+        wb.seg_text_edit.setPlainText("校对后的发言。")
+        assert wb._segment_dirty()
+        monkeypatch.setattr(work, "toast_warning", lambda *args, **kwargs: None)
+        wb._correct_terminology()
+        assert not wb.busy and wb._segment_dirty()
+        wb.seg_save_btn.click()
+        idle()
+        assert wb.tr_table.item(0, 3).text() == "校对后的发言。"
+        assert not wb._segments[0]["translated_text"]
+        wb.tr_table.selectRow(0)
+        assert wb._selected_seg_id == seg["id"]
+    finally:
+        wb.shutdown()
         client.close()

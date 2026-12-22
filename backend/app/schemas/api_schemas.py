@@ -388,6 +388,7 @@ class ActionItemRead(ORMBase):
 class ActionItemBatchConfirmRequest(BaseModel):
     ids: list[int] = Field(..., min_length=1)
     status: str = "confirmed"
+    pending_only: bool = False
 
 
 class ActionItemBatchConfirmResponse(BaseModel):
@@ -678,6 +679,8 @@ class SystemSettingsRead(BaseModel):
     has_embedding_api_key: bool = False
     has_asr_api_key: bool = False
     has_offline_model: bool = False
+    offline_translation_pairs: list[str] = Field(default_factory=list)
+    asr_target: str = ""
     extra: dict[str, str] = Field(default_factory=dict)
 
 

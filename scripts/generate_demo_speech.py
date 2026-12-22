@@ -1,7 +1,7 @@
-"""Generate genuine spoken Mandarin & English 16kHz mono PCM WAV recordings for seeded meetings.
+"""Generate synthetic Mandarin & English 16kHz mono PCM WAV recordings for seeded meetings.
 
 Uses Windows built-in offline SAPI speech synthesis (Microsoft Huihui Desktop for zh-CN,
-Microsoft Zira Desktop for en-US) so pre-seeded meetings contain real human-like speech
+Microsoft Zira Desktop for en-US) so pre-seeded meetings contain synthesized speech
 that can be played back and transcribed by Whisper / cloud ASR instead of electronic tones.
 """
 
@@ -18,6 +18,21 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 UPLOADS_DIR = PROJECT_ROOT / "backend" / "uploads"
 
 SCRIPTS: list[dict[str, str]] = [
+    {
+        "filename": "demo_question.wav",
+        "voice_hint": "huihui",
+        "lang_hint": "804",
+        "text": "请帮我查询一下这次会议有哪些待办事项，分别由谁负责？",
+    },
+    {
+        "filename": "demo_lesson.wav",
+        "voice_hint": "huihui",
+        "lang_hint": "804",
+        "text": (
+            "大家好，今天讨论会议大脑的课堂测试。我们决定，先在教室试用双语字幕。"
+            "当前的风险是网络不稳定。请王老师在周五前提交测试报告。请李老师在周四前准备备用录音。"
+        ),
+    },
     {
         "filename": "demo_meeting_weekly.wav",
         "voice_hint": "huihui",

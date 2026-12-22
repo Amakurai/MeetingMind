@@ -21,6 +21,7 @@ param(
     [string]$Mode = "onefile",
     [switch]$OfflineASR,
     [switch]$OfflineTranslation,
+    [switch]$Demo,
     [switch]$SkipFrontendBuild,
     [switch]$RecreateVenv,
     [switch]$SkipSmokeTest
@@ -125,7 +126,7 @@ if (-not (Test-Path $VenvPython)) {
 # 增量补齐 PyQt6 Fluent 桌面框架、Markdown 渲染、PDF 与 DOCX 知识库解析依赖（兼容复用的老构建环境）。
 & $VenvPython -m pip install --disable-pip-version-check `
     "PyQt6>=6.7.0" "PyQt6-Fluent-Widgets>=1.7.0" `
-    "markdown-it-py>=3.0,<5" "pypdf>=4.0.0" "python-docx>=1.1.0"
+    "markdown-it-py>=3.0,<5" "pypdf>=4.0.0" "python-docx>=1.1.0" "setuptools<81"
 if ($LASTEXITCODE -ne 0) { throw "PyQt6 Fluent 与文档解析依赖安装失败" }
 
 if ($OfflineASR -or $OfflineTranslation) {
@@ -156,6 +157,8 @@ if (Test-Path $WorkDir) {
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
 $PreviousMode = $env:MEETINGMIND_BUILD_MODE
+$PreviousDemo = $env:MEETINGMIND_BUILD_DEMO
+$env:MEETINGMIND_BUILD_DEMO = if ($Demo) { "1" } else { $null }
 $PreviousModelDir = $env:MEETINGMIND_BUILD_MODEL_DIR
 $PreviousTranslationDir = $env:MEETINGMIND_BUILD_TRANSLATION_DIR
 $env:MEETINGMIND_BUILD_MODE = $Mode
@@ -168,6 +171,7 @@ try {
 } finally {
     Pop-Location
     $env:MEETINGMIND_BUILD_MODE = $PreviousMode
+    $env:MEETINGMIND_BUILD_DEMO = $PreviousDemo
     $env:MEETINGMIND_BUILD_MODEL_DIR = $PreviousModelDir
     $env:MEETINGMIND_BUILD_TRANSLATION_DIR = $PreviousTranslationDir
 }
@@ -212,12 +216,16 @@ if (-not $SkipSmokeTest) {
         $UsedStage = $true
     }
 
-    $proc = Start-Process -WindowStyle Hidden -FilePath $SmokeTargetExe -ArgumentList @(
+    $SmokeArguments = @(
         "--smoke-test",
         "--port", "0",
-        "--data-dir", $SmokeDataDir,
-        "--smoke-out", $SmokeOut
-    ) -Wait -PassThru
+        "--data-dir", ('"{0}"' -f $SmokeDataDir),
+        "--smoke-out", ('"{0}"' -f $SmokeOut)
+    )
+    if ($Demo -and $OfflineASR -and $OfflineTranslation) {
+        $SmokeArguments += "--smoke-demo"
+    }
+    $proc = Start-Process -WindowStyle Hidden -FilePath $SmokeTargetExe -ArgumentList $SmokeArguments -Wait -PassThru
 
     if ($UsedStage) {
         Remove-Item -Recurse -Force $SmokeStageDir -ErrorAction SilentlyContinue

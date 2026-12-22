@@ -15,8 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from qt_frontend.api_client import BackendClient, TaskWorker, TranscriptWsWorker
-from qt_frontend.audio_helper import WavMicRecorder
+from qt_frontend.api_client import BackendClient, TranscriptWsWorker
 from qt_frontend.theme import LANG_LABELS, format_seconds
 
 
@@ -24,6 +23,7 @@ class FloatingCaptionWindow(QWidget):
     """Frameless, translucent, always-on-top desktop subtitle bar floating over Zoom/Teams/PPT."""
 
     segment_captured = pyqtSignal(dict)
+    live_toggle_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -38,12 +38,10 @@ class FloatingCaptionWindow(QWidget):
         self._font_size = 14
         self._drag_pos: QPoint | None = None
         self._pinned = True
-        self._workers: list[TaskWorker] = []
-
         self._ws_worker: TranscriptWsWorker | None = None
-        self._mic_recorder = WavMicRecorder(self)
-        self._mic_recorder.chunk_ready.connect(self._on_mic_chunk)
-        self._mic_recorder.error_occurred.connect(self._on_mic_error)
+        self._live_active = False
+        self._started_here = False
+        self._connected = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -189,47 +187,39 @@ class FloatingCaptionWindow(QWidget):
         self._ws_worker.start()
 
     def _on_ws_status(self, ok: bool) -> None:
+        self._connected = ok
         self.dot_label.setStyleSheet(f"color: {'#10B981' if ok else '#F59E0B'}; font-size: 11px;")
-        self.status_label.setText("实时流已同步" if ok else "正在重连…")
+        if not self._live_active:
+            self.status_label.setText("字幕已连接" if ok else "正在重连…")
 
     def _on_ws_segment(self, seg: dict[str, Any], _replace: bool) -> None:
         self.update_caption(seg)
 
     def toggle_live_mic(self) -> None:
-        if self._mic_recorder.is_recording:
-            self._mic_recorder.stop_chunk_stream()
-            self.mic_btn.setText("麦克风实时同传")
-            self.mic_btn.setStyleSheet(
-                "QPushButton { background: rgba(255,255,255,18); color: #F4F4F5; "
-                "border: 1px solid rgba(255,255,255,28); border-radius: 5px; padding: 3px 9px; font-size: 11px; }"
-            )
-            self.status_label.setText("已停止收音")
-            return
-        if self._mic_recorder.start_chunk_stream(chunk_sec=4.0):
+        # The workbench owns the single recorder and the ordered upload queue.
+        starting = not self._live_active
+        self.live_toggle_requested.emit()
+        self._started_here = starting and self._live_active
+
+    def set_live_state(self, recording: bool, can_start: bool, pending: int = 0) -> None:
+        self._live_active = recording
+        self.mic_btn.setEnabled(recording or can_start)
+        if recording:
             self.mic_btn.setText("停止同传收音")
             self.mic_btn.setStyleSheet(
                 "QPushButton { background: #BE123C; color: #FFFFFF; border: 1px solid #FB7185; "
                 "border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: 600; }"
             )
-            self.status_label.setText("收音中（每 4 秒识别）")
-
-    def _on_mic_chunk(self, wav_bytes: bytes, offset_sec: float) -> None:
-        mid = int(self._meeting["id"])
-        lang = self._meeting.get("language") or "zh"
-        worker = TaskWorker(
-            self._client.upload_live_audio_chunk,
-            mid,
-            wav_bytes,
-            speaker_name="现场发言",
-            language=lang,
-            auto_translate=True,
-            offset_sec=offset_sec,
-        )
-        worker.finished_ok.connect(self._on_chunk_uploaded)
-        worker.failed.connect(lambda err: self.status_label.setText(f"分片异常：{err}"))
-        self._workers.append(worker)
-        worker.finished.connect(lambda w=worker: self._workers.remove(w) if w in self._workers else None)
-        worker.start()
+            self.status_label.setText("收音中 · 按停顿分段")
+        else:
+            self._started_here = False
+            self.mic_btn.setText("麦克风实时同传")
+            self.mic_btn.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,18); color: #F4F4F5; "
+                "border: 1px solid rgba(255,255,255,28); border-radius: 5px; padding: 3px 9px; font-size: 11px; }"
+            )
+            self.status_label.setText(f"正在处理剩余 {pending} 段" if pending else
+                                      "字幕已连接" if self._connected else "正在重连…")
 
     def _on_chunk_uploaded(self, res: dict[str, Any]) -> None:
         segs = res.get("segments") or []
@@ -237,13 +227,6 @@ class FloatingCaptionWindow(QWidget):
             self.update_caption(segs[-1])
             for seg in segs:
                 self.segment_captured.emit(seg)
-        elif res.get("status") in ("audio_only", "unavailable"):
-            if self._mic_recorder.is_recording:
-                self.toggle_live_mic()
-            self.status_label.setText(res.get("message") or "未配置可用 ASR 引擎")
-
-    def _on_mic_error(self, msg: str) -> None:
-        self.status_label.setText(msg[:48])
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
@@ -267,11 +250,13 @@ class FloatingCaptionWindow(QWidget):
         self._drag_pos = None
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        self._mic_recorder.stop_chunk_stream()
+        if self._started_here and self._live_active:
+            self.live_toggle_requested.emit()
         if self._ws_worker is not None:
-            self._ws_worker.stop()
-            self._ws_worker.wait(1500)
-            self._ws_worker = None
-        for w in list(self._workers):
-            w.wait(1500)
+            ws, self._ws_worker = self._ws_worker, None
+            ws.stop()
+            if not ws.wait(200):
+                from PyQt6.QtWidgets import QApplication
+                ws.setParent(QApplication.instance())
+                ws.finished.connect(ws.deleteLater)
         super().closeEvent(event)

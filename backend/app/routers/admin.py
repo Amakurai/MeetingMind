@@ -19,7 +19,8 @@ from app.core.config import (
     update_runtime_settings,
     utc_now,
 )
-from app.services.asr_service import bundled_model
+from app.services.asr_service import bundled_model, recognition_target
+from app.services.offline_translation import model_path
 from app.services.minutes_content import apply_text_revision
 from app.services.transcription_service import cleanup_uploaded_audio_file
 from app.core.database import get_db
@@ -340,6 +341,10 @@ def _build_settings_response(raw: dict[str, str]) -> SystemSettingsRead:
         embedding_model=raw.get("embedding_model", "text-embedding-3-small"),
         asr_mode=raw.get("asr_mode", "local"),
         has_offline_model=bundled_model() is not None,
+        offline_translation_pairs=[
+            f"{src}-{dst}" for src, dst in (("zh", "en"), ("en", "zh")) if model_path(src, dst)
+        ],
+        asr_target=recognition_target(raw),
         asr_base_url=raw.get("asr_base_url", "https://api.openai.com/v1"),
         asr_model=raw.get("asr_model", "whisper-1"),
         default_language=raw.get("default_language", "zh"),
@@ -1588,6 +1593,8 @@ def batch_confirm_action_items(
         .all()
     )
     now = utc_now()
+    if payload.pending_only:
+        items = [item for item in items if item.status == "pending_confirm"]
     for item in items:
         item.status = payload.status
         item.updated_at = now

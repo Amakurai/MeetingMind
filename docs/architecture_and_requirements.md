@@ -13,7 +13,7 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
 
 ### 1.2 核心功能需求（FR）
 1. **FR-1 语音转写与准实时同传（ASR & Realtime）**
-   - 支持音频文件上传（WAV/MP3/M4A/OGG/WEBM/FLAC），纯标准库真实解析 WAV 时长与能量分段，并内置 3 份 16kHz 单声道真实中英文人声演示 WAV。
+   - 支持音频文件上传（WAV/MP3/M4A/OGG/WEBM/FLAC），解析 WAV 时长与能量分段。内置 5 份 16 kHz 单声道 SAPI 合成样例，包括三段预置会议短录音、一次课堂测试会议和一段语音问题。预置会议的展示稿和短录音不逐句对应。
    - 录音使用配置的本地 faster-whisper 或云端 OpenAI Whisper 识别服务；支持**准实时麦克风分片同传**（`POST /api/meetings/{id}/transcripts/live-chunk` + 静音门限跳过，不覆盖会议主录音）与独立语音提问转写（`POST /api/asr/transcribe-snippet`）。
    - 支持实时文本/语音片段推流（REST + WebSocket `/ws/meetings/{id}/transcript`）、人工逐句校对（含参会人关联、起止时间微调、批量替换说话人、合并相邻片段）、单段与纪要译文内联校对、音频时间戳联动回放及 SRT/TXT/JSON 字幕导出。
 2. **FR-2 统一会议知识库与混合 RAG 检索（Knowledge & Hybrid RAG）**
@@ -22,14 +22,14 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
    - 纯 Python 中英文混合分词 + 段落 overlap 智能切片 + **BM25 + TF-IDF 余弦向量混合打分**（可选 Embedding API 增强）。
    - 支持文档增删改查、文件上传入库、术语别名维护、智能术语挖掘、模板管理、统一检索调试与索引重建。
 3. **FR-3 大模型服务、提示词工程与纪要 Agent 编排（LLM & Agent）**
-   - 完整提示词库（口语转写整理 `TRANSCRIPT_ORGANIZE_PROMPT`、上下文术语纠偏 `TERMINOLOGY_CORRECTION_PROMPT`、摘要、章节、决议、待办、风险、双语翻译润色、SQL Agent、流式问答、邮件草稿），均已打通真实 LLM 调用路径与高质量离线确定性降级引擎。
+   - 完整提示词库（口语转写整理 `TRANSCRIPT_ORGANIZE_PROMPT`、上下文术语纠偏 `TERMINOLOGY_CORRECTION_PROMPT`、摘要、章节、决议、待办、风险、双语翻译润色、SQL Agent、流式问答、邮件草稿），可在「Agent 审计 → 提示词与工具」查看模板。配置兼容服务后可使用文本大模型。默认离线演示使用规则提取、转写及知识检索和 SQL 查询，候选资料供人工核对。
    - 封装 9 大标准 OpenAI Function-Calling 工具 Schema（`GET /api/agent/tools`），落库全链路调用轨迹（`AgentRunLog`）；流式语音问答在配置 LLM 时采用最多两轮真实 Function-Calling 循环（`chat_with_tools`）自主编排 `search_meeting_transcripts`、`retrieve_knowledge`、`meeting_sql_agent`，离线自动切换规则路由。
    - 纪要生成通过 `POST /api/agent/meetings/{id}/generate-minutes/stream` 推送真实 5 阶段 SSE 进度；纪要支持可视化结构化卡片双向同步编辑、多版本快照（`MinutesVersion`）、任意两版本 Unified Diff 对比与一键回滚。
    - 跟进邮件草稿支持定制语气/补充说明、在线编辑保存（`PUT`）、删除（`DELETE`）、标准 RFC 5322 `.eml` 导出（含纯文本 + HTML 多部分体）与 `mailto:` 客户端唤起。
 4. **FR-4 现代会议工作台（Frontend Workbench）**
-   - 集成录音上传与准实时同传收音、沉浸式双语字幕大屏、左右双语对照与内联校对、可视化卡片/Markdown 纪要与版本控制、Agent 工具调用轨迹与 RAG 引用可视化、待办批量确认、会议元信息与参会人在线管理，以及悬浮麦克风直录 SSE 流式语音问答抽屉。
+   - 会议大厅提供录音和文字两个示例入口。原生工作台分为录音与转写、纪要与版本、双语对照、确认待办。悬浮窗和工作台共用收音，问答采用语音转写加 SSE 流式回复。支持 F1 分步讲解，支持从待办回到原句核对。
 5. **FR-5 企业级后台管理（Admin Console）**
-   - 仪表盘统计总览与多维图表分析，以及组织（含多跳循环父级防呆校验）、会议室（含排期冲突实时检测与 HTTP 409 强制保护）、参会人、会议、纪要（状态筛选与在线审校发布归档）、待办事项、**全局 Agent 运行审计（`GET /api/admin/agent-runs`）**、动态系统配置（LLM / Embedding / ASR 独立配置与三目标连通性检测、默认语言偏好）8 大模块完整治理与轻量分页。
+   - 仪表盘统计总览与多维图表分析，以及组织（含多跳循环父级防呆校验）、会议室（含排期冲突实时检测与 HTTP 409 强制保护）、参会人、会议、纪要（状态筛选与在线审校发布归档）、待办事项、**全局 Agent 运行审计（`GET /api/admin/agent-runs`）**、动态系统配置（LLM / Embedding / ASR 独立配置与三目标连通性检测、默认语言偏好）。桌面端将统计图表独立为一个标签，共 9 个标签。
 
 ### 1.3 非功能需求（NFR）
 - **离线能力**。带模型构建可使用 Whisper small 和 OPUS-MT 中英互译。无模型构建保留文字稿导入、规则提取与本地检索。词表参考与模型译文在界面中区分，详见[离线工作流](offline-workflow.md)。
@@ -276,7 +276,7 @@ erDiagram
 │   ├── requirements.txt                   # 纯Python/预编译轮子依赖
 │   ├── pyproject.toml / pytest.ini        # 项目元信息与测试配置
 │   ├── data/meetingmind.db                # SQLite 本地数据库（自动创建与幂等升级）
-│   ├── uploads/                           # 会议音频持久化目录（含3份预置演示WAV）
+│   ├── uploads/                           # 会议音频持久化目录（3 份预置短音频及 2 份演示 WAV）
 │   ├── app/
 │   │   ├── main.py                        # FastAPI 入口、CORS(15173/5173)、lifespan、路由动态挂载
 │   │   ├── core/

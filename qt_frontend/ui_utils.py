@@ -32,13 +32,13 @@ def format_error(err: Any) -> str:
     return str(err)
 
 
-def toast_success(parent: QWidget, title: str, content: str = "", duration: int = 2600) -> None:
+def toast_success(parent: QWidget, title: str, content: str = "", duration: int = 1850) -> None:
     InfoBar.success(
         title=title,
         content=content,
         orient=Qt.Orientation.Horizontal,
         isClosable=True,
-        position=InfoBarPosition.TOP_RIGHT,
+        position=InfoBarPosition.BOTTOM_LEFT,
         duration=duration,
         parent=parent.window() or parent,
     )
@@ -135,14 +135,14 @@ class WorkerPool:
 class MetricLedger(QFrame):
     """Unified Win11 horizontal KPI ledger strip with baseline-aligned metrics and hairline dividers."""
 
-    def __init__(self, columns: list[tuple[str, str]], parent: QWidget | None = None) -> None:
+    def __init__(self, columns: list[tuple[str, str]], parent: QWidget | None = None, *, compact: bool = False) -> None:
         super().__init__(parent)
         self.setObjectName("MetricLedger")
         self._value_labels: dict[str, QLabel] = {}
         self._sub_labels: dict[str, QLabel] = {}
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 14, 0, 14)
+        layout.setContentsMargins(0, 6 if compact else 14, 0, 6 if compact else 14)
         layout.setSpacing(0)
 
         for idx, (key, title) in enumerate(columns):
@@ -151,23 +151,26 @@ class MetricLedger(QFrame):
             cell = QWidget(self)
             cell.setObjectName("TableCellWrap")
             cell.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-            v = QVBoxLayout(cell)
+            v = QHBoxLayout(cell) if compact else QVBoxLayout(cell)
             v.setContentsMargins(20, 2, 20, 2)
             v.setSpacing(4)
-            v.setAlignment(Qt.AlignmentFlag.AlignTop)
+            v.setAlignment(Qt.AlignmentFlag.AlignVCenter if compact else Qt.AlignmentFlag.AlignTop)
 
             lbl_title = QLabel(title, cell)
             lbl_title.setObjectName("KpiTitle")
 
             lbl_val = QLabel("0", cell)
             lbl_val.setObjectName("KpiValue")
-            lbl_val.setFont(ui_font(18, bold=True))
+            lbl_val.setFont(ui_font(12 if compact else 18, bold=True))
 
             lbl_sub = QLabel(" ", cell)
             lbl_sub.setObjectName("KpiSub")
             lbl_sub.setFixedHeight(16)
 
             v.addWidget(lbl_title)
+            if compact:
+                v.addStretch(1)
+                lbl_sub.hide()
             v.addWidget(lbl_val)
             v.addWidget(lbl_sub)
             layout.addWidget(cell, 1)

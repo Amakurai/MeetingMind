@@ -1,0 +1,4 @@
+这是 MeetingMind 课堂演示版，双击程序会打开独立演示区。
+会议、知识库和设置保存在 %LOCALAPPDATA%\MeetingMindDemo\workspace。
+示例录音由语音合成工具生成，识别和翻译在本地运行。未配置文本大模型时使用规则提取纪要。
+保留本文件和 _internal 目录的其他文件，移动程序时请复制整个目录。

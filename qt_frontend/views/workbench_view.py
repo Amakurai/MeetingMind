@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import json
+import html
 import mimetypes
+import re
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -17,6 +20,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTableWidgetItem,
@@ -29,6 +33,8 @@ from qfluentwidgets import (
     CaptionLabel,
     CheckBox,
     ComboBox,
+    Action,
+    DropDownPushButton,
     FluentIcon as FIF,
     LineEdit,
     MessageBoxBase,
@@ -36,6 +42,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     ProgressBar,
     PushButton,
+    RoundMenu,
     SegmentedWidget,
     StrongBodyLabel,
     SubtitleLabel,
@@ -54,18 +61,24 @@ from qt_frontend.audio_helper import AudioPlayerBar, WavMicRecorder
 from qt_frontend.dialogs.email_draft_dialog import EmailDraftDialog
 from qt_frontend.dialogs.meeting_dialog import MeetingEditDialog
 from qt_frontend.dialogs.voice_qa_dialog import VoiceQADialog
+from qt_frontend.meeting_flow import (
+    SAMPLE_TEXT, SAMPLE_TITLE, asr_available, can_seek, engine_description,
+    is_reference, is_seed_audio, sample_recording, source_row,
+)
+from qt_frontend.minutes_editor import apply_cards, read_cards, revision_fields
 from qt_frontend.theme import (
     ACTION_STATUS_LABELS,
     LANG_LABELS,
     MEETING_STATUS_LABELS,
     MINUTES_STATUS_LABELS,
     PRIORITY_LABELS,
+    RAG_SOURCE_LABELS,
     SCENE_LABELS,
     apply_dialog_qss,
     format_datetime,
     format_diff_html,
     format_seconds,
-    make_tag,
+    palette_tokens,
     render_markdown_html,
     safe_json_list,
     ui_font,
@@ -79,7 +92,6 @@ from qt_frontend.ui_utils import (
     toast_success,
     toast_warning,
 )
-from qt_frontend.widgets.charts import SpeakerDistributionBar
 from qt_frontend.widgets.floating_caption import FloatingCaptionWindow
 
 
@@ -219,6 +231,8 @@ class WorkbenchInterface(QWidget):
     """Full-featured 4-tab Meeting Workbench with live WebSocket, Audio, SSE Minutes, Diff/Rollback & Floating Caption."""
 
     back_requested = pyqtSignal()
+    new_requested = pyqtSignal()
+    sample_started = pyqtSignal()
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -234,9 +248,24 @@ class WorkbenchInterface(QWidget):
         self._templates: list[dict[str, Any]] = []
         self._selected_seg_id: int | None = None
         self._action_filter = ""
+        self._compare_after_save = False
         self._minutes_dirty = False
         self._cards_dirty = False
         self._updating_minutes_ui = False
+        self._settings: dict[str, Any] = {}
+        self._busy = ""
+        self._fetch_id = 0
+        self._loading = False
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self._fit_tables)
+        self._closing = False
+        self._live_queue: deque[tuple[bytes, float]] = deque()
+        self._live_origin = 0.0
+        self._ws_ignored = False
+        self._next_action = ""
+        self._audio_key = None
+        self._ws_meeting_id: int | None = None
 
         self._ws_worker: TranscriptWsWorker | None = None
         self._minutes_worker: MinutesStreamWorker | None = None
@@ -262,8 +291,12 @@ class WorkbenchInterface(QWidget):
         self.back_btn.setToolTip("返回会议大厅")
         self.back_btn.clicked.connect(self.back_requested.emit)
 
-        self.title_label = SubtitleLabel("请从会议大厅选择一场会议", self)
-        self.meta_label = CaptionLabel("支持原生录音转写、实时双语同传、5步 SSE 纪要生成与版本回滚", self)
+        self.title_label = SubtitleLabel("会议工作台", self)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.meta_label = CaptionLabel("", self)
+        self.meta_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.meta_label.setWordWrap(True)
 
         self.status_combo = ComboBox(self)
         for code, lbl in MEETING_STATUS_LABELS.items():
@@ -271,25 +304,28 @@ class WorkbenchInterface(QWidget):
         self.status_combo.setFixedWidth(96)
         self.status_combo.currentIndexChanged.connect(self._on_quick_status_changed)
 
-        self.info_btn = PushButton(FIF.PEOPLE, "会议信息", self)
+        self.info_btn = TransparentToolButton(FIF.EDIT, self)
+        self.info_btn.setToolTip("编辑会议信息与参会人")
         self.info_btn.clicked.connect(self._edit_meeting_info)
-        self.caption_btn = PushButton(FIF.PIN, "悬浮同传窗", self)
+        self.caption_btn = PushButton(FIF.PIN, "悬浮字幕", self)
         self.caption_btn.clicked.connect(self.open_floating_caption)
         self.qa_btn = PushButton(FIF.CHAT, "语音问答", self)
         self.qa_btn.clicked.connect(self.open_voice_qa)
         self.email_btn = PushButton(FIF.MAIL, "邮件草稿", self)
         self.email_btn.clicked.connect(self.open_email_draft)
-        self.gen_minutes_btn = PrimaryPushButton(FIF.ROBOT, "生成纪要", self)
+        self.gen_minutes_btn = PushButton(FIF.ROBOT, "生成纪要", self)
         self.gen_minutes_btn.clicked.connect(self.run_generate_minutes)
+        self.next_btn = PrimaryPushButton(FIF.CHEVRON_RIGHT, "下一步", self)
+        self.next_btn.clicked.connect(self._run_next)
 
         hdr.addWidget(self.back_btn)
         hdr.addWidget(self.title_label, 1)
-        hdr.addWidget(self.status_combo)
         hdr.addWidget(self.info_btn)
+        hdr.addWidget(self.status_combo)
         hdr.addWidget(self.caption_btn)
         hdr.addWidget(self.qa_btn)
         hdr.addWidget(self.email_btn)
-        hdr.addWidget(self.gen_minutes_btn)
+        hdr.addWidget(self.next_btn)
         root.addLayout(hdr)
         root.addWidget(self.meta_label)
 
@@ -300,7 +336,8 @@ class WorkbenchInterface(QWidget):
         sse_lay.setContentsMargins(12, 8, 12, 8)
         sse_lay.setSpacing(6)
         sse_top = QHBoxLayout()
-        self.sse_step_lbl = StrongBodyLabel("正在启动 5 阶段纪要 Agent 流水线…", self.sse_banner)
+        self.sse_step_lbl = StrongBodyLabel("", self.sse_banner)
+        self.sse_step_lbl.setWordWrap(True)
         self.sse_pct_lbl = CaptionLabel("0%", self.sse_banner)
         self.sse_pct_lbl.setFont(ui_font(9, mono=True))
         sse_top.addWidget(self.sse_step_lbl, 1)
@@ -315,16 +352,16 @@ class WorkbenchInterface(QWidget):
         # ---- 4-Tab Segmented Bar ----
         tab_bar = QHBoxLayout()
         self.tabs = SegmentedWidget(self)
-        self.tabs.addItem("transcript", "录音与转写校对", lambda: self.stack.setCurrentIndex(0))
-        self.tabs.addItem("bilingual", "双语同传与译文", lambda: self.stack.setCurrentIndex(1))
-        self.tabs.addItem("minutes", "纪要与版本历史", lambda: self.stack.setCurrentIndex(2))
-        self.tabs.addItem("actions", "待办事项确认", lambda: self.stack.setCurrentIndex(3))
+        self.tabs.addItem("transcript", "1  录音与转写", lambda: self.stack.setCurrentIndex(0))
+        self.tabs.addItem("minutes", "2  纪要与版本", lambda: self.stack.setCurrentIndex(2))
+        self.tabs.addItem("bilingual", "3  双语对照", lambda: self.stack.setCurrentIndex(1))
+        self.tabs.addItem("actions", "4  确认待办", lambda: self.stack.setCurrentIndex(3))
         self.tabs.setCurrentItem("transcript")
 
-        self.ws_status_lbl = CaptionLabel("实时流未连接", self)
+        self.ws_status_lbl = CaptionLabel("", self)
         self.refresh_btn = TransparentToolButton(FIF.SYNC, self)
         self.refresh_btn.setToolTip("刷新当前会议数据")
-        self.refresh_btn.clicked.connect(lambda: self.load_meeting(self._meeting_id) if self._meeting_id else None)
+        self.refresh_btn.clicked.connect(self._refresh_clicked)
 
         tab_bar.addWidget(self.tabs)
         tab_bar.addStretch(1)
@@ -338,17 +375,278 @@ class WorkbenchInterface(QWidget):
         self.stack.addWidget(self._build_bilingual_tab())
         self.stack.addWidget(self._build_minutes_tab())
         self.stack.addWidget(self._build_actions_tab())
-        root.addWidget(self.stack, 1)
+        self.stack.currentChanged.connect(self._update_flow)
+        self.stack.currentChanged.connect(lambda: self._resize_timer.start(20))
+        self.transcript_split.splitterMoved.connect(lambda *_: self._resize_timer.start(100))
+        self.body = QStackedWidget(self)
+        self.body.addWidget(self.stack)
+        welcome = QFrame(self.body)
+        welcome.setObjectName("SectionPanel")
+        welcome_lay = QVBoxLayout(welcome)
+        welcome_lay.setSpacing(14)
+        welcome_lay.addStretch()
+        self.welcome_title = SubtitleLabel("先选择一场会议", welcome)
+        self.welcome_note = BodyLabel("从会议大厅打开已有会议，或新建会议，开始录音与记录。", welcome)
+        self.welcome_note.setWordWrap(True)
+        welcome_lay.addWidget(self.welcome_title, 0, Qt.AlignmentFlag.AlignCenter)
+        welcome_lay.addWidget(self.welcome_note, 0, Qt.AlignmentFlag.AlignCenter)
+        self.welcome_buttons = QWidget(welcome)
+        buttons = QHBoxLayout(self.welcome_buttons)
+        choose = PrimaryPushButton(FIF.HOME, "去会议大厅", welcome)
+        choose.clicked.connect(self.back_requested.emit)
+        create = PushButton(FIF.ADD, "新建会议", welcome)
+        create.clicked.connect(self.new_requested.emit)
+        buttons.addWidget(choose)
+        buttons.addWidget(create)
+        welcome_lay.addWidget(self.welcome_buttons, 0, Qt.AlignmentFlag.AlignCenter)
+        welcome_lay.addStretch()
+        self.body.addWidget(welcome)
+        root.addWidget(self.body, 1)
 
         self._set_loaded_state(False)
 
     @property
     def has_unsaved_or_recording(self) -> bool:
-        return bool(self._minutes_dirty or self._full_recorder.is_recording or self._live_recorder.is_recording)
+        return bool(self._minutes_dirty or self._recording() or self.push_txt_edit.text().strip()
+                    or self._segment_dirty() or self._has_translation_draft())
+
+    @property
+    def busy(self) -> bool:
+        return bool(self._busy or self._live_queue)
 
     def _set_loaded_state(self, loaded: bool) -> None:
-        for w in (self.status_combo, self.info_btn, self.caption_btn, self.qa_btn, self.email_btn, self.gen_minutes_btn):
-            w.setEnabled(loaded)
+        self.body.setCurrentIndex(0 if loaded else 1)
+        for w in (self.status_combo, self.info_btn, self.caption_btn, self.qa_btn, self.email_btn,
+                  self.meta_label, self.tabs, self.ws_status_lbl, self.refresh_btn, self.next_btn):
+            w.setVisible(loaded)
+        self._update_flow()
+
+    def go_to(self, key: str) -> None:
+        index = ("transcript", "bilingual", "minutes", "actions").index(key)
+        self.tabs.setCurrentItem(key)
+        self.stack.setCurrentIndex(index)
+        self._update_flow()
+
+    def _recording(self) -> bool:
+        return self._full_recorder.is_recording or self._live_recorder.is_recording
+
+    def _segment_dirty(self) -> bool:
+        if not self._selected_seg_id:
+            return False
+        seg = next((s for s in self._segments if s["id"] == self._selected_seg_id), None)
+        if not seg:
+            return False
+        return any(a.strip() != str(seg.get(b) or "").strip() for a, b in (
+            (self.seg_speaker_edit.text(), "speaker_name"), (self.seg_text_edit.toPlainText(), "text"),
+            (self.seg_clean_edit.toPlainText(), "cleaned_text"), (self.seg_trans_edit.toPlainText(), "translated_text"),
+        ))
+
+    def _translation_drafts(self) -> tuple[dict[int, str], str | None]:
+        rows = {}
+        for i, seg in enumerate(self._segments):
+            cell = self.bi_table.item(i, 2)
+            if cell and cell.text() != (seg.get("translated_text") or ""):
+                rows[int(seg["id"])] = cell.text()
+        minutes = self.bi_min_tgt.toPlainText()
+        saved = str((self._minutes or {}).get("translated_markdown") or "").replace("\r\n", "\n")
+        return rows, minutes if minutes != saved else None
+
+    def _has_translation_draft(self) -> bool:
+        rows, minutes = self._translation_drafts()
+        return bool(rows) or minutes is not None
+
+    def can_change_meeting(self) -> bool:
+        if self.busy or self._recording():
+            toast_warning(self, "请先停止录音或等待当前处理完成")
+            return False
+        return not self.has_unsaved_or_recording or confirm_dialog(
+            self, "保留未保存的内容？", "当前会议有未保存的修改或尚未添加的发言。继续会放弃这些内容。",
+            yes_text="放弃并继续", cancel_text="返回保存",
+        )
+
+    def _refresh_clicked(self) -> None:
+        if self._meeting_id and self.can_change_meeting():
+            self.load_meeting(self._meeting_id, discard=True)
+
+    def _set_busy(self, message: str = "") -> None:
+        self._busy = message
+        self.sse_banner.setVisible(bool(message))
+        self.sse_step_lbl.setText(message)
+        self.sse_pct_lbl.clear()
+        self.sse_progress.setValue(0)
+        self.sse_progress.hide()
+        self.stack.setEnabled(not message)
+        self._update_flow()
+
+    def _update_flow(self) -> None:
+        if not self._meeting:
+            return
+        count = len(self._segments)
+        translated = sum(bool(s.get("translated_text")) and not is_reference(s["translated_text"]) for s in self._segments)
+        pending = sum(a.get("status") == "pending_confirm" for a in self._action_items)
+        recording = self._recording()
+        active = not (self.busy or self._loading)
+        for widget in (self.status_combo, self.info_btn, self.refresh_btn, self.email_btn, self.qa_btn):
+            widget.setEnabled(active and not recording)
+        self.caption_btn.setEnabled(not self._busy and not self._loading)
+        if self._floating_win:
+            self._floating_win.set_live_state(self._live_recorder.is_recording, active and not recording, len(self._live_queue))
+        for control in (self.push_btn, self.push_sp_edit, self.push_txt_edit, self.editor_panel):
+            control.setEnabled(active and not recording)
+        for page_index in (1, 2, 3):
+            self.stack.widget(page_index).setEnabled(not recording and not self._live_queue)
+        self.rec_live_btn.setText("停止同传" if self._live_recorder.is_recording else
+                                  f"处理中 ({len(self._live_queue)})" if self._live_queue else "实时同传")
+        self.gen_minutes_btn.setEnabled(active and bool(count) and not recording)
+        self.min_regen_btn.setEnabled(active and bool(count) and not recording)
+        self.min_regen_btn.setText("重新生成" if self._minutes else "生成纪要")
+        self.min_save_btn.setEnabled(active and bool(self._minutes) and self._minutes_dirty)
+        self.min_archive_btn.setEnabled(active and bool(self._minutes))
+        self.min_export_btn.setEnabled(active and bool(self._minutes))
+        self.min_mode_seg.setEnabled(bool(self._minutes))
+        self.min_note_edit.setEnabled(bool(self._minutes))
+        self.min_version_label.setText(
+            ("未保存" if self._minutes_dirty else f"v{self._minutes.get('current_version')}") if self._minutes else ""
+        )
+        self.min_status_combo.setEnabled(bool(self._minutes))
+        is_minutes = self.bi_stack.currentIndex() == 1
+        self.translate_btn.setEnabled(active and bool(self._minutes if is_minutes else count) and not recording)
+        self.act_extract_btn.setEnabled(active and bool(count) and not recording)
+        self.rec_live_btn.setEnabled(self._live_recorder.is_recording or (active and not recording))
+        self.rec_full_btn.setEnabled(self._full_recorder.is_recording or (active and not recording))
+        for control in (self.upload_audio_btn, self.import_txt_btn, self.more_btn):
+            control.setEnabled(active and not recording)
+        self.retrans_btn.setEnabled(bool(self._meeting.get("audio_file_path")))
+        for action in (self.organize_btn, self.term_btn, self.speaker_btn, *self.export_actions):
+            action.setEnabled(bool(count))
+        self._update_meta()
+        page = self.stack.currentIndex()
+        if self._minutes_dirty:
+            action, label = "save", "保存修改"
+        elif not count and not self._minutes:
+            action, label = ("import", "导入文字") if page != 0 else ("", "")
+        elif page == 3:
+            selected = sum(chk.isChecked() for _, chk in getattr(self, "_act_checks", []))
+            if pending and self._action_filter not in ("", "pending_confirm"):
+                action, label = "pending", f"查看待确认 ({pending})"
+            elif selected:
+                action, label = "confirm", f"确认勾选 ({selected})"
+            elif pending:
+                action, label = "confirm", f"确认全部 ({pending})"
+            elif self._action_items:
+                action, label = "email", "生成邮件草稿"
+            else:
+                action, label = "add", "新增待办"
+        elif ((page == 2 and self._minutes and translated == 0)
+              or (page == 1 and not is_minutes)) and translated < count and self._has_translation_model():
+            action, label = "translate", "翻译转写"
+        elif page in (1, 2) and self._minutes:
+            action, label = "actions", f"核对待办 ({pending})" if pending else "查看待办"
+        elif self._minutes:
+            action, label = "minutes", "查看纪要"
+        else:
+            action, label = "generate", "生成纪要"
+        self._next_action = action
+        self.translate_btn.setVisible(not (page == 1 and action == "translate"))
+        self.next_btn.setText(label)
+        self.next_btn.setVisible(bool(action))
+        self.next_btn.setEnabled(active and not recording)
+        self.email_btn.setVisible(action != "email")
+        self.gen_minutes_btn.setVisible(bool(count) and not self._minutes and action != "generate")
+
+    def _has_translation_model(self) -> bool:
+        pair = f"{self.bi_src_combo.currentData()}-{self.bi_tgt_combo.currentData()}"
+        return self.bi_src_combo.currentData() != self.bi_tgt_combo.currentData() and bool(
+            self._settings.get("has_llm_api_key") or pair in self._settings.get("offline_translation_pairs", []))
+
+    def _run_next(self) -> None:
+        action = self._next_action
+        if self.busy or self._loading:
+            return
+        if action == "translate":
+            self.go_to("bilingual")
+            self.bi_mode_seg.setCurrentItem("segs")
+            self.bi_stack.setCurrentIndex(0)
+            self._run_bilingual_translate()
+        elif action == "generate":
+            self.run_generate_minutes()
+        elif action == "import":
+            self.go_to("transcript")
+            self._import_dialogue_text()
+        elif action == "save":
+            self.go_to("minutes")
+            self._save_minutes_new_version()
+        elif action == "confirm":
+            self._batch_confirm_actions()
+        elif action == "pending":
+            self.act_seg.setCurrentItem("pending_confirm")
+            self._set_action_filter("pending_confirm")
+        elif action == "add":
+            self._edit_action_item(None)
+        elif action == "email":
+            self.open_email_draft(generate=True)
+        elif action:
+            self.go_to(action)
+
+    def _start_waiting(self, title: str, note: str) -> None:
+        self.title_label.setText("会议工作台")
+        self.welcome_title.setText(title)
+        self.welcome_note.setText(note)
+        self.welcome_buttons.hide()
+        self._set_loaded_state(False)
+
+    def _load_error(self, error: Any) -> None:
+        self._loading = False
+        self._set_busy()
+        self._meeting = None
+        self._meeting_id = None
+        self._start_waiting("无法打开会议", format_error(error))
+        self.welcome_buttons.show()
+
+    def start_sample(self, kind: str, settings: dict[str, Any]) -> None:
+        audio = kind == "audio"
+        if audio and not self._confirm_asr_target(settings):
+            return
+        self._stop_ws()
+        self._fetch_id += 1
+        self._close_aux_windows()
+        self._meeting_id = None
+        self._meeting = None
+        self._settings = settings
+        self._busy = "sample"
+        self.sample_started.emit()
+        self._start_waiting("正在识别示例录音" if audio else "正在导入示例文字",
+                            "这段合成录音约 20 秒。首次加载模型需要一点时间。" if audio
+                            else "为这次体验单独创建一场会议。")
+        def run():
+            raw = sample_recording().read_bytes() if audio else None
+            meeting = self._client.create_meeting({
+                "title": SAMPLE_TITLE + (" · 示例录音" if audio else " · 示例文字"),
+                "language": "zh", "target_language": "en", "status": "in_progress",
+                "scene_type": "meeting", "scheduled_start": datetime.now().astimezone().isoformat(),
+            })
+            mid = int(meeting["id"])
+            try:
+                if audio:
+                    result = self._client.upload_audio_bytes(
+                        mid, sample_recording().name, raw, language="zh", expected_asr_target=settings.get("asr_target")
+                    )
+                    if result.get("status") != "transcribed":
+                        return mid, result.get("message") or "未能识别录音，可导入文字或重试。"
+                else:
+                    self._client.import_transcript_text(mid, {"raw_text": SAMPLE_TEXT, "auto_translate": False})
+                return mid, ""
+            except Exception as exc:
+                return mid, format_error(exc)
+
+        def done(result):
+            mid, warning = result
+            self._set_busy()
+            self.load_meeting(mid, discard=True)
+            if warning:
+                toast_warning(self, "示例会议已创建，录入未完成", warning)
+
+        self._workers.run(run, on_ok=done, on_err=self._load_error)
 
     # =========================================================================
     # Tab 0: Audio & Transcript Proofreading
@@ -365,7 +663,7 @@ class WorkbenchInterface(QWidget):
         # Action strip
         tools = QHBoxLayout()
         tools.setSpacing(6)
-        self.upload_audio_btn = PrimaryPushButton(FIF.MUSIC_FOLDER, "上传录音", page)
+        self.upload_audio_btn = PushButton(FIF.MUSIC_FOLDER, "上传录音", page)
         self.upload_audio_btn.clicked.connect(self._upload_audio_file)
 
         self.rec_full_btn = TogglePushButton(FIF.MICROPHONE, "本地录音", page)
@@ -376,53 +674,59 @@ class WorkbenchInterface(QWidget):
         self.rec_live_btn.setFixedHeight(32)
         self.rec_live_btn.clicked.connect(self._toggle_live_interpretation)
 
-        self.retrans_btn = PushButton(FIF.SYNC, "重新转写", page)
-        self.retrans_btn.clicked.connect(self._retranscribe_audio)
-
-        self.import_txt_btn = PushButton(FIF.DOCUMENT, "导入文本", page)
+        self.import_txt_btn = PushButton(FIF.DOCUMENT, "导入文字", page)
         self.import_txt_btn.clicked.connect(self._import_dialogue_text)
-
-        self.organize_btn = PushButton(FIF.ALIGNMENT, "口语整理", page)
-        self.organize_btn.clicked.connect(self._organize_transcript)
-
-        self.term_btn = PushButton(FIF.DICTIONARY, "术语纠偏", page)
-        self.term_btn.clicked.connect(self._correct_terminology)
-
-        self.speaker_btn = PushButton(FIF.PEOPLE, "批量换人", page)
-        self.speaker_btn.clicked.connect(self._batch_replace_speaker)
-
-        self.export_tr_combo = ComboBox(page)
-        self.export_tr_combo.addItem("导出 SRT", userData="srt")
-        self.export_tr_combo.addItem("导出 TXT", userData="txt")
-        self.export_tr_combo.addItem("导出 JSON", userData="json")
-        self.export_tr_combo.setFixedWidth(106)
-        self.export_tr_btn = PushButton(FIF.DOWNLOAD, "导出", page)
-        self.export_tr_btn.clicked.connect(self._export_transcript)
-
-        for b in (
-            self.upload_audio_btn,
-            self.rec_full_btn,
-            self.rec_live_btn,
-            self.retrans_btn,
-            self.import_txt_btn,
-            self.organize_btn,
-            self.term_btn,
-            self.speaker_btn,
+        self.more_btn = DropDownPushButton("更多操作", page)
+        self.tools_menu = RoundMenu(parent=self.more_btn)
+        self.more_btn.setMenu(self.tools_menu)
+        self.retrans_btn = Action(FIF.SYNC, "重新识别当前录音", self)
+        self.organize_btn = Action(FIF.ALIGNMENT, "整理口语", self)
+        self.term_btn = Action(FIF.DICTIONARY, "修正专业术语", self)
+        self.speaker_btn = Action(FIF.PEOPLE, "批量修改发言人", self)
+        for act, handler in (
+            (self.retrans_btn, self._retranscribe_audio), (self.organize_btn, self._organize_transcript),
+            (self.term_btn, self._correct_terminology), (self.speaker_btn, self._batch_replace_speaker),
         ):
+            act.triggered.connect(handler)
+            self.tools_menu.addAction(act)
+        self.tools_menu.addSeparator()
+        self.export_actions = []
+        for code in ("srt", "txt", "json"):
+            act = Action(FIF.DOWNLOAD, f"导出 {code.upper()}", self)
+            act.triggered.connect(lambda _=False, fmt=code: self._export_transcript(fmt))
+            self.tools_menu.addAction(act)
+            self.export_actions.append(act)
+
+        for b in (self.upload_audio_btn, self.rec_full_btn, self.rec_live_btn, self.import_txt_btn, self.more_btn):
             tools.addWidget(b)
         tools.addStretch(1)
-        tools.addWidget(self.export_tr_combo)
-        tools.addWidget(self.export_tr_btn)
+        tools.addWidget(self.gen_minutes_btn)
         lay.addLayout(tools)
 
-        self.speaker_bar = SpeakerDistributionBar(page)
-        lay.addWidget(self.speaker_bar)
+        self.input_hint = CaptionLabel("", page)
+        self.input_hint.setWordWrap(True)
+        lay.addWidget(self.input_hint)
+        self.empty_input = QFrame(page)
+        self.empty_input.setObjectName("SectionPanel")
+        empty = QVBoxLayout(self.empty_input)
+        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty.setSpacing(10)
+        self.empty_title = SubtitleLabel("记录第一句发言", self.empty_input)
+        self.empty_help = BodyLabel("上传一段会议录音、导入多行文字，或直接在下方输入发言。", self.empty_input)
+        self.empty_help.setWordWrap(True)
+        empty.addWidget(self.empty_title, 0, Qt.AlignmentFlag.AlignCenter)
+        empty.addWidget(self.empty_help, 0, Qt.AlignmentFlag.AlignCenter)
+        self.retry_btn = PushButton(FIF.SYNC, "重新识别当前录音", self.empty_input)
+        self.retry_btn.clicked.connect(self._retranscribe_audio)
+        empty.addWidget(self.retry_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.empty_input, 1)
 
-        # Split: Left table | Right inline editor + quick push
         splitter = QSplitter(Qt.Orientation.Horizontal, page)
+        self.transcript_split = splitter
+        splitter.setChildrenCollapsible(False)
         self.tr_table = TableWidget(splitter)
-        self.tr_table.setColumnCount(5)
-        self.tr_table.setHorizontalHeaderLabels(["#", "时间", "说话人", "转写内容（校对后优先）", "双语译文"])
+        self.tr_table.setColumnCount(4)
+        self.tr_table.setHorizontalHeaderLabels(["序号", "时间", "发言人", "转写内容  ·  选中一行校对"])
         self.tr_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tr_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tr_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -432,23 +736,36 @@ class WorkbenchInterface(QWidget):
         self.tr_table.itemSelectionChanged.connect(self._on_tr_selected)
         self.tr_table.cellClicked.connect(self._on_tr_cell_clicked)
         hdr = self.tr_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        for i, width in enumerate((70, 112, 126)):
+            hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
+            self.tr_table.setColumnWidth(i, width)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.tr_table.setWordWrap(True)
+        self.tr_table.verticalHeader().setMinimumSectionSize(48)
+        self.tr_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
-        # Right inspector panel
-        right = QFrame(splitter)
-        right.setObjectName("SectionPanel")
+        self.editor_panel = QFrame(splitter)
+        self.editor_panel.setObjectName("SectionPanel")
+        self.editor_panel.setMinimumWidth(326)
+        self.editor_panel.setMaximumWidth(415)
+        panel = QVBoxLayout(self.editor_panel)
+        panel.setContentsMargins(12, 10, 12, 10)
+        panel.setSpacing(6)
+        line = QHBoxLayout()
+        self.seg_meta_lbl = StrongBodyLabel("", self.editor_panel)
+        close = TransparentToolButton(FIF.CLOSE, self.editor_panel)
+        close.setToolTip("收起校对面板")
+        close.clicked.connect(self._close_editor)
+        line.addWidget(self.seg_meta_lbl, 1)
+        line.addWidget(close)
+        panel.addLayout(line)
+        scroll = QScrollArea(self.editor_panel)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        right = QWidget(scroll)
         r_lay = QVBoxLayout(right)
-        r_lay.setContentsMargins(16, 14, 16, 14)
+        r_lay.setContentsMargins(1, 0, 8, 0)
         r_lay.setSpacing(6)
-        r_lay.addWidget(StrongBodyLabel("句段校对面板", right))
-        self.seg_meta_lbl = CaptionLabel("点击左侧任意句段进行校对；点击时间戳列可直接定位播放录音。", right)
-        self.seg_meta_lbl.setWordWrap(True)
-        r_lay.addWidget(self.seg_meta_lbl)
-
         self.seg_speaker_edit = LineEdit(right)
         self.seg_speaker_edit.setPlaceholderText("说话人姓名")
         self.seg_text_edit = PlainTextEdit(right)
@@ -470,7 +787,7 @@ class WorkbenchInterface(QWidget):
         r_lay.addWidget(CaptionLabel("转写原文", right))
         r_lay.addWidget(self.seg_text_edit)
         r_lay.addSpacing(2)
-        r_lay.addWidget(CaptionLabel("校对文本 (Cleaned)", right))
+        r_lay.addWidget(CaptionLabel("校对稿（优先用于纪要）", right))
         r_lay.addWidget(self.seg_clean_edit)
         r_lay.addSpacing(2)
         r_lay.addWidget(CaptionLabel("双语译文", right))
@@ -487,30 +804,31 @@ class WorkbenchInterface(QWidget):
         seg_btns.addWidget(self.seg_save_btn)
         seg_btns.addWidget(self.seg_merge_btn)
         seg_btns.addWidget(self.seg_del_btn)
-        r_lay.addLayout(seg_btns)
+        r_lay.addStretch()
+        scroll.setWidget(right)
+        panel.addWidget(scroll, 1)
+        panel.addLayout(seg_btns)
+        splitter.addWidget(self.tr_table)
+        splitter.addWidget(self.editor_panel)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        self.editor_panel.hide()
+        lay.addWidget(splitter, 1)
 
-        r_lay.addStretch(1)
-        r_lay.addWidget(StrongBodyLabel("快捷追加实时发言", right))
         push_row = QHBoxLayout()
         push_row.setSpacing(6)
-        self.push_sp_edit = LineEdit(right)
+        self.push_sp_edit = LineEdit(page)
         self.push_sp_edit.setPlaceholderText("发言人")
-        self.push_sp_edit.setFixedWidth(84)
-        self.push_txt_edit = LineEdit(right)
-        self.push_txt_edit.setPlaceholderText("输入发言内容回车推流…")
+        self.push_sp_edit.setFixedWidth(117)
+        self.push_txt_edit = LineEdit(page)
+        self.push_txt_edit.setPlaceholderText("输入一句发言，按回车添加，例如「请王老师在周五前提交测试报告。」")
         self.push_txt_edit.returnPressed.connect(self._push_realtime_line)
-        self.push_btn = PrimaryPushButton(FIF.SEND, "推流", right)
+        self.push_btn = PrimaryPushButton(FIF.SEND, "添加发言", page)
         self.push_btn.clicked.connect(self._push_realtime_line)
         push_row.addWidget(self.push_sp_edit)
         push_row.addWidget(self.push_txt_edit, 1)
         push_row.addWidget(self.push_btn)
-        r_lay.addLayout(push_row)
-
-        splitter.addWidget(self.tr_table)
-        splitter.addWidget(right)
-        splitter.setStretchFactor(0, 64)
-        splitter.setStretchFactor(1, 36)
-        lay.addWidget(splitter, 1)
+        lay.addLayout(push_row)
         return page
 
     # =========================================================================
@@ -532,10 +850,8 @@ class WorkbenchInterface(QWidget):
         self.bi_src_combo.setFixedWidth(124)
         self.bi_tgt_combo.setFixedWidth(124)
 
-        self.translate_btn = PrimaryPushButton(FIF.LANGUAGE, "AI 双语翻译与润色", page)
+        self.translate_btn = PushButton(FIF.LANGUAGE, "翻译转写", page)
         self.translate_btn.clicked.connect(self._run_bilingual_translate)
-        self.bi_float_btn = PushButton(FIF.PIN, "桌面悬浮字幕窗", page)
-        self.bi_float_btn.clicked.connect(self.open_floating_caption)
 
         self.bi_mode_seg = SegmentedWidget(page)
         self.bi_mode_seg.addItem("segs", "转写双语对照", lambda: self.bi_stack.setCurrentIndex(0))
@@ -547,12 +863,17 @@ class WorkbenchInterface(QWidget):
         bar.addWidget(CaptionLabel("→ 目标语:", page))
         bar.addWidget(self.bi_tgt_combo)
         bar.addWidget(self.translate_btn)
-        bar.addWidget(self.bi_float_btn)
         bar.addStretch(1)
         bar.addWidget(self.bi_mode_seg)
         lay.addLayout(bar)
 
+        self.translation_hint = CaptionLabel("", page)
+        self.translation_hint.setWordWrap(True)
+        lay.addWidget(self.translation_hint)
         self.bi_stack = QStackedWidget(page)
+        self.bi_stack.currentChanged.connect(self._refresh_translation_hint)
+        self.bi_src_combo.currentIndexChanged.connect(self._refresh_translation_hint)
+        self.bi_tgt_combo.currentIndexChanged.connect(self._refresh_translation_hint)
 
         # Sub 0: Transcript bilingual side-by-side table
         self.bi_table = TableWidget(page)
@@ -562,7 +883,11 @@ class WorkbenchInterface(QWidget):
         self.bi_table.setBorderVisible(True)
         self.bi_table.setBorderRadius(8)
         bh = self.bi_table.horizontalHeader()
-        bh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        bh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.bi_table.setColumnWidth(0, 162)
+        self.bi_table.setWordWrap(True)
+        self.bi_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.bi_table.verticalHeader().setMinimumSectionSize(58)
         bh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         bh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         bh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
@@ -582,7 +907,7 @@ class WorkbenchInterface(QWidget):
         rw_lay.setContentsMargins(0, 0, 0, 0)
         rw_lay.setSpacing(6)
         self.bi_min_tgt = PlainTextEdit(right_wrap)
-        self.bi_min_tgt.setPlaceholderText("点击上方“AI 双语翻译与润色”自动生成双语纪要译文，或在此手工校对…")
+        self.bi_min_tgt.setPlaceholderText("生成纪要后，可点击“翻译纪要”或直接在此校对译文。")
         save_bi_min = PrimaryPushButton(FIF.SAVE, "保存纪要译文", right_wrap)
         save_bi_min.clicked.connect(self._save_translated_minutes)
         rw_lay.addWidget(self.bi_min_tgt, 1)
@@ -608,25 +933,19 @@ class WorkbenchInterface(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         self.min_tpl_combo = ComboBox(page)
-        self.min_tpl_combo.setMinimumWidth(138)
+        self.min_tpl_combo.setFixedWidth(164)
         self.min_status_combo = ComboBox(page)
         for code, lbl in MINUTES_STATUS_LABELS.items():
             self.min_status_combo.addItem(lbl, userData=code)
-        self.min_status_combo.setFixedWidth(90)
+        self.min_status_combo.setFixedWidth(94)
+        self.min_status_combo.currentIndexChanged.connect(self._mark_minutes_dirty)
 
-        self.min_regen_btn = PrimaryPushButton(FIF.ROBOT, "重新生成", page)
-        self.min_regen_btn.setToolTip("按所选模板重新运行 5 阶段 AI 纪要流水线")
+        self.min_regen_btn = PushButton(FIF.ROBOT, "重新生成", page)
+        self.min_regen_btn.setToolTip("按所选模板生成新的草稿版本，保留旧版")
         self.min_regen_btn.clicked.connect(self.run_generate_minutes)
-        self.min_archive_btn = PushButton(FIF.LIBRARY, "归档入库", page)
-        self.min_archive_btn.setToolTip("归档当前会议纪要至知识库并更新 RAG 索引")
+        self.min_archive_btn = PushButton(FIF.LIBRARY, "发布入库", page)
+        self.min_archive_btn.setToolTip("将当前版本发布为知识库中的历史纪要")
         self.min_archive_btn.clicked.connect(self._archive_minutes)
-        self.min_exp_md_btn = PushButton(FIF.DOWNLOAD, "MD", page)
-        self.min_exp_md_btn.setToolTip("导出会议纪要为 Markdown (.md)")
-        self.min_exp_md_btn.clicked.connect(lambda: self._export_minutes("md"))
-        self.min_exp_html_btn = PushButton(FIF.GLOBE, "HTML", page)
-        self.min_exp_html_btn.setToolTip("导出会议纪要为独立网页 (.html)")
-        self.min_exp_html_btn.clicked.connect(lambda: self._export_minutes("html"))
-
         self.min_mode_seg = SegmentedWidget(page)
         self.min_mode_seg.addItem("preview", "预览", lambda: self._switch_minutes_mode(0))
         self.min_mode_seg.addItem("cards", "卡片编辑", lambda: self._switch_minutes_mode(1))
@@ -637,21 +956,17 @@ class WorkbenchInterface(QWidget):
         bar.addWidget(self.min_status_combo)
         bar.addWidget(self.min_regen_btn)
         bar.addWidget(self.min_archive_btn)
-        bar.addWidget(self.min_exp_md_btn)
-        bar.addWidget(self.min_exp_html_btn)
+        self.min_export_btn = DropDownPushButton(FIF.DOWNLOAD, "导出", page)
+        export_menu = RoundMenu(parent=self.min_export_btn)
+        for text, fmt in (("网页文件 (.html)", "html"), ("Markdown (.md)", "md")):
+            item = Action(FIF.DOCUMENT, text, export_menu)
+            item.triggered.connect(lambda _=False, ext=fmt: self._export_minutes(ext))
+            export_menu.addAction(item)
+        self.min_export_btn.setMenu(export_menu)
+        bar.addWidget(self.min_export_btn)
         bar.addStretch(1)
-        bar.addWidget(self.min_mode_seg)
         lay.addLayout(bar)
 
-        # Latest Agent Traces strip
-        self.trace_strip = QWidget(page)
-        self.trace_strip_lay = QHBoxLayout(self.trace_strip)
-        self.trace_strip_lay.setContentsMargins(0, 0, 0, 0)
-        self.trace_strip_lay.setSpacing(6)
-        self.trace_strip.setVisible(False)
-        lay.addWidget(self.trace_strip)
-
-        # Main Splitter: Left Editor (68%) | Right Version History & Diff (32%)
         split = QSplitter(Qt.Orientation.Horizontal, page)
 
         left = QWidget(split)
@@ -659,6 +974,12 @@ class WorkbenchInterface(QWidget):
         l_lay.setContentsMargins(0, 0, 0, 0)
         l_lay.setSpacing(8)
 
+        self.min_version_label = StrongBodyLabel(left)
+        min_header = QHBoxLayout()
+        min_header.addWidget(self.min_mode_seg)
+        min_header.addStretch(1)
+        min_header.addWidget(self.min_version_label)
+        l_lay.addLayout(min_header)
         self.min_stack = QStackedWidget(left)
         # 0: Preview
         self.min_preview = QTextBrowser(left)
@@ -677,7 +998,7 @@ class WorkbenchInterface(QWidget):
         self.card_summary_edit = PlainTextEdit(card_body)
         self.card_summary_edit.setFixedHeight(80)
         self.card_sections_edit = PlainTextEdit(card_body)
-        self.card_sections_edit.setPlaceholderText("按“## 章节标题”分段编写核心议题内容")
+        self.card_sections_edit.setPlaceholderText("以“### 章节标题”开头，下方填写要点")
         self.card_sections_edit.setMinimumHeight(140)
         self.card_decisions_edit = PlainTextEdit(card_body)
         self.card_decisions_edit.setPlaceholderText("每行一条关键决议")
@@ -709,7 +1030,8 @@ class WorkbenchInterface(QWidget):
         save_row = QHBoxLayout()
         save_row.setSpacing(8)
         self.min_note_edit = LineEdit(left)
-        self.min_note_edit.setPlaceholderText("版本变更说明（例如：补充测试验收结论并审核通过）")
+        self.min_note_edit.setPlaceholderText("变更说明（选填），例如 补充决议的理由")
+        self.min_note_edit.textChanged.connect(self._mark_minutes_dirty)
         self.min_save_btn = PrimaryPushButton(FIF.SAVE, "保存为新版本", left)
         self.min_save_btn.clicked.connect(self._save_minutes_new_version)
         save_row.addWidget(self.min_note_edit, 1)
@@ -722,7 +1044,21 @@ class WorkbenchInterface(QWidget):
         r_lay = QVBoxLayout(right)
         r_lay.setContentsMargins(12, 10, 12, 10)
         r_lay.setSpacing(8)
-        r_lay.addWidget(StrongBodyLabel("版本历史与差异对比", right))
+        self.min_side_seg = SegmentedWidget(right)
+        self.min_side_seg.addItem("basis", "生成依据", lambda: self.min_side_stack.setCurrentIndex(0))
+        self.min_side_seg.addItem("history", "版本历史", lambda: self.min_side_stack.setCurrentIndex(1))
+        self.min_side_seg.setCurrentItem("basis")
+        r_lay.addWidget(self.min_side_seg)
+        self.min_side_stack = QStackedWidget(right)
+        self.evidence_browser = QTextBrowser(right)
+        self.evidence_browser.setObjectName("MarkdownViewer")
+        self.min_side_stack.addWidget(self.evidence_browser)
+        history = QWidget(right)
+        history_layout = QVBoxLayout(history)
+        history_layout.setContentsMargins(0, 0, 0, 0)
+        history_layout.setSpacing(6)
+        self.min_side_stack.addWidget(history)
+        r_lay.addWidget(self.min_side_stack, 1)
 
         self.ver_table = TableWidget(right)
         self.ver_table.setColumnCount(3)
@@ -735,7 +1071,7 @@ class WorkbenchInterface(QWidget):
         vh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         vh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         vh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        r_lay.addWidget(self.ver_table)
+        history_layout.addWidget(self.ver_table)
 
         diff_ctl = QHBoxLayout()
         diff_ctl.setSpacing(6)
@@ -751,17 +1087,21 @@ class WorkbenchInterface(QWidget):
         diff_ctl.addWidget(self.v2_combo, 1)
         diff_ctl.addWidget(self.diff_btn)
         diff_ctl.addWidget(self.rollback_btn)
-        r_lay.addLayout(diff_ctl)
+        history_layout.addLayout(diff_ctl)
 
         self.diff_browser = QTextBrowser(right)
         self.diff_browser.setObjectName("MarkdownViewer")
         self.diff_browser.setHtml("<p style='color:#71717A;'>选择两个历史版本点击“对比”查看逐行差异。</p>")
-        r_lay.addWidget(self.diff_browser, 1)
+        history_layout.addWidget(self.diff_browser, 1)
 
         split.addWidget(left)
         split.addWidget(right)
-        split.setStretchFactor(0, 68)
-        split.setStretchFactor(1, 32)
+        split.setChildrenCollapsible(False)
+        right.setMinimumWidth(315)
+        left.setMinimumWidth(367)
+        split.setSizes([635, 355])
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
         lay.addWidget(split, 1)
         return page
 
@@ -784,23 +1124,21 @@ class WorkbenchInterface(QWidget):
         self.act_seg.addItem("completed", "已完成", lambda: self._set_action_filter("completed"))
         self.act_seg.setCurrentItem("all")
 
-        self.act_extract_btn = PrimaryPushButton(FIF.ROBOT, "AI 抽取待办", page)
+        self.act_extract_btn = PushButton(FIF.ROBOT, "从转写提取", page)
         self.act_extract_btn.clicked.connect(self._extract_action_items)
-        self.act_batch_btn = PushButton(FIF.ACCEPT, "批量确认勾选", page)
-        self.act_batch_btn.clicked.connect(self._batch_confirm_actions)
         self.act_add_btn = PushButton(FIF.ADD, "新增待办", page)
         self.act_add_btn.clicked.connect(lambda: self._edit_action_item(None))
 
         bar.addWidget(self.act_seg)
         bar.addStretch(1)
         bar.addWidget(self.act_extract_btn)
-        bar.addWidget(self.act_batch_btn)
         bar.addWidget(self.act_add_btn)
         lay.addLayout(bar)
 
         self.act_table = TableWidget(page)
+        self.act_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.act_table.setColumnCount(8)
-        self.act_table.setHorizontalHeaderLabels(["选", "待办事项", "负责人", "优先级", "状态", "截止日期", "来源音频", "操作"])
+        self.act_table.setHorizontalHeaderLabels(["选", "待办事项", "负责人", "优先级", "状态", "截止日期", "查看出处", "操作"])
         self.act_table.verticalHeader().setVisible(False)
         self.act_table.setBorderVisible(True)
         self.act_table.setBorderRadius(8)
@@ -823,91 +1161,173 @@ class WorkbenchInterface(QWidget):
     # =========================================================================
     # Data Loading & WebSocket Sync
     # =========================================================================
+    def _close_aux_windows(self) -> None:
+        self.audio_bar.stop()
+        self._audio_key = None
+        for name in ("_floating_win", "_qa_dialog"):
+            child = getattr(self, name)
+            if child is not None:
+                child.close()
+                setattr(self, name, None)
+
     def _clear_editor_transient_state(self) -> None:
         self._selected_seg_id = None
-        self.seg_meta_lbl.setText("点击左侧任意句段进行校对；点击时间戳列可直接定位播放录音。")
-        self.seg_speaker_edit.clear()
-        self.seg_text_edit.clear()
-        self.seg_clean_edit.clear()
-        self.seg_trans_edit.clear()
+        self.editor_panel.hide()
+        self.seg_meta_lbl.clear()
+        for widget in (self.seg_speaker_edit, self.seg_text_edit, self.seg_clean_edit, self.seg_trans_edit):
+            widget.clear()
         self.min_note_edit.clear()
-        self.diff_browser.setHtml("<p style='color:#71717A;'>选择两个历史版本点击“对比”查看逐行差异。</p>")
+        self.diff_browser.setPlainText("保存第二版后，可以对比两次修改。")
 
-    def load_meeting(self, meeting_id: int) -> None:
-        self._stop_ws()
-        self._meeting_id = int(meeting_id)
-        self._clear_editor_transient_state()
-        self._minutes_dirty = False
-        self._cards_dirty = False
+    def load_meeting(self, meeting_id: int, *, discard: bool = False) -> None:
+        meeting_id = int(meeting_id)
+        changed = self._meeting_id != meeting_id or self._meeting is None
+        self._fetch_id += 1
+        request_id = self._fetch_id
+        if changed:
+            self._stop_ws()
+            self._close_aux_windows()
+            self._meeting = None
+            self._minutes = None
+            self._segments = []
+            self._action_items = []
+            self._action_filter = ""
+            self.act_seg.setCurrentItem("all")
+            self.go_to("transcript")
+            self.bi_mode_seg.setCurrentItem("segs")
+            self.bi_stack.setCurrentIndex(0)
+            self._select_minutes_page()
+            self._start_waiting("正在打开会议", "加载转写、纪要和待办…")
+        if changed or discard:
+            self.push_txt_edit.clear()
+            self.push_sp_edit.clear()
+            self._clear_editor_transient_state()
+            self._minutes_dirty = self._cards_dirty = False
+        self._meeting_id = meeting_id
+        self._loading = True
+        self._update_flow()
 
-        def _fetch():
+        def fetch():
             meeting = self._client.get_meeting(meeting_id)
-            stats = self._client.get_transcript_stats(meeting_id)
             versions = self._client.list_minutes_versions(meeting_id)
-            templates = self._client.list_templates()
-            return meeting, stats, versions, templates
+            return meeting, versions, self._client.list_templates(), self._client.get_settings()
 
-        def _ok(res) -> None:
-            meeting, stats, versions, templates = res
+        def done(result) -> None:
+            if request_id != self._fetch_id or self._closing:
+                return
+            self._loading = False
+            meeting, versions, self._templates, self._settings = result
+            keep_minutes = self._minutes_dirty and not changed and not discard
+            keep_editor = self._segment_dirty() and not changed and not discard
+            drafts, translation = self._translation_drafts() if not (changed or discard) else ({}, None)
             self._meeting = meeting
-            self._segments = list(meeting.get("transcripts") or [])
-            self._minutes = meeting.get("minutes")
             self._action_items = list(meeting.get("action_items") or [])
             self._versions = versions
-            self._templates = templates
+            if not keep_minutes:
+                self._minutes = meeting.get("minutes")
+                self._render_minutes(meeting.get("agent_runs") or [])
+            if not keep_editor:
+                self._selected_seg_id = None
+                self.editor_panel.hide()
+            self._segments = list(meeting.get("transcripts") or [])
+            self._render_bilingual(drafts=drafts)
+            if translation is not None:
+                self.bi_min_tgt.setPlainText(translation)
             self._render_meeting_header(meeting)
             self._render_transcripts()
-            self.speaker_bar.set_speakers(stats.get("speakers") or [])
-            self._render_bilingual()
-            self._render_minutes(meeting.get("agent_runs") or [])
             self._render_versions()
             self._render_action_items()
             self._set_loaded_state(True)
-            self._start_ws(meeting_id)
+            if changed:
+                self.tr_table.scrollToTop()
+                self.bi_table.scrollToTop()
+            if self._ws_meeting_id != meeting_id:
+                self._start_ws(meeting_id)
+            QTimer.singleShot(0, self._fit_tables)
 
-        self._workers.run(
-            _fetch,
-            on_ok=_ok,
-            on_err=lambda e: toast_error(self, "加载会议工作台失败", format_error(e)),
+        def failed(error) -> None:
+            if request_id != self._fetch_id or self._closing:
+                return
+            self._loading = False
+            if changed:
+                self._load_error(error)
+            else:
+                self._update_flow()
+                toast_error(self, "刷新失败，已保留当前内容", format_error(error))
+
+        self._workers.run(fetch, on_ok=done, on_err=failed)
+
+    def _update_meta(self) -> None:
+        m = self._meeting or {}
+        if not m:
+            return
+        title = str(m.get("title") or "")
+        self.title_label.setToolTip(title)
+        self.title_label.setText(self.title_label.fontMetrics().elidedText(
+            title, Qt.TextElideMode.ElideRight, max(125, self.title_label.width() - 3)
+        ))
+        scene = SCENE_LABELS.get(str(m.get("scene_type") or ""), "会议")
+        names = {"zh": "中文", "en": "英文", "ja": "日文"}
+        src, tgt = m.get("language"), m.get("target_language")
+        context = f"{scene}   ·   {names.get(src, src)} → {names.get(tgt, tgt)}   ·   {len(self._segments)} 句转写"
+        if self._minutes:
+            context += f"   ·   纪要 v{self._minutes.get('current_version')}"
+        context += f"   ·   {len(self._action_items)} 项待办"
+        self.meta_label.setText(context)
+        self.meta_label.setToolTip(" / ".join(x for x in (m.get("organization_name"), m.get("room_name"), m.get("host_name")) if x))
+        self.input_hint.setText(
+            "这是预置案例，短录音与示例文字稿不逐句对应。要验证时间定位，请回到大厅识别示例录音。"
+            if is_seed_audio(m) else
+            "点时间回听，点内容校对。语音识别不区分发言人，可手动补充姓名。"
+            if any(can_seek(m, s) for s in self._segments) else
+            "已导入文字，未指定的时间按发言长度估算。点选一句即可修改。"
+            if self._segments and all(s.get("source") == "import" for s in self._segments) else
+            "实时发言会同步到悬浮字幕。点击任意一行校对。" if self._segments else engine_description(self._settings)
         )
+        self.input_hint.setToolTip(engine_description(self._settings))
+        self.empty_input.setVisible(not self._segments)
+        self.transcript_split.setVisible(bool(self._segments))
+        audio = bool(m.get("audio_file_path"))
+        self.retry_btn.setVisible(audio)
+        self.empty_title.setText("已保存录音，尚无转写" if audio else "记录第一句发言")
+        self.empty_help.setText(
+            "可重新识别录音，也可以导入文字或在下方直接添加发言。"
+            if audio else "上传会议录音、导入多行文字，或直接在下方输入一句发言。"
+        )
+        has_model = asr_available(self._settings)
+        self.rec_live_btn.setToolTip("按停顿分段识别，有翻译模型时同步翻译" if has_model else "需要本地语音模型或已配置的语音服务")
+        self.ws_status_lbl.setToolTip("实时文字和同传字幕的连接状态，与语音模型是否可用无关")
 
     def _render_meeting_header(self, m: dict[str, Any]) -> None:
-        self.title_label.setText(str(m.get("title") or ""))
-        scene = SCENE_LABELS.get(str(m.get("scene_type") or ""), "")
-        room = m.get("room_name") or "未指定会议室"
-        org = m.get("organization_name") or "未指定组织"
-        parts = len(m.get("participants") or [])
-        self.meta_label.setText(f"{scene} · {org} / {room} · 参会 {parts} 人 · 转写 {len(self._segments)} 句 · 待办 {len(self._action_items)} 项")
-
+        self._update_meta()
         self.status_combo.blockSignals(True)
         for i in range(self.status_combo.count()):
             if self.status_combo.itemData(i) == m.get("status"):
                 self.status_combo.setCurrentIndex(i)
                 break
         self.status_combo.blockSignals(False)
-
         for combo, key in ((self.bi_src_combo, "language"), (self.bi_tgt_combo, "target_language")):
             for i in range(combo.count()):
                 if combo.itemData(i) == m.get(key):
                     combo.setCurrentIndex(i)
                     break
-
-        if m.get("audio_file_path"):
-            self.audio_bar.load_audio(
-                self._client.get_meeting_audio_url(int(m["id"])),
-                duration_sec=float(m.get("audio_duration_sec") or 0.0),
-                label="点击转写时间戳即可定位播放",
-            )
-            self.retrans_btn.setEnabled(True)
-        else:
-            self.audio_bar.load_audio(None)
-            self.retrans_btn.setEnabled(False)
-
+        self._refresh_translation_hint()
+        self.audio_bar.setVisible(bool(m.get("audio_file_path")))
+        audio_key = (m["id"], m.get("audio_file_path"))
+        if audio_key != self._audio_key:
+            self._audio_key = audio_key
+            if m.get("audio_file_path"):
+                self.audio_bar.load_audio(
+                    self._client.get_meeting_audio_url(int(m["id"])), duration_sec=float(m.get("audio_duration_sec") or 0.0),
+                    label="示例片段" if is_seed_audio(m) else "会议录音",
+                )
+            else:
+                self.audio_bar.load_audio(None)
         self.min_tpl_combo.blockSignals(True)
         self.min_tpl_combo.clear()
         self.min_tpl_combo.addItem("默认场景模板", userData=None)
-        for t in self._templates:
-            self.min_tpl_combo.addItem(str(t.get("name") or ""), userData=int(t["id"]))
+        for template in self._templates:
+            self.min_tpl_combo.addItem(str(template.get("name") or ""), userData=int(template["id"]))
         for i in range(self.min_tpl_combo.count()):
             if self.min_tpl_combo.itemData(i) == m.get("template_id"):
                 self.min_tpl_combo.setCurrentIndex(i)
@@ -917,346 +1337,454 @@ class WorkbenchInterface(QWidget):
     def _start_ws(self, meeting_id: int) -> None:
         self._stop_ws()
         ws = TranscriptWsWorker(self._client.get_transcript_ws_url(meeting_id))
-        ws.connection_changed.connect(
-            lambda ok: self.ws_status_lbl.setText("实时流已同步" if ok else "实时流重连中…")
-        )
-        ws.segment_received.connect(self._on_ws_segment)
         self._ws_worker = ws
+        self._ws_meeting_id = meeting_id
+        self.ws_status_lbl.setText("正在连接字幕…")
+        ws.connection_changed.connect(
+            lambda ok: self.ws_status_lbl.setText("字幕已连接" if ok else "字幕重连中…") if self._ws_worker is ws else None
+        )
+        ws.segment_received.connect(
+            lambda seg, replace: self._on_ws_segment(seg, replace) if self._ws_worker is ws else None
+        )
         ws.start()
 
     def _stop_ws(self) -> None:
         if self._ws_worker is not None:
-            self._ws_worker.stop()
-            self._ws_worker.wait(1200)
-            self._ws_worker = None
+            worker, self._ws_worker = self._ws_worker, None
+            self._ws_meeting_id = None
+            worker.stop()
+            if not worker.wait(100):
+                worker.setParent(self)
+                worker.finished.connect(worker.deleteLater)
 
     def _on_ws_segment(self, seg: dict[str, Any], replace_existing: bool) -> None:
-        if replace_existing and self._meeting_id:
+        if (self._closing or self._ws_ignored or not self._meeting_id
+                or seg.get("meeting_id", self._meeting_id) != self._meeting_id):
+            return
+        if replace_existing:
+            if self.has_unsaved_or_recording:
+                toast_warning(self, "文字稿已更新", "请保存修改后刷新。")
+                return
             self.load_meeting(self._meeting_id)
             return
-        sid = seg.get("id")
-        replaced = False
-        for i, old in enumerate(self._segments):
-            if sid is not None and old.get("id") == sid:
-                self._segments[i] = seg
-                replaced = True
-                break
-        if not replaced:
-            self._segments.append(seg)
-        self._render_transcripts()
-        self._render_bilingual()
+        if self._loading:
+            return
+        self._merge_incoming([seg])
 
-    # =========================================================================
-    # Transcript Operations
-    # =========================================================================
+    def _merge_incoming(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        old = {s["id"]: s for s in self._segments}
+        incoming = {s["id"]: s for s in rows if s.get("id") and s.get("meeting_id", self._meeting_id) == self._meeting_id}
+        if all(old.get(k) == v for k, v in incoming.items()):
+            return
+        drafts, _ = self._translation_drafts()
+        old.update(incoming)
+        self._segments = sorted(old.values(), key=lambda s: (s.get("seq_no", 0), s["id"]))
+        self._render_transcripts()
+        self._render_bilingual(update_minutes=False, drafts=drafts)
+        self._update_flow()
+        self.tr_table.scrollToBottom()
+        self.bi_table.scrollToBottom()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "body"):
+            self._resize_timer.start(90)
+
+    def _fit_tables(self) -> None:
+        if self._closing:
+            return
+        self._update_meta()
+        for table, columns in ((self.tr_table, (3,)), (self.bi_table, (1, 2)), (self.act_table, (1,))):
+            if table.isVisible():
+                table.resizeRowsToContents()
+                # The Fluent delegate draws extra padding on both sides of text.
+                metrics = table.fontMetrics()
+                for row in range(table.rowCount()):
+                    height = table.rowHeight(row)
+                    for column in columns:
+                        item = table.item(row, column)
+                        if item and item.text():
+                            bounds = metrics.boundingRect(
+                                0, 0, max(60, table.columnWidth(column) - 46), 10000,
+                                Qt.TextFlag.TextWordWrap, item.text(),
+                            )
+                            height = max(height, bounds.height() + 22)
+                    table.setRowHeight(row, height)
+        self.ws_status_lbl.setVisible(self.width() > 865 and self._meeting is not None)
+
     def _render_transcripts(self) -> None:
+        self.tr_table.blockSignals(True)
+        self.tr_table.clearSelection()
         self.tr_table.setRowCount(len(self._segments))
         for i, s in enumerate(self._segments):
-            self.tr_table.setRowHeight(i, 40)
-            it_no = QTableWidgetItem(str(s.get("seq_no") or i + 1))
-            it_no.setData(Qt.ItemDataRole.UserRole, int(s["id"]))
-            self.tr_table.setItem(i, 0, it_no)
-
-            ts_txt = format_seconds(s.get("start_time"))
-            it_ts = QTableWidgetItem(f"▶ {ts_txt}")
-            it_ts.setFont(ui_font(9, mono=True))
-            it_ts.setToolTip("点击定位播放对应录音片段")
-            self.tr_table.setItem(i, 1, it_ts)
-
-            self.tr_table.setItem(i, 2, QTableWidgetItem(str(s.get("speaker_name") or "发言人")))
-            disp = str(s.get("cleaned_text") or s.get("text") or "")
-            self.tr_table.setItem(i, 3, QTableWidgetItem(disp))
-            self.tr_table.setItem(i, 4, QTableWidgetItem(str(s.get("translated_text") or "")))
+            num = QTableWidgetItem(str(s.get("seq_no") or i + 1))
+            num.setData(Qt.ItemDataRole.UserRole, int(s["id"]))
+            self.tr_table.setItem(i, 0, num)
+            playable = can_seek(self._meeting or {}, s)
+            when = QTableWidgetItem(("▶  " if playable else "") + format_seconds(s.get("start_time")))
+            when.setToolTip("点击回听这句话" if playable else "此句没有对应的录音位置")
+            self.tr_table.setItem(i, 1, when)
+            speaker = QTableWidgetItem(str(s.get("speaker_name") or "发言人"))
+            speaker.setToolTip(speaker.text())
+            self.tr_table.setItem(i, 2, speaker)
+            content = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
+            content.setToolTip(str(s.get("text") or ""))
+            self.tr_table.setItem(i, 3, content)
+            if self._selected_seg_id == s.get("id"):
+                self.tr_table.selectRow(i)
+        self.tr_table.blockSignals(False)
+        self._resize_timer.start(30)
 
     def _on_tr_cell_clicked(self, row: int, col: int) -> None:
         if col == 1 and 0 <= row < len(self._segments):
-            sec = float(self._segments[row].get("start_time") or 0.0)
-            if not self.audio_bar.seek_and_play(sec):
-                toast_info(self, "暂无关联音频", "请先上传录音或使用本地录音功能。")
+            seg = self._segments[row]
+            if can_seek(self._meeting or {}, seg):
+                self.audio_bar.seek_and_play(float(seg.get("start_time") or 0.0))
+            else:
+                toast_info(self, "此句没有对应的录音位置")
+
+    def _close_editor(self) -> None:
+        if self._segment_dirty() and not confirm_dialog(self, "放弃本句修改？", "校对内容尚未保存。", yes_text="放弃"):
+            return
+        self._selected_seg_id = None
+        self.editor_panel.hide()
+        self.tr_table.clearSelection()
+        self._resize_timer.start(30)
 
     def _on_tr_selected(self) -> None:
         rows = self.tr_table.selectionModel().selectedRows()
         if not rows:
             return
-        idx = rows[0].row()
-        if 0 <= idx < len(self._segments):
-            s = self._segments[idx]
-            self._selected_seg_id = int(s["id"])
-            self.seg_meta_lbl.setText(
-                f"第 #{s.get('seq_no', idx + 1)} 句 · {format_seconds(s.get('start_time'))} - {format_seconds(s.get('end_time'))} · 置信度 {float(s.get('confidence') or 0.95):.0%}"
-            )
-            self.seg_speaker_edit.setText(str(s.get("speaker_name") or ""))
-            self.seg_text_edit.setPlainText(str(s.get("text") or ""))
-            self.seg_clean_edit.setPlainText(str(s.get("cleaned_text") or ""))
-            self.seg_trans_edit.setPlainText(str(s.get("translated_text") or ""))
+        index = rows[0].row()
+        if not 0 <= index < len(self._segments):
+            return
+        seg = self._segments[index]
+        if self._selected_seg_id == seg.get("id"):
+            return
+        if self._segment_dirty() and not confirm_dialog(self, "放弃本句修改？", "校对内容尚未保存。", yes_text="放弃"):
+            previous = next((i for i, s in enumerate(self._segments) if s["id"] == self._selected_seg_id), None)
+            if previous is not None:
+                self.tr_table.selectRow(previous)
+            return
+        self._selected_seg_id = int(seg["id"])
+        self.editor_panel.show()
+        self.seg_meta_lbl.setText(f"校对第 {index+1} 句  ·  {format_seconds(seg.get('start_time'))} – {format_seconds(seg.get('end_time'))}")
+        self.seg_speaker_edit.setText(str(seg.get("speaker_name") or ""))
+        self.seg_text_edit.setPlainText(str(seg.get("text") or ""))
+        self.seg_clean_edit.setPlainText(str(seg.get("cleaned_text") or ""))
+        self.seg_trans_edit.setPlainText(str(seg.get("translated_text") or ""))
+        self._resize_timer.start(30)
 
     def _save_selected_segment(self) -> None:
         if not self._meeting_id or not self._selected_seg_id:
             toast_info(self, "请先选择一句转写")
             return
+        if not self.seg_text_edit.toPlainText().strip():
+            self.seg_text_edit.setFocus()
+            toast_warning(self, "原句不能为空，移除本句请使用删除")
+            return
+        if self._has_translation_draft():
+            self.go_to("bilingual")
+            toast_warning(self, "请先保存双语对照中修改过的译文")
+            return
+        mid, sid = self._meeting_id, self._selected_seg_id
         payload = {
             "speaker_name": self.seg_speaker_edit.text().strip() or "发言人",
             "text": self.seg_text_edit.toPlainText().strip(),
             "cleaned_text": self.seg_clean_edit.toPlainText().strip() or None,
             "translated_text": self.seg_trans_edit.toPlainText().strip() or None,
         }
-        self._workers.run(
-            self._client.update_transcript,
-            self._meeting_id,
-            self._selected_seg_id,
-            payload,
-            on_ok=lambda _: (toast_success(self, "句段校对已保存"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "保存失败", format_error(e)),
-        )
+        self._write("正在保存校对…", lambda: self._client.update_transcript(mid, sid, payload),
+                    lambda _: self._finish_segment_edit("句段校对已保存"))
+
+    def _finish_segment_edit(self, message: str) -> None:
+        self._selected_seg_id = None
+        self.editor_panel.hide()
+        toast_success(self, message, "已有纪要保持原样，需要时可重新生成。" if self._minutes else "")
+        if self._meeting_id:
+            self.load_meeting(self._meeting_id)
 
     def _merge_selected_segment(self) -> None:
-        if not self._meeting_id or not self._selected_seg_id:
+        mid, sid = self._meeting_id, self._selected_seg_id
+        if not mid or not sid or not self._check_edits():
             return
-        self._workers.run(
-            self._client.merge_transcript_next,
-            self._meeting_id,
-            self._selected_seg_id,
-            on_ok=lambda _: (toast_success(self, "已与下一句合并"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "合并失败", format_error(e)),
-        )
+        if self._segments and self._segments[-1].get("id") == sid:
+            toast_info(self, "已是最后一句，无法向下合并")
+            return
+        if not confirm_dialog(self, "合并相邻两句？", "合并后使用本句的发言人和起始时间。", yes_text="合并"):
+            return
+        self._write("正在合并…", lambda: self._client.merge_transcript_next(mid, sid),
+                    lambda _: self._finish_segment_edit("已与下一句合并"))
 
     def _delete_selected_segment(self) -> None:
-        if not self._meeting_id or not self._selected_seg_id:
+        mid, sid = self._meeting_id, self._selected_seg_id
+        if not mid or not sid or not self._check_edits():
             return
         if not confirm_dialog(self, "删除转写句段", "确定删除当前选中的转写句段吗？", yes_text="删除"):
             return
-        self._workers.run(
-            self._client.delete_transcript,
-            self._meeting_id,
-            self._selected_seg_id,
-            on_ok=lambda _: (toast_success(self, "已删除句段"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "删除失败", format_error(e)),
-        )
+        self._write("正在删除…", lambda: self._client.delete_transcript(mid, sid),
+                    lambda _: self._finish_segment_edit("已删除句段"))
+
+    def _confirm_asr_target(self, settings: dict[str, Any]) -> bool:
+        target = str(settings.get("asr_target") or "")
+        if target.startswith("openai_whisper|"):
+            return confirm_dialog(
+                self, "使用云端语音识别？", f"录音将发送到 {target.partition('|')[2]}。请确认可以将这段音频交给该服务处理。",
+                yes_text="继续识别",
+            )
+        return True
+
+    def _write(self, description: str, operation, on_saved, *, ignore_ws: bool = False) -> None:
+        if self.busy or not self._meeting_id or self._loading or self._recording():
+            return
+        self._ws_ignored = ignore_ws
+        self._set_busy(description)
+        def done(value):
+            self._ws_ignored = False
+            self._set_busy()
+            on_saved(value)
+        def fail(exc):
+            self._ws_ignored = False
+            self._set_busy()
+            toast_error(self, "操作未完成", format_error(exc))
+        self._workers.run(operation, on_ok=done, on_err=fail)
 
     def _push_realtime_line(self) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or self.busy or self._loading or self._recording():
             return
         txt = self.push_txt_edit.text().strip()
         if not txt:
+            self.push_txt_edit.setFocus()
             return
-        sp = self.push_sp_edit.text().strip() or "发言人"
-        self.push_txt_edit.clear()
         payload = {
-            "speaker_name": sp,
-            "text": txt,
+            "speaker_name": self.push_sp_edit.text().strip() or "发言人", "text": txt,
             "language": (self._meeting or {}).get("language") or "zh",
-            "auto_translate": True,
+            "auto_translate": self._has_translation_model(),
         }
-        self._workers.run(
-            self._client.push_realtime_transcript,
-            self._meeting_id,
-            payload,
-            on_ok=lambda _: self.load_meeting(self._meeting_id),
-            on_err=lambda e: toast_error(self, "推流失败", format_error(e)),
-        )
+        def saved(rows):
+            self._merge_incoming(rows)
+            if self.push_txt_edit.text().strip() == txt:
+                self.push_txt_edit.clear()
+            self.push_txt_edit.setFocus()
+            if self._minutes:
+                toast_info(self, "已添加发言", "现有纪要保留原版，可在纪要页重新生成。")
+        self._write("正在添加发言并同步字幕…", lambda: self._client.push_realtime_transcript(mid, payload), saved)
+
+    def _confirm_upload(self) -> bool:
+        m = self._meeting or {}
+        if m.get("audio_file_path") and not confirm_dialog(
+            self, "替换当前录音？", "每场会议只保留一份主录音。确认后，成功上传的新录音将替换原文件。",
+            yes_text="替换录音",
+        ):
+            return False
+        if self._segments and not confirm_dialog(
+            self, "这场会议已有文字稿", "识别成功后会替换原稿和校对记录。若要保留原稿，请取消并新建会议。",
+            yes_text="识别成功后替换",
+        ):
+            return False
+        return self._confirm_asr_target(self._settings)
 
     def _upload_audio_file(self) -> None:
-        if not self._meeting_id:
+        if not self._meeting_id or self.busy or not self._check_edits():
             return
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择会议录音文件",
-            "",
-            "音频文件 (*.wav *.mp3 *.m4a *.flac *.ogg *.webm);;所有文件 (*.*)",
+            self, "选择会议录音文件", "", "音频文件 (*.wav *.mp3 *.m4a *.flac *.ogg *.webm);;所有文件 (*.*)",
         )
-        if not path:
-            return
-        fp = Path(path)
-        ctype = mimetypes.guess_type(fp.name)[0] or "audio/wav"
-        mid = self._meeting_id
-        lang = (self._meeting or {}).get("language")
-        expected_audio = (self._meeting or {}).get("audio_file_path")
-        self.upload_audio_btn.setEnabled(False)
-        self.upload_audio_btn.setText("上传转写中…")
+        if path and self._confirm_upload():
+            fp = Path(path)
+            self._upload_recording(fp.name, fp.read_bytes)
 
-        def _do_upload() -> dict[str, Any]:
-            raw = fp.read_bytes()
+    def _upload_recording(self, name: str, read) -> None:
+        mid, m = self._meeting_id, self._meeting or {}
+        replace = bool(self._segments)
+        target = self._settings.get("asr_target")
+        def upload():
             return self._client.upload_audio_bytes(
-                mid,
-                fp.name,
-                raw,
-                content_type=ctype,
-                language=lang,
-                expected_audio=expected_audio,
+                mid, name, read(), content_type=mimetypes.guess_type(name)[0] or "audio/wav",
+                language=m.get("language"), expected_audio=m.get("audio_file_path"),
+                replace_existing=replace, expected_asr_target=target,
             )
+        self._write("正在保存并识别录音，首次加载模型需要一点时间…", upload, self._audio_completed, ignore_ws=True)
 
-        def _ok(res: dict[str, Any]) -> None:
-            if res.get("status") in ("audio_only", "unavailable"):
-                toast_warning(self, "录音已保存（未执行转写）", str(res.get("message") or "未配置可用 ASR 引擎"))
-            else:
-                toast_success(self, "录音已上传", str(res.get("message") or f"共生成 {res.get('segment_count', 0)} 条转写"))
-            self.load_meeting(mid)
-
-        self._workers.run(
-            _do_upload,
-            on_ok=_ok,
-            on_err=lambda e: toast_error(self, "音频上传失败", format_error(e)),
-            on_finally=lambda: (self.upload_audio_btn.setEnabled(True), self.upload_audio_btn.setText("上传录音")),
-        )
+    def _audio_completed(self, result: dict[str, Any]) -> None:
+        if result.get("status") == "transcribed":
+            toast_success(self, f"识别完成，共 {len(result.get('segments') or [])} 句", "请核对人名和时间。")
+        else:
+            toast_warning(self, "未生成新转写", str(result.get("message") or "请检查录音或识别设置。"))
+        if self._meeting_id:
+            self.load_meeting(self._meeting_id)
 
     def _toggle_full_recording(self) -> None:
-        if not self._meeting_id:
-            self.rec_full_btn.setChecked(False)
-            return
         if self._full_recorder.is_recording:
             wav = self._full_recorder.stop_full_recording()
             self.rec_full_btn.setChecked(False)
             self.rec_full_btn.setText("本地录音")
+            self._update_flow()
             if not wav:
                 toast_warning(self, "录音过短", "未采集到有效音频。")
                 return
-            toast_info(self, "正在上传并转写录音…")
-            mid = self._meeting_id
-
-            def _ok_rec(r: dict[str, Any]) -> None:
-                if r.get("status") in ("audio_only", "unavailable"):
-                    toast_warning(self, "录音已保存（未执行转写）", str(r.get("message") or "未配置可用 ASR 引擎"))
-                else:
-                    toast_success(self, "录音转写完成", str(r.get("message") or ""))
-                self.load_meeting(mid)
-
-            self._workers.run(
-                self._client.upload_audio_bytes,
-                mid,
-                f"recording_{mid}.wav",
-                wav,
-                language=(self._meeting or {}).get("language"),
-                expected_audio=(self._meeting or {}).get("audio_file_path"),
-                on_ok=_ok_rec,
-                on_err=lambda e: toast_error(self, "录音上传失败", format_error(e)),
-            )
+            self._upload_recording(f"recording_{self._meeting_id}.wav", lambda: wav)
             return
-        if self._live_recorder.is_recording:
+        if not self._meeting_id or self._recording() or not self._check_edits() or not self._confirm_upload():
             self.rec_full_btn.setChecked(False)
-            toast_warning(self, "请先停止实时同传", "麦克风正在用于实时同传收音，请先停止后再开始本地录音。")
             return
-        if self._full_recorder.start_full_recording():
-            self.rec_full_btn.setChecked(True)
-            self.rec_full_btn.setText("停止 0s")
-        else:
-            self.rec_full_btn.setChecked(False)
+        started = self._full_recorder.start_full_recording()
+        self.rec_full_btn.setChecked(started)
+        self.rec_full_btn.setText("停止 0s" if started else "本地录音")
+        self._update_flow()
 
     def _on_full_rec_tick(self, sec: int) -> None:
         if self._full_recorder.is_recording:
             self.rec_full_btn.setText(f"停止 {sec}s")
 
     def _toggle_live_interpretation(self) -> None:
-        if not self._meeting_id:
-            self.rec_live_btn.setChecked(False)
-            return
         if self._live_recorder.is_recording:
             self._live_recorder.stop_chunk_stream()
             self.rec_live_btn.setChecked(False)
-            self.rec_live_btn.setText("实时同传")
-            toast_info(self, "已停止实时同传收音")
+            self._update_flow()
+            toast_info(self, "已停止实时同传收音", "正在处理剩余语音，请稍候。" if self._live_queue else "")
             return
-        if self._full_recorder.is_recording:
-            self.rec_live_btn.setChecked(False)
-            toast_warning(self, "请先停止本地录音", "麦克风正在进行本地录音，请先停止后再启动实时同传。")
+        self.rec_live_btn.setChecked(False)
+        if (not self._meeting_id or self._closing or self.busy or self._loading
+                or self._recording() or not self._check_edits()):
             return
+        if not asr_available(self._settings):
+            toast_warning(self, "尚未配置语音识别", "请用下方输入框添加发言，或到后台管理配置语音服务。")
+            return
+        if not self._confirm_asr_target(self._settings):
+            return
+        self._live_origin = max((float(s.get("end_time") or 0.0) for s in self._segments), default=0.0)
         if self._live_recorder.start_chunk_stream(chunk_sec=4.0):
             self.rec_live_btn.setChecked(True)
-            self.rec_live_btn.setText("停止实时同传")
-            toast_info(self, "已启动 4 秒切片实时同传", "语音识别并翻译后将同步推送至工作台与悬浮字幕窗。")
-        else:
-            self.rec_live_btn.setChecked(False)
+            self.rec_live_btn.setText("停止同传")
+            self._update_flow()
+            toast_info(self, "同传收音中", "按语音停顿分段识别，字幕同步到悬浮窗。")
 
     def _on_live_chunk(self, wav: bytes, offset_sec: float) -> None:
-        if not self._meeting_id:
+        if not self._meeting_id or self._closing:
             return
+        # Keep the in-flight chunk at the head. Slower recognition must not
+        # reorder speech or lose the last buffered phrase when recording stops.
+        self._live_queue.append((wav, self._live_origin + offset_sec))
+        self._update_flow()
+        if len(self._live_queue) == 1:
+            self._upload_next_chunk()
+
+    def _upload_next_chunk(self) -> None:
+        wav, offset_sec = self._live_queue[0]
         self._workers.run(
             self._client.upload_live_audio_chunk,
             self._meeting_id,
             wav,
             speaker_name="现场发言",
             language=(self._meeting or {}).get("language"),
-            auto_translate=True,
+            auto_translate=self._has_translation_model(),
             offset_sec=offset_sec,
-            on_ok=lambda r: self._handle_live_chunk_res(r),
+            on_ok=self._handle_live_chunk_res,
             on_err=lambda e: toast_warning(self, "实时分片转写异常", format_error(e)),
+            on_finally=self._live_done,
         )
 
+    def _live_done(self) -> None:
+        self._live_queue.popleft()
+        if self._closing:
+            return
+        if self._live_queue:
+            self._upload_next_chunk()
+        self._update_flow()
+
     def _handle_live_chunk_res(self, res: dict[str, Any]) -> None:
-        if res.get("status") in ("audio_only", "unavailable"):
+        if self._closing:
+            return
+        if res.get("segments"):
+            self._merge_incoming(res["segments"])
+            if self._floating_win and self._floating_win.isVisible():
+                self._floating_win.update_caption(res["segments"][-1])
+        elif res.get("status") in ("audio_only", "unavailable"):
             if self._live_recorder.is_recording:
                 self._toggle_live_interpretation()
             toast_warning(self, "未配置可用实时 ASR 引擎", str(res.get("message") or ""))
 
     def _retranscribe_audio(self) -> None:
-        if not self._meeting_id:
+        mid, m = self._meeting_id, self._meeting or {}
+        if not mid or not m.get("audio_file_path") or self.busy or not self._check_edits():
             return
-        self.retrans_btn.setEnabled(False)
-        self._workers.run(
-            self._client.retranscribe_audio,
-            self._meeting_id,
-            expected_audio=(self._meeting or {}).get("audio_file_path"),
-            on_ok=lambda r: (toast_success(self, "重新转写完成", str(r.get("message") or "")), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "重新转写失败", format_error(e)),
-            on_finally=lambda: self.retrans_btn.setEnabled(True),
-        )
+        replace = bool(self._segments)
+        if replace and not confirm_dialog(
+            self, "重新识别当前录音？", "仅在成功识别后替换整份文字稿和人工校对。失败时保留原文。",
+            yes_text="重新识别并替换",
+        ):
+            return
+        if not self._confirm_asr_target(self._settings):
+            return
+        self._write("正在重新识别录音…", lambda: self._client.retranscribe_audio(
+            mid, expected_audio=m.get("audio_file_path"), replace_existing=replace,
+            expected_updated_at=m.get("updated_at"), expected_asr_target=self._settings.get("asr_target"),
+        ), self._audio_completed, ignore_ws=True)
 
     def _import_dialogue_text(self) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or not self._check_edits():
             return
         dlg = _ImportTextDialog(self.window())
+        dlg.replace_chk.setVisible(bool(self._segments))
         if dlg.exec():
-            self._workers.run(
-                self._client.import_transcript_text,
-                self._meeting_id,
-                dlg.get_payload(),
-                on_ok=lambda segs: (toast_success(self, f"已导入 {len(segs)} 条转写句段"), self.load_meeting(self._meeting_id)),
-                on_err=lambda e: toast_error(self, "导入失败", format_error(e)),
+            payload = dlg.get_payload()
+            if payload["replace_existing"] and not confirm_dialog(
+                self, "替换全部文字稿？", "原文字稿和人工校对会被删除。", yes_text="替换",
+            ):
+                return
+            self._write(
+                "正在导入文字…", lambda: self._client.import_transcript_text(mid, payload),
+                lambda segs: (toast_success(self, f"已导入 {len(segs)} 句发言"), self.load_meeting(mid)), ignore_ws=True,
             )
 
+    def _check_edits(self) -> bool:
+        if self._segment_dirty():
+            self.go_to("transcript")
+            toast_warning(self, "请先保存本句校对，或收起校对面板放弃修改")
+            return False
+        if self._has_translation_draft():
+            self.go_to("bilingual")
+            toast_warning(self, "请先保存修改过的译文")
+            return False
+        if self._minutes_dirty:
+            self.go_to("minutes")
+            toast_warning(self, "请先将纪要修改保存为新版本")
+            return False
+        return True
+
     def _organize_transcript(self) -> None:
-        if not self._meeting_id:
-            return
-        self.organize_btn.setEnabled(False)
-        self._workers.run(
-            self._client.organize_transcript,
-            self._meeting_id,
-            on_ok=lambda r: (toast_success(self, "口语整理完成", str(r.get("summary") or "")), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "口语整理失败", format_error(e)),
-            on_finally=lambda: self.organize_btn.setEnabled(True),
-        )
+        mid = self._meeting_id
+        if mid and self._check_edits():
+            self._write("正在整理口语…", lambda: self._client.organize_transcript(mid),
+                        lambda r: (toast_success(self, "口语整理完成", str(r.get("summary") or "")),
+                                   self.load_meeting(mid)))
 
     def _correct_terminology(self) -> None:
-        if not self._meeting_id:
-            return
-        self.term_btn.setEnabled(False)
-        self._workers.run(
-            self._client.correct_terminology,
-            self._meeting_id,
-            on_ok=lambda r: (
-                toast_success(self, "专业术语纠偏完成", f"共修正 {r.get('corrected_count', 0)} 处术语表达"),
-                self.load_meeting(self._meeting_id),
-            ),
-            on_err=lambda e: toast_error(self, "术语纠偏失败", format_error(e)),
-            on_finally=lambda: self.term_btn.setEnabled(True),
-        )
+        mid = self._meeting_id
+        if mid and self._check_edits():
+            self._write("正在核对专业术语…", lambda: self._client.correct_terminology(mid),
+                        lambda r: (toast_success(self, f"已修正 {r.get('corrected_count', 0)} 处术语表达"),
+                                   self.load_meeting(mid)))
 
     def _batch_replace_speaker(self) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or not self._check_edits():
             return
         dlg = _BatchSpeakerDialog([str(s.get("speaker_name") or "") for s in self._segments], self.window())
         if dlg.exec():
-            self._workers.run(
-                self._client.batch_replace_speaker,
-                self._meeting_id,
-                dlg.get_payload(),
-                on_ok=lambda r: (toast_success(self, f"已更新 {r.get('updated_count', 0)} 条发言人署名"), self.load_meeting(self._meeting_id)),
-                on_err=lambda e: toast_error(self, "替换失败", format_error(e)),
-            )
+            payload = dlg.get_payload()
+            self._write("正在更新发言人…", lambda: self._client.batch_replace_speaker(mid, payload),
+                        lambda r: (toast_success(self, f"已更新 {r.get('updated_count', 0)} 条发言人署名"),
+                                   self.load_meeting(mid)))
 
-    def _export_transcript(self) -> None:
+    def _export_transcript(self, fmt: str) -> None:
         if not self._meeting_id:
             return
-        fmt = str(self.export_tr_combo.currentData() or "srt")
         path, _ = QFileDialog.getSaveFileName(self, "导出转写字幕", f"meeting_{self._meeting_id}_transcript.{fmt}", f"*.{fmt}")
         if not path:
             return
@@ -1271,102 +1799,167 @@ class WorkbenchInterface(QWidget):
     # =========================================================================
     # Bilingual Tab Operations
     # =========================================================================
-    def _render_bilingual(self) -> None:
+    def _refresh_translation_hint(self) -> None:
+        if not self._meeting:
+            return
+        src, dst = self.bi_src_combo.currentData(), self.bi_tgt_combo.currentData()
+        is_minutes = self.bi_stack.currentIndex() == 1
+        if src == dst:
+            hint = "源语言和目标语言相同，请选择不同语种。"
+        elif self._settings.get("has_llm_api_key"):
+            hint = "优先使用已配置的文本模型。请核对人名、数字和日期。"
+        elif self._has_translation_model():
+            hint = "使用本地翻译模型。请核对人名、数字和日期。"
+        else:
+            hint = "当前语种未配置翻译模型。词表只能替换短语，请勿当作完整翻译。"
+        if is_minutes and not self._minutes:
+            hint = "请先生成会议纪要，再翻译正文。"
+        elif not is_minutes and not self._segments:
+            hint = "请先录入会议内容。"
+        elif not is_minutes:
+            count = sum(bool(s.get("translated_text")) and not is_reference(s["translated_text"]) for s in self._segments)
+            hint = f"已译 {count} / {len(self._segments)} 句   ·   " + hint
+        self.translation_hint.setText(hint)
+        self.translate_btn.setText("翻译纪要" if is_minutes else "翻译转写")
+        self._update_flow()
+
+    def _set_bilingual_row(self, i: int, s: dict[str, Any]) -> None:
+        sid = int(s["id"])
+        meta = QTableWidgetItem(f"{format_seconds(s.get('start_time'))} · {s.get('speaker_name') or '发言人'}")
+        src = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
+        tgt = QTableWidgetItem(str(s.get("translated_text") or ""))
+        for item in (meta, src):
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        for j, item in enumerate((meta, src, tgt)):
+            item.setToolTip(item.text())
+            self.bi_table.setItem(i, j, item)
+        btn = PushButton("保存", self.bi_table)
+        btn.setToolTip("保存这一句的译文")
+        btn.clicked.connect(lambda _=False, row=i, x=sid: self._save_bilingual_row(row, x))
+        wrapper = QWidget(self.bi_table)
+        layout = QHBoxLayout(wrapper)
+        layout.setContentsMargins(5, 4, 5, 4)
+        layout.addWidget(btn)
+        self.bi_table.setCellWidget(i, 3, wrapper)
+
+    def _render_bilingual(self, *, update_minutes: bool = True, drafts: dict[int, str] | None = None) -> None:
         self.bi_table.setRowCount(0)
         self.bi_table.setRowCount(len(self._segments))
-        for i, s in enumerate(self._segments):
-            self.bi_table.setRowHeight(i, 44)
-            sid = int(s["id"])
-            meta = QTableWidgetItem(f"{format_seconds(s.get('start_time'))} · {s.get('speaker_name') or '发言人'}")
-            meta.setFlags(meta.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            src = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
-            src.setFlags(src.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            tgt = QTableWidgetItem(str(s.get("translated_text") or ""))
-            self.bi_table.setItem(i, 0, meta)
-            self.bi_table.setItem(i, 1, src)
-            self.bi_table.setItem(i, 2, tgt)
-
-            btn = PushButton("保存", self.bi_table)
-            btn.setFixedHeight(26)
-            btn.clicked.connect(lambda _=False, row=i, x=sid: self._save_bilingual_row(row, x))
-            self.bi_table.setCellWidget(i, 3, btn)
-
-        if self._minutes:
-            self.bi_min_src.setHtml(render_markdown_html(str(self._minutes.get("markdown_content") or "")))
-            self.bi_min_tgt.setPlainText(str(self._minutes.get("translated_markdown") or ""))
-        else:
-            self.bi_min_src.setHtml("<p style='color:#71717A;'>尚未生成纪要，请先点击右上角“生成纪要”。</p>")
-            self.bi_min_tgt.clear()
+        for i, seg in enumerate(self._segments):
+            self._set_bilingual_row(i, seg)
+            if drafts and seg["id"] in drafts:
+                self.bi_table.item(i, 2).setText(drafts[seg["id"]])
+        if update_minutes:
+            self.bi_min_src.setHtml(render_markdown_html((self._minutes or {}).get("markdown_content") or "尚未生成纪要。"))
+            self.bi_min_tgt.setPlainText(str((self._minutes or {}).get("translated_markdown") or ""))
+            self.bi_min_tgt.setReadOnly(not self._minutes)
+        self._refresh_translation_hint()
+        self._resize_timer.start(30)
 
     def _save_bilingual_row(self, row: int, seg_id: int) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or self.busy:
             return
         item = self.bi_table.item(row, 2)
-        text = item.text().strip() if item else ""
-        self._workers.run(
-            self._client.update_transcript,
-            self._meeting_id,
-            seg_id,
-            {"translated_text": text},
-            on_ok=lambda _: toast_success(self, "译文校对已保存"),
-            on_err=lambda e: toast_error(self, "保存失败", format_error(e)),
-        )
+        if not item or row >= len(self._segments) or self._segments[row]["id"] != seg_id:
+            return
+        text = item.text().strip()
+        def saved(updated):
+            seg = next((s for s in self._segments if s.get("id") == seg_id), None)
+            if not seg:
+                return
+            if self._selected_seg_id == seg_id and self.seg_trans_edit.toPlainText() == str(seg.get("translated_text") or ""):
+                self.seg_trans_edit.setPlainText(text)
+            seg.update(updated)
+            index = self._segments.index(seg)
+            cell = self.bi_table.item(index, 2)
+            if cell and cell.text().strip() == text:
+                cell.setText(text)
+                cell.setToolTip(text)
+                self.bi_table.resizeRowToContents(index)
+            self._refresh_translation_hint()
+            toast_success(self, "译文已保存")
+        self._write("正在保存译文…", lambda: self._client.update_transcript(mid, seg_id, {"translated_text": text}), saved)
 
     def _run_bilingual_translate(self) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or self.busy or not self._check_edits():
             return
-        self.translate_btn.setEnabled(False)
-        self.translate_btn.setText("翻译润色中…")
-        payload = {
-            "source_language": self.bi_src_combo.currentData() or "zh",
-            "target_language": self.bi_tgt_combo.currentData() or "en",
-            "include_minutes": True,
-            "include_transcripts": True,
-            "polish": True,
-        }
-        self._workers.run(
-            self._client.translate_meeting,
-            self._meeting_id,
-            payload,
-            on_ok=lambda _: (toast_success(self, "双语翻译与润色已完成"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "双语翻译失败", format_error(e)),
-            on_finally=lambda: (self.translate_btn.setEnabled(True), self.translate_btn.setText("AI 双语翻译与润色")),
+        minutes_only = self.bi_stack.currentIndex() == 1
+        src, dst = self.bi_src_combo.currentData(), self.bi_tgt_combo.currentData()
+        if src == dst:
+            toast_warning(self, "请选择不同的源语言和目标语言")
+            return
+        if (minutes_only and not self._minutes) or (not minutes_only and not self._segments):
+            toast_info(self, "请先生成纪要" if minutes_only else "请先录入会议内容")
+            return
+        if not self._has_translation_model() and not confirm_dialog(
+            self, "当前语种未配置翻译模型", "只能做词表替换，结果会明确标注为参考。仍要继续吗？", yes_text="查看词表参考"
+        ):
+            return
+        has_translation = self._minutes.get("translated_markdown") if minutes_only else any(
+            s.get("translated_text") for s in self._segments
         )
+        if has_translation and not confirm_dialog(
+            self, "重新翻译？", "本次会替换当前视图的已有译文，包括手动校对过的内容。", yes_text="重新翻译"
+        ):
+            return
+        payload = {
+            "source_language": src, "target_language": dst, "include_minutes": minutes_only,
+            "include_transcripts": not minutes_only, "polish": True,
+        }
+        def saved(result):
+            texts = [result.get("translated_markdown")] if minutes_only else [
+                seg.get("translated_text") for seg in result.get("segments", [])
+            ]
+            if any(is_reference(text) for text in texts):
+                toast_warning(self, "有内容仅供参考，请核对", result.get("summary", ""))
+            else:
+                toast_success(self, "纪要翻译完成" if minutes_only else f"已翻译 {result.get('translated_count', 0)} 句")
+            self.load_meeting(mid)
+        self._write("正在翻译纪要…" if minutes_only else "正在逐句翻译…", lambda: self._client.translate_meeting(mid, payload), saved)
 
     def _save_translated_minutes(self) -> None:
-        if not self._meeting_id or not self._minutes:
+        mid = self._meeting_id
+        if not mid or not self._minutes:
             toast_warning(self, "暂无可保存纪要")
+            return
+        if self._minutes_dirty:
+            toast_warning(self, "请先保存纪要正文")
             return
         payload = {
             "expected_version": self._minutes.get("current_version"),
             "translated_markdown": self.bi_min_tgt.toPlainText(),
             "change_note": "校对双语纪要译文",
         }
-        self._workers.run(
-            self._client.update_meeting_minutes,
-            self._meeting_id,
-            payload,
-            on_ok=lambda _: (toast_success(self, "双语纪要译文已保存"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "保存失败", format_error(e)),
-        )
+        def saved(result):
+            self._minutes = result
+            self.load_meeting(mid)
+            toast_success(self, "纪要译文已保存")
+        self._write("正在保存译文…", lambda: self._client.update_meeting_minutes(mid, payload), saved)
 
     # =========================================================================
     # Minutes SSE Generation, Bidirectional Cards, Versioning & Diff/Rollback
     # =========================================================================
     def run_generate_minutes(self) -> None:
-        if not self._meeting_id:
+        if not self._meeting_id or self._loading or self.busy or self._recording():
             return
-        if self._minutes_worker and self._minutes_worker.isRunning():
+        if not self._segments:
+            toast_info(self, "请先添加发言或上传录音")
+            self.go_to("transcript")
             return
-        self.gen_minutes_btn.setEnabled(False)
-        self.min_regen_btn.setEnabled(False)
-        self.sse_banner.setVisible(True)
-        self.sse_progress.setValue(8)
-        self.sse_pct_lbl.setText("8%")
-        self.sse_step_lbl.setText("步骤 1/5：准备上下文并启动纪要生成流水线…")
-
+        if self.push_txt_edit.text().strip():
+            toast_warning(self, "还有一句发言没有添加，请先按回车添加或清空")
+            self.go_to("transcript")
+            self.push_txt_edit.setFocus()
+            return
+        if (self._minutes_worker and self._minutes_worker.isRunning()) or not self._check_edits():
+            return
+        self._set_busy("正在准备转写和模板…")
+        self.sse_progress.show()
+        self._ws_ignored = True
         payload = {
-            "expected_version": self._minutes.get("current_version") if self._minutes else None,
+            "expected_version": int((self._minutes or {}).get("current_version") or 0),
             "template_id": self.min_tpl_combo.currentData(),
             "extract_actions": True,
         }
@@ -1378,29 +1971,32 @@ class WorkbenchInterface(QWidget):
         worker.start()
 
     def _on_minutes_sse_step(self, step_idx: int, trace: dict[str, Any]) -> None:
-        pct = min(96, max(15, int(step_idx * 19)))
-        self.sse_progress.setValue(pct)
-        self.sse_pct_lbl.setText(f"{pct}%")
-        tool = trace.get("tool") or trace.get("step") or f"阶段 {step_idx}"
-        summary = trace.get("summary") or trace.get("detail") or ""
-        self.sse_step_lbl.setText(f"步骤 {step_idx}/5：{tool}" + (f" — {summary}" if summary else ""))
+        step = int(trace.get("step") or step_idx + 1)
+        finished = step if trace.get("status") == "completed" else step - 1
+        self.sse_progress.setValue(finished * 20)
+        self.sse_pct_lbl.setText(f"{finished * 20}%")
+        self.sse_step_lbl.setText(f"{step}/5   {trace.get('label', '正在生成纪要')}")
 
-    def _on_minutes_sse_done(self, _res: dict[str, Any]) -> None:
-        self.sse_progress.setValue(100)
-        self.sse_pct_lbl.setText("100%")
-        self.sse_banner.setVisible(False)
-        self.gen_minutes_btn.setEnabled(True)
-        self.min_regen_btn.setEnabled(True)
-        toast_success(self, "会议纪要与待办已生成", "已自动归档新版本并切换至纪要视图。")
-        self.tabs.setCurrentItem("minutes")
-        self.stack.setCurrentIndex(2)
+    def _select_minutes_page(self, history: bool = False) -> None:
+        self.min_mode_seg.setCurrentItem("preview")
+        self.min_stack.setCurrentIndex(0)
+        self.min_side_seg.setCurrentItem("history" if history else "basis")
+        self.min_side_stack.setCurrentIndex(1 if history else 0)
+
+    def _on_minutes_sse_done(self, result: dict[str, Any]) -> None:
+        self._ws_ignored = False
+        self._set_busy()
+        version = result["minutes"]["current_version"]
+        count = sum(item.get("status") == "pending_confirm" for item in result.get("action_items", []))
+        toast_success(self, f"已生成纪要草稿 v{version}", f"{count} 项待办待确认，可先核对内容再发布。")
+        self._select_minutes_page()
+        self.go_to("minutes")
         if self._meeting_id:
             self.load_meeting(self._meeting_id)
 
     def _on_minutes_sse_failed(self, code: int, msg: str) -> None:
-        self.sse_banner.setVisible(False)
-        self.gen_minutes_btn.setEnabled(True)
-        self.min_regen_btn.setEnabled(True)
+        self._ws_ignored = False
+        self._set_busy()
         if code == 409:
             toast_warning(self, "版本已更新，请重试", msg)
             if self._meeting_id:
@@ -1408,179 +2004,185 @@ class WorkbenchInterface(QWidget):
         else:
             toast_error(self, "纪要生成失败", msg)
 
-    def _render_minutes(self, agent_runs: list[dict[str, Any]]) -> None:
-        # Agent traces strip
-        while self.trace_strip_lay.count():
-            it = self.trace_strip_lay.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-        latest_traces: list[dict[str, Any]] = []
-        for run in agent_runs:
-            if run.get("task_type") == "minutes_pipeline":
-                latest_traces = run.get("tool_traces") or safe_json_list(run.get("tool_traces_json"))
-                break
-        if latest_traces:
-            self.trace_strip_lay.addWidget(CaptionLabel("Agent 执行轨迹：", self.trace_strip))
-            for tr in latest_traces[:6]:
-                name = str(tr.get("tool") or tr.get("step") or "tool")
-                ms = tr.get("elapsed_ms")
-                self.trace_strip_lay.addWidget(make_tag(f"{name}" + (f" {ms}ms" if ms is not None else ""), "neutral"))
-            self.trace_strip_lay.addStretch(1)
-            self.trace_strip.setVisible(True)
-        else:
-            self.trace_strip.setVisible(False)
-
-        m = self._minutes
-        if not m:
-            self._updating_minutes_ui = True
-            try:
-                self.min_preview.setHtml("<p style='color:#71717A;'>当前会议尚未生成纪要。请点击右上角“生成纪要”运行 5 阶段 AI 纪要流水线。</p>")
-                self.min_md_edit.blockSignals(True)
-                self.min_md_edit.clear()
-                self.min_md_edit.blockSignals(False)
-                self.card_title_edit.clear()
-                self.card_summary_edit.clear()
-                self.card_sections_edit.clear()
-                self.card_decisions_edit.clear()
-                self.card_risks_edit.clear()
-            finally:
-                self._updating_minutes_ui = False
-            self._minutes_dirty = False
-            self._cards_dirty = False
+    def _render_evidence(self, runs: list[dict[str, Any]]) -> None:
+        run = max((r for r in runs if r.get("task_type") == "generate_minutes" and r.get("status") == "completed"),
+                  key=lambda r: int(r.get("id", 0)), default={})
+        traces = run.get("tool_traces") or safe_json_list(run.get("tool_traces_json"))
+        details = {t["tool"]: t["detail"] for t in traces if t.get("tool") and isinstance(t.get("detail"), dict)}
+        generated = details.get("generate_minutes", {})
+        if not self._minutes:
+            self.evidence_browser.setPlainText("生成后，这里会显示术语修正、检索到的资料和各步骤的处理结果。")
             return
+        if not generated.get("version"):
+            self.evidence_browser.setPlainText(
+                "此版本没有保存生成依据。可在“版本历史”查看修改记录，或重新生成以记录检索结果。"
+            )
+            return
+        colors = palette_tokens()
+        esc = html.escape
+        accent = colors["accent"]
+        muted = colors["text_secondary"]
+        engine = "已配置大模型" if generated.get("llm_configured") else "本地规则提取"
+        parts = [f"<b>最近一次生成　v{generated['version']}</b>　<span style='color:{muted}'>{engine}</span>"]
+        names = {"organize_transcript": "整理", "correct_terminology": "纠偏", "retrieve_knowledge": "检索",
+                 "generate_minutes": "纪要", "extract_action_items": "待办"}
+        steps = [names.get(t.get("tool"), esc(str(t.get("label") or ""))) for t in traces]
+        if steps:
+            parts.append(f"<p style='color:{muted}'>" + " → ".join(steps) + "</p>")
+        changes = details.get("correct_terminology", {}).get("changes", [])
+        refs = details.get("retrieve_knowledge", {}).get("citations", [])
+        if changes:
+            parts.append("<p><b>术语修正</b></p>")
+            for change in changes:
+                prefix = f"第 {change['seq_no']} 句　" if change.get("seq_no") else ""
+                parts.append(f"<p>{prefix}{esc(str(change.get('before') or ''))} → "
+                             f"<b style='color:{accent}'>{esc(str(change.get('after') or ''))}</b></p>")
+        parts.append(f"<p><b>检索到的资料 · {len(refs)} 条</b></p>")
+        if refs:
+            parts.append(f"<p style='color:{muted}'>以下为生成时匹配的片段，供人工核对。</p>")
+        for ref in refs:
+            kind = RAG_SOURCE_LABELS.get(ref.get("source_type"), "参考资料")
+            title = esc(str(ref.get("title") or "未命名资料"))
+            snippet = " ".join(str(ref.get("snippet") or "").split())
+            excerpt = esc(snippet[:85] + ("…" if len(snippet) > 85 else ""))
+            parts.append(f"<p><b style='color:{accent}'>{kind}</b>　{title}<br>"
+                         f"<span style='color:{muted}'>{excerpt}</span></p>")
+        parts.append("<p><b>处理过程</b></p>")
+        for trace in traces:
+            label = esc(str(trace.get("label") or ""))
+            summary = esc(str(trace.get("summary") or ""))
+            parts.append(f"<p>{trace.get('step', '')}　{label}　{trace.get('duration_ms', 0)} ms"
+                         f"<br><span style='color:{muted}'>{summary}</span></p>")
+        self.evidence_browser.setHtml(
+            f"<div style='font-size:13px;color:{colors['text']}'>" + "".join(parts) + "</div>"
+        )
 
-        for i in range(self.min_status_combo.count()):
-            if self.min_status_combo.itemData(i) == m.get("status"):
-                self.min_status_combo.setCurrentIndex(i)
-                break
-
+    def _populate_cards(self) -> None:
+        fields = read_cards(self.min_md_edit.toPlainText(), self._minutes or {})
+        self._card_baseline = fields
         self._updating_minutes_ui = True
         try:
-            md = str(m.get("markdown_content") or "")
-            self.min_preview.setHtml(render_markdown_html(md))
-            self.min_md_edit.blockSignals(True)
-            self.min_md_edit.setPlainText(md)
-            self.min_md_edit.blockSignals(False)
-
-            # Populate Visual Card fields
-            self.card_title_edit.setText(str(m.get("title") or ""))
-            self.card_summary_edit.setPlainText(str(m.get("summary") or ""))
-            secs = m.get("sections") or safe_json_list(m.get("sections_json"))
-            sec_blocks: list[str] = []
-            for s in secs:
-                if isinstance(s, dict):
-                    t = s.get("title") or s.get("heading") or "章节"
-                    c = s.get("content") or s.get("summary") or ""
-                    pts = s.get("points") or s.get("bullets") or []
-                    body = c + ("\n" + "\n".join(f"- {p}" for p in pts) if pts else "")
-                    sec_blocks.append(f"## {t}\n{body.strip()}")
-                else:
-                    sec_blocks.append(str(s))
-            self.card_sections_edit.setPlainText("\n\n".join(sec_blocks))
-
-            decs = m.get("decisions") or safe_json_list(m.get("decisions_json"))
-            self.card_decisions_edit.setPlainText(
-                "\n".join(d.get("content") or d.get("title") or str(d) if isinstance(d, dict) else str(d) for d in decs)
-            )
-            risks = m.get("risks") or safe_json_list(m.get("risks_json"))
-            self.card_risks_edit.setPlainText(
-                "\n".join(r.get("content") or r.get("title") or str(r) if isinstance(r, dict) else str(r) for r in risks)
-            )
+            self.card_title_edit.setText(fields["title"])
+            self.card_summary_edit.setPlainText(fields["summary"])
+            self.card_sections_edit.setPlainText(fields["sections"])
+            self.card_decisions_edit.setPlainText(fields["decisions"])
+            self.card_risks_edit.setPlainText(fields["risks"])
         finally:
             self._updating_minutes_ui = False
-        self._minutes_dirty = False
+
+    def _render_minutes(self, agent_runs: list[dict[str, Any]]) -> None:
+        self._render_evidence(agent_runs)
+        m = self._minutes or {}
+        self._updating_minutes_ui = True
+        try:
+            for i in range(self.min_status_combo.count()):
+                if self.min_status_combo.itemData(i) == m.get("status", "draft"):
+                    self.min_status_combo.setCurrentIndex(i)
+                    break
+            md = str(m.get("markdown_content") or "")
+            if m:
+                self.min_preview.setHtml(render_markdown_html(md))
+            else:
+                self.min_preview.setPlainText("添加发言或上传录音后，点击“生成纪要”。可在上方选用其他模板。")
+            self.min_md_edit.setPlainText(md)
+            self.min_note_edit.clear()
+        finally:
+            self._updating_minutes_ui = False
+        self._populate_cards()
+        self._minutes_dirty = self._cards_dirty = False
+
+    def _apply_card_edits(self) -> None:
+        if not self._cards_dirty:
+            return
+        fields = {
+            "title": self.card_title_edit.text(),
+            "summary": self.card_summary_edit.toPlainText(),
+            "sections": self.card_sections_edit.toPlainText(),
+            "decisions": self.card_decisions_edit.toPlainText(),
+            "risks": self.card_risks_edit.toPlainText(),
+        }
+        md = apply_cards(self.min_md_edit.toPlainText(), self._card_baseline, fields)
+        self.min_md_edit.setPlainText(md)
+        self._card_baseline = read_cards(md, self._minutes or {})
         self._cards_dirty = False
 
     def _switch_minutes_mode(self, idx: int) -> None:
-        if self.min_stack.currentIndex() == 1 and idx != 1 and self._cards_dirty:
-            md, _, _, _ = self._compose_markdown_from_cards()
-            self.min_md_edit.blockSignals(True)
-            self.min_md_edit.setPlainText(md)
-            self.min_md_edit.blockSignals(False)
-            self._cards_dirty = False
+        if idx != 1:
+            self._apply_card_edits()
+        elif self.min_stack.currentIndex() != 1:
+            self._populate_cards()
         if idx == 0:
             self.min_preview.setHtml(render_markdown_html(self.min_md_edit.toPlainText()))
         self.min_stack.setCurrentIndex(idx)
 
     def _mark_minutes_dirty(self) -> None:
-        if not self._updating_minutes_ui:
+        if not self._updating_minutes_ui and self._minutes and not self._minutes_dirty:
             self._minutes_dirty = True
+            self._update_flow()
 
     def _mark_cards_dirty(self) -> None:
         if not self._updating_minutes_ui:
             self._cards_dirty = True
-            self._minutes_dirty = True
-
-    def _compose_markdown_from_cards(self) -> tuple[str, list[dict[str, Any]], list[str], list[str]]:
-        title = self.card_title_edit.text().strip() or (self._meeting or {}).get("title") or "会议纪要"
-        summary = self.card_summary_edit.toPlainText().strip()
-        raw_secs = self.card_sections_edit.toPlainText().strip()
-        sections: list[dict[str, Any]] = []
-        if raw_secs:
-            chunks = raw_secs.split("\n## ")
-            for i, ch in enumerate(chunks):
-                clean = ch[3:] if (i == 0 and ch.startswith("## ")) else ch
-                lines = clean.splitlines()
-                if lines:
-                    sections.append({"title": lines[0].strip(), "content": "\n".join(lines[1:]).strip()})
-        decisions = [x.strip() for x in self.card_decisions_edit.toPlainText().splitlines() if x.strip()]
-        risks = [x.strip() for x in self.card_risks_edit.toPlainText().splitlines() if x.strip()]
-
-        md_parts = [f"# {title}"]
-        if summary:
-            md_parts.append(f"## 执行摘要\n\n{summary}")
-        for sec in sections:
-            md_parts.append(f"## {sec['title']}\n\n{sec['content']}")
-        if decisions:
-            md_parts.append("## 关键决议\n\n" + "\n".join(f"- {d}" for d in decisions))
-        if risks:
-            md_parts.append("## 风险与待跟进问题\n\n" + "\n".join(f"- {r}" for r in risks))
-        return "\n\n".join(md_parts), sections, decisions, risks
+            self._mark_minutes_dirty()
 
     def _save_minutes_new_version(self) -> None:
-        if not self._meeting_id or not self._minutes:
-            toast_warning(self, "请先生成会议纪要")
+        mid = self._meeting_id
+        if not mid or not self._minutes or self.busy or self._loading:
             return
-        note = self.min_note_edit.text().strip() or "桌面端人工编辑更新"
-        status_val = str(self.min_status_combo.currentData() or "draft")
-        if self.min_stack.currentIndex() == 1:
-            md, sections, decisions, risks = self._compose_markdown_from_cards()
-            payload: dict[str, Any] = {
-                "expected_version": self._minutes.get("current_version"),
-                "title": self.card_title_edit.text().strip() or self._minutes.get("title"),
-                "summary": self.card_summary_edit.toPlainText().strip(),
-                "sections_json": json.dumps(sections, ensure_ascii=False),
-                "decisions_json": json.dumps(decisions, ensure_ascii=False),
-                "risks_json": json.dumps(risks, ensure_ascii=False),
-                "markdown_content": md,
-                "status": status_val,
-                "change_note": note,
-            }
-        else:
-            payload = {
-                "expected_version": self._minutes.get("current_version"),
-                "markdown_content": self.min_md_edit.toPlainText(),
-                "status": status_val,
-                "change_note": note,
-            }
+        self._apply_card_edits()
+        body = self.min_md_edit.toPlainText()
+        if not body.strip():
+            toast_warning(self, "纪要正文不能为空")
+            return
+        payload = revision_fields(body, self._minutes)
+        payload.update({
+            "expected_version": self._minutes["current_version"],
+            "status": self.min_status_combo.currentData() or "draft",
+            "change_note": self.min_note_edit.text().strip() or "人工修订",
+        })
 
-        def _ok(updated: dict[str, Any]) -> None:
+        def saved(updated: dict[str, Any]) -> None:
+            self._set_busy()
             self._minutes_dirty = False
-            self.min_note_edit.clear()
+            self._select_minutes_page(history=True)
+            self._compare_after_save = True
             toast_success(self, f"已保存为版本 v{updated.get('current_version', '')}")
-            self.load_meeting(self._meeting_id)
+            self.load_meeting(mid)
 
-        def _err(exc: Any) -> None:
+        def conflict(current):
+            self._set_busy()
+            if current and confirm_dialog(
+                self, "纪要在别处更新了",
+                f"这份草稿基于 v{payload['expected_version']}，当前已是 v{current['current_version']}。"
+                "可将你的草稿另存为最新版本，保留中间版本。取消会保留本地草稿。",
+                yes_text="另存新版本", cancel_text="保留草稿",
+            ):
+                payload["draft_base_version"] = self._minutes["current_version"]
+                payload["expected_version"] = current["current_version"]
+                submit()
+
+        def failed(exc: Any) -> None:
             if isinstance(exc, ApiError) and exc.status_code == 409:
-                toast_warning(self, "检测到并发版本冲突", "已为您刷新最新纪要版本，请确认后再次保存。")
-                self.load_meeting(self._meeting_id)
+                self._workers.run(self._client.get_meeting_minutes, mid, on_ok=conflict,
+                                  on_err=lambda e: (self._set_busy(), toast_error(self, "已保留草稿", format_error(e))))
                 return
-            toast_error(self, "保存纪要失败", format_error(exc))
+            self._set_busy()
+            toast_error(self, "保存失败，已保留草稿", format_error(exc))
 
-        self._workers.run(self._client.update_meeting_minutes, self._meeting_id, payload, on_ok=_ok, on_err=_err)
+        def submit():
+            self._set_busy("正在保存新版本…")
+            self._workers.run(self._client.update_meeting_minutes, mid, payload, on_ok=saved, on_err=failed)
+
+        submit()
 
     def _render_versions(self) -> None:
+        self.ver_table.clearSelection()
         self.ver_table.setRowCount(len(self._versions))
+        can_compare = len(self._versions) > 1
+        self.diff_btn.setEnabled(can_compare)
+        self.rollback_btn.setEnabled(can_compare)
+        self.diff_browser.setPlainText("选择两个版本，点击“对比”查看具体修改。" if can_compare else
+                                       "保存第二版后，可以对比两次修改。")
         self.v1_combo.clear()
         self.v2_combo.clear()
         for i, v in enumerate(self._versions):
@@ -1589,13 +2191,21 @@ class WorkbenchInterface(QWidget):
             it = QTableWidgetItem(f"v{vno}")
             it.setData(Qt.ItemDataRole.UserRole, vno)
             self.ver_table.setItem(i, 0, it)
-            self.ver_table.setItem(i, 1, QTableWidgetItem(str(v.get("change_note") or "")))
-            self.ver_table.setItem(i, 2, QTableWidgetItem(format_datetime(v.get("created_at"))))
+            note = QTableWidgetItem(str(v.get("change_note") or ""))
+            note.setToolTip(note.text())
+            self.ver_table.setItem(i, 1, note)
+            when = format_datetime(v.get("created_at"))
+            stamp = QTableWidgetItem(when[5:16] if len(when) >= 16 else when)
+            stamp.setToolTip(when)
+            self.ver_table.setItem(i, 2, stamp)
             self.v1_combo.addItem(f"v{vno}", userData=vno)
             self.v2_combo.addItem(f"v{vno}", userData=vno)
         if len(self._versions) >= 2:
             self.v1_combo.setCurrentIndex(1)
             self.v2_combo.setCurrentIndex(0)
+            if self._compare_after_save:
+                self._run_version_diff()
+        self._compare_after_save = False
 
     def _run_version_diff(self) -> None:
         if not self._meeting_id:
@@ -1605,46 +2215,54 @@ class WorkbenchInterface(QWidget):
         if v1 is None or v2 is None:
             toast_info(self, "暂无可对比版本")
             return
+        if v1 == v2:
+            toast_info(self, "请选择两个不同的版本")
+            return
+        request_id = self._fetch_id
+        def display(result):
+            if (self._fetch_id == request_id and self.v1_combo.currentData() == v1
+                    and self.v2_combo.currentData() == v2):
+                self.diff_browser.setHtml(format_diff_html(str(result.get("unified_diff") or "")))
         self._workers.run(
             self._client.diff_minutes_versions,
             self._meeting_id,
             int(v1),
             int(v2),
-            on_ok=lambda r: self.diff_browser.setHtml(format_diff_html(str(r.get("unified_diff") or ""))),
+            on_ok=display,
             on_err=lambda e: toast_error(self, "版本对比失败", format_error(e)),
         )
 
     def _rollback_selected_version(self) -> None:
-        if not self._meeting_id or not self._minutes:
+        if not self._meeting_id or not self._minutes or not self._check_edits():
             return
         rows = self.ver_table.selectionModel().selectedRows()
         if not rows:
             toast_info(self, "请先在版本列表中选择目标版本")
             return
         vno = self.ver_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+        if vno == self._minutes.get("current_version"):
+            toast_info(self, "已是当前版本，请选择较早的版本")
+            return
         if not confirm_dialog(self, "确认回滚纪要版本", f"确定将当前纪要回滚至历史版本 v{vno} 吗？（会保留历史并生成新版本号）"):
             return
-        self._workers.run(
-            self._client.rollback_minutes_version,
-            self._meeting_id,
-            int(vno),
-            self._minutes.get("current_version"),
-            on_ok=lambda r: (toast_success(self, f"已回滚至 v{vno}（当前 v{r.get('current_version')}）"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "回滚失败", format_error(e)),
-        )
+        mid = self._meeting_id
+        expected = self._minutes["current_version"]
+        self._write("正在恢复历史版本…", lambda: self._client.rollback_minutes_version(mid, int(vno), expected),
+                    lambda r: (toast_success(self, f"已恢复 v{vno}（当前 v{r.get('current_version')}）"), self.load_meeting(mid)))
 
     def _archive_minutes(self) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or not self._minutes or not self._check_edits():
             return
-        self._workers.run(
-            self._client.archive_minutes_to_knowledge,
-            self._meeting_id,
-            on_ok=lambda _: toast_success(self, "纪要已归档至知识库并重建 RAG 索引"),
-            on_err=lambda e: toast_error(self, "归档失败", format_error(e)),
-        )
+        if not confirm_dialog(self, "发布并存入知识库？",
+                              f"将纪要 v{self._minutes['current_version']} 标记为已发布，更新本场会议的历史纪要，供后续检索。",
+                              yes_text="发布入库"):
+            return
+        self._write("正在更新知识库…", lambda: self._client.archive_minutes_to_knowledge(mid),
+                    lambda _: (toast_success(self, "已发布，可在知识库检索这份纪要"), self.load_meeting(mid)))
 
     def _export_minutes(self, fmt: str) -> None:
-        if not self._meeting_id:
+        if not self._meeting_id or not self._check_edits():
             return
         ext = "md" if fmt == "md" else "html"
         path, _ = QFileDialog.getSaveFileName(self, f"导出会议纪要 ({ext.upper()})", f"meeting_{self._meeting_id}_minutes.{ext}", f"*.{ext}")
@@ -1664,6 +2282,7 @@ class WorkbenchInterface(QWidget):
     def _set_action_filter(self, st: str) -> None:
         self._action_filter = st
         self._render_action_items()
+        self._update_flow()
 
     def _render_action_items(self) -> None:
         items = [a for a in self._action_items if not self._action_filter or a.get("status") == self._action_filter]
@@ -1673,14 +2292,17 @@ class WorkbenchInterface(QWidget):
         for i, a in enumerate(items):
             self.act_table.setRowHeight(i, 44)
             aid = int(a["id"])
-            chk = CheckBox("", self.act_table)
-            chk_box = QWidget(self.act_table)
-            chk_box.setObjectName("TableCellWrap")
-            cl = QHBoxLayout(chk_box)
-            cl.setContentsMargins(8, 0, 0, 0)
-            cl.addWidget(chk)
-            self._act_checks.append((aid, chk))
-            self.act_table.setCellWidget(i, 0, chk_box)
+            if a.get("status") == "pending_confirm":
+                chk = CheckBox("", self.act_table)
+                chk.setToolTip("只确认勾选的待办")
+                chk_box = QWidget(self.act_table)
+                chk_box.setObjectName("TableCellWrap")
+                cl = QHBoxLayout(chk_box)
+                cl.setContentsMargins(8, 0, 0, 0)
+                cl.addWidget(chk)
+                self._act_checks.append((aid, chk))
+                self.act_table.setCellWidget(i, 0, chk_box)
+                chk.stateChanged.connect(self._update_flow)
 
             t_item = QTableWidgetItem(str(a.get("title") or ""))
             if a.get("description"):
@@ -1711,13 +2333,17 @@ class WorkbenchInterface(QWidget):
             self.act_table.setItem(i, 5, QTableWidgetItem(str(a.get("due_date") or "—")))
 
             ts = a.get("source_timestamp")
-            if ts is not None:
-                ts_btn = PushButton(f"▶ {format_seconds(ts)}", self.act_table)
-                ts_btn.setFixedHeight(26)
+            row = source_row(self._segments, ts)
+            if row is not None:
+                segment = self._segments[row]
+                play = can_seek(self._meeting or {}, segment)
+                ts_btn = PushButton(("▶ " if play else "原句 ") + format_seconds(ts), self.act_table)
+                ts_btn.setToolTip(str(segment.get("text") or "查看对应转写"))
+                ts_btn.setFixedHeight(30)
                 ts_btn.clicked.connect(lambda _=False, sec=float(ts): self._seek_audio_from_action(sec))
                 self.act_table.setCellWidget(i, 6, ts_btn)
             else:
-                self.act_table.setItem(i, 6, QTableWidgetItem("—"))
+                self.act_table.setItem(i, 6, QTableWidgetItem(format_seconds(ts) if ts is not None else "—"))
 
             ops = QWidget(self.act_table)
             ops.setObjectName("TableCellWrap")
@@ -1732,53 +2358,80 @@ class WorkbenchInterface(QWidget):
             ol.addWidget(bd)
             self.act_table.setCellWidget(i, 7, ops)
 
+        self._resize_timer.start(30)
+
     def _seek_audio_from_action(self, sec: float) -> None:
-        self.tabs.setCurrentItem("transcript")
-        self.stack.setCurrentIndex(0)
-        if not self.audio_bar.seek_and_play(sec):
-            toast_info(self, "当前会议暂无录音")
+        row = source_row(self._segments, sec)
+        if row is None:
+            toast_info(self, "找不到对应的转写，请刷新后再试")
+            return
+        self.go_to("transcript")
+        self.tr_table.selectRow(row)
+        self._on_tr_selected()
+        seg = self._segments[row]
+        if self._selected_seg_id != seg.get("id"):
+            return
+        self.tr_table.scrollToItem(self.tr_table.item(row, 3), QAbstractItemView.ScrollHint.PositionAtCenter)
+        if can_seek(self._meeting or {}, seg) and not self.audio_bar.seek_and_play(sec):
+            toast_info(self, "已定位到原句，录音暂时无法播放")
 
     def _quick_update_action(self, item_id: int, payload: dict[str, Any]) -> None:
-        def _ok(updated: dict[str, Any]) -> None:
-            for item in self._action_items:
-                if int(item.get("id") or 0) == item_id:
-                    item.update(payload)
-                    if isinstance(updated, dict):
-                        item.update(updated)
-                    break
+        if self.busy or self._loading:
+            self._render_action_items()
+            return
+        self._set_busy("正在更新待办…")
 
-        self._workers.run(
-            self._client.update_action_item,
-            item_id,
-            payload,
-            on_ok=_ok,
-            on_err=lambda e: toast_error(self, "更新待办失败", format_error(e)),
-        )
+        def done(updated: dict[str, Any]) -> None:
+            for item in self._action_items:
+                if int(item["id"]) == item_id:
+                    item.update(updated)
+                    break
+            self._render_action_items()
+            self._set_busy()
+
+        def failed(error):
+            self._render_action_items()
+            self._set_busy()
+            toast_error(self, "更新待办失败", format_error(error))
+
+        self._workers.run(self._client.update_action_item, item_id, payload, on_ok=done, on_err=failed)
 
     def _extract_action_items(self) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or not self._check_edits():
             return
-        self.act_extract_btn.setEnabled(False)
-        self._workers.run(
-            self._client.extract_action_items,
-            self._meeting_id,
-            on_ok=lambda r: (toast_success(self, f"已抽取 {len(r.get('action_items') or r.get('items') or [])} 项待办"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "抽取待办失败", format_error(e)),
-            on_finally=lambda: self.act_extract_btn.setEnabled(True),
-        )
+
+        def done(result):
+            toast_success(self, f"已新增 {result['newly_created_count']} 项待办", f"跳过重复项 {result['skipped_duplicates']} 条")
+            self.act_seg.setCurrentItem("all")
+            self._action_filter = ""
+            self.load_meeting(mid)
+
+        self._write("正在从转写提取待办…", lambda: self._client.extract_action_items(mid), done)
 
     def _batch_confirm_actions(self) -> None:
-        ids = [aid for aid, chk in getattr(self, "_act_checks", []) if chk.isChecked()]
-        if not ids:
-            toast_info(self, "请先勾选需要确认的待办事项")
+        mid = self._meeting_id
+        if not mid or self._action_filter not in ("", "pending_confirm"):
             return
-        self._workers.run(
-            self._client.batch_confirm_action_items,
-            ids,
-            "confirmed",
-            on_ok=lambda r: (toast_success(self, f"已批量确认 {r.get('updated_count', len(ids))} 项待办"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "批量确认失败", format_error(e)),
-        )
+        selected = {aid for aid, chk in self._act_checks if chk.isChecked()}
+        items = [a for a in self._action_items if a.get("status") == "pending_confirm"
+                 and (not selected or a["id"] in selected)]
+        if not items:
+            return
+        lines = [f"• {a.get('assignee_name') or '未指派'}　{a['title'][:40]}" for a in items[:5]]
+        if len(items) > 5:
+            lines.append(f"另有 {len(items) - 5} 项")
+        if not confirm_dialog(self, f"确认这 {len(items)} 项待办？", "\n".join(lines), yes_text="确认待办"):
+            return
+        ids = [a["id"] for a in items]
+
+        def done(result):
+            toast_success(self, f"已确认 {result['updated_count']} 项待办")
+            self.act_seg.setCurrentItem("all")
+            self._action_filter = ""
+            self.load_meeting(mid)
+
+        self._write("正在确认待办…", lambda: self._client.batch_confirm_action_items(ids, pending_only=True), done)
 
     def _edit_action_item(self, item: dict[str, Any] | None) -> None:
         if not self._meeting_id:
@@ -1787,31 +2440,20 @@ class WorkbenchInterface(QWidget):
         if not dlg.exec():
             return
         payload = dlg.get_payload()
-        if item:
-            self._workers.run(
-                self._client.update_action_item,
-                int(item["id"]),
-                payload,
-                on_ok=lambda _: (toast_success(self, "待办已更新"), self.load_meeting(self._meeting_id)),
-                on_err=lambda e: toast_error(self, "更新失败", format_error(e)),
-            )
-        else:
-            self._workers.run(
-                self._client.create_action_item,
-                payload,
-                on_ok=lambda _: (toast_success(self, "待办已创建"), self.load_meeting(self._meeting_id)),
-                on_err=lambda e: toast_error(self, "创建失败", format_error(e)),
-            )
+        mid = self._meeting_id
+        def save():
+            if item:
+                return self._client.update_action_item(int(item["id"]), payload)
+            return self._client.create_action_item(payload)
+        self._write("正在保存待办…", save,
+                    lambda _: (toast_success(self, "待办已更新" if item else "已新增待办"), self.load_meeting(mid)))
 
     def _delete_action_item(self, item_id: int) -> None:
-        if not confirm_dialog(self, "删除待办事项", "确定删除该待办事项吗？", yes_text="删除"):
+        mid = self._meeting_id
+        if not mid or not confirm_dialog(self, "删除待办事项", "确定删除该待办事项吗？", yes_text="删除"):
             return
-        self._workers.run(
-            self._client.delete_action_item,
-            item_id,
-            on_ok=lambda _: (toast_success(self, "已删除待办"), self.load_meeting(self._meeting_id)),
-            on_err=lambda e: toast_error(self, "删除失败", format_error(e)),
-        )
+        self._write("正在删除…", lambda: self._client.delete_action_item(item_id),
+                    lambda _: (toast_success(self, "已删除待办"), self.load_meeting(mid)))
 
     # =========================================================================
     # Header Popups & Quick Meeting Update
@@ -1821,21 +2463,17 @@ class WorkbenchInterface(QWidget):
             return
         st = self.status_combo.currentData()
         if st and st != self._meeting.get("status"):
-            def _ok(_res: Any) -> None:
+            mid = self._meeting_id
+            def _ok(result: Any) -> None:
                 if self._meeting is not None:
                     self._meeting["status"] = st
+                    self._meeting["updated_at"] = result.get("updated_at", self._meeting.get("updated_at"))
                 toast_success(self, "会议状态已更新")
-
-            self._workers.run(
-                self._client.update_meeting,
-                self._meeting_id,
-                {"status": st},
-                on_ok=_ok,
-                on_err=lambda e: toast_error(self, "状态更新失败", format_error(e)),
-            )
+            self._write("正在更新会议状态…", lambda: self._client.update_meeting(mid, {"status": st}), _ok)
 
     def _edit_meeting_info(self) -> None:
-        if not self._meeting_id:
+        mid = self._meeting_id
+        if not mid or not self._check_edits():
             return
 
         def _fetch():
@@ -1845,7 +2483,7 @@ class WorkbenchInterface(QWidget):
                 self._client.list_participants(),
                 self._client.list_templates(),
                 self._client.get_settings(),
-                self._client.get_meeting(self._meeting_id),
+                self._client.get_meeting(mid),
             )
 
         def _ok(data) -> None:
@@ -1862,12 +2500,14 @@ class WorkbenchInterface(QWidget):
             )
             if dlg.exec():
                 payload, _ = dlg.get_payload()
-                self._submit_meeting_info_update(self._meeting_id, payload)
+                self._submit_meeting_info_update(mid, payload)
 
-        self._workers.run(_fetch, on_ok=_ok)
+        self._write("正在加载会议信息…", _fetch, _ok)
 
     def _submit_meeting_info_update(self, meeting_id: int, payload: dict[str, Any]) -> None:
+        self._set_busy("正在保存会议信息…")
         def _err(exc: Any) -> None:
+            self._set_busy()
             if isinstance(exc, ApiError) and exc.status_code == 409 and not payload.get("force_schedule"):
                 if confirm_dialog(self, "会议室排期冲突", f"{exc}\n\n是否强制覆盖冲突并保存修改？", yes_text="强制保存"):
                     retry = dict(payload)
@@ -1880,7 +2520,7 @@ class WorkbenchInterface(QWidget):
             self._client.update_meeting,
             meeting_id,
             payload,
-            on_ok=lambda _: (toast_success(self, "会议信息与参会人已更新"), self.load_meeting(meeting_id)),
+            on_ok=lambda _: (self._set_busy(), toast_success(self, "会议信息与参会人已更新"), self.load_meeting(meeting_id)),
             on_err=_err,
         )
 
@@ -1895,7 +2535,9 @@ class WorkbenchInterface(QWidget):
                 pass
         win = FloatingCaptionWindow(self._client, self._meeting, initial_segments=self._segments)
         win.segment_captured.connect(lambda seg: self._on_ws_segment(seg, False))
+        win.live_toggle_requested.connect(self._toggle_live_interpretation)
         self._floating_win = win
+        self._update_flow()
         win.show()
         win.raise_()
 
@@ -1907,24 +2549,29 @@ class WorkbenchInterface(QWidget):
                 self._qa_dialog.close()
             except Exception:
                 pass
-        dlg = VoiceQADialog(self._client, self._meeting, parent=self.window())
+        dlg = VoiceQADialog(self._client, self._meeting, parent=self.window(), settings=self._settings)
         self._qa_dialog = dlg
         dlg.show()
         dlg.raise_()
 
-    def open_email_draft(self) -> None:
+    def open_email_draft(self, _checked=False, *, generate: bool = False) -> None:
         if not self._meeting:
             return
-        dlg = EmailDraftDialog(self._client, self._meeting, parent=self.window())
+        if not self._check_edits():
+            return
+        dlg = EmailDraftDialog(self._client, self._meeting, parent=self.window(), auto_generate=generate)
         dlg.exec()
 
     def reapply_theme(self) -> None:
-        self.speaker_bar.update()
         if self._minutes:
+            self._render_evidence((self._meeting or {}).get("agent_runs") or [])
             self.min_preview.setHtml(render_markdown_html(self.min_md_edit.toPlainText()))
             self.bi_min_src.setHtml(render_markdown_html(str(self._minutes.get("markdown_content") or "")))
 
     def shutdown(self) -> None:
+        self._closing = True
+        self._fetch_id += 1
+        self._resize_timer.stop()
         self.audio_bar.stop()
         self._full_recorder.stop_full_recording()
         self._live_recorder.stop_chunk_stream()
@@ -1944,3 +2591,7 @@ class WorkbenchInterface(QWidget):
         if self._minutes_worker and self._minutes_worker.isRunning():
             self._minutes_worker.wait(1500)
         self._workers.wait_all(1200)
+        for worker in self.findChildren(TranscriptWsWorker):
+            if worker.isRunning():
+                worker.stop()
+                worker.wait(6000)

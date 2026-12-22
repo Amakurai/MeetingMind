@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -13,6 +14,7 @@ from typing import Any
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -34,7 +36,7 @@ from qfluentwidgets import (
     LineEdit,
     MessageBoxBase,
     PasswordLineEdit,
-    Pivot,
+    SegmentedWidget,
     PlainTextEdit,
     PrimaryPushButton,
     PushButton,
@@ -61,6 +63,7 @@ from qt_frontend.theme import (
     PRIORITY_LABELS,
     SCENE_LABELS,
     apply_dialog_qss,
+    apply_surface_qss,
     format_datetime,
     format_seconds,
     make_tag,
@@ -331,6 +334,82 @@ class _AdminActionEditDialog(MessageBoxBase):
         }
 
 
+class _AgentDefinitionsDialog(QDialog):
+    """Inspect the backend's actual bilingual templates and registered schemas."""
+
+    def __init__(self, prompts, tools, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("提示词与工具")
+        self._prompts, self._tools = prompts, tools
+        self._is_tool = False
+        apply_surface_qss(self)
+        screen = self.screen().availableGeometry()
+        self.resize(min(800, screen.width() - 24), min(632, screen.height() - 48))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 18)
+        layout.setSpacing(10)
+        head = QHBoxLayout()
+        head.addWidget(SubtitleLabel("提示词与工具", self))
+        head.addStretch(1)
+        self.mode = SegmentedWidget(self)
+        self.mode.addItem("prompts", f"提示词 ({len(prompts)})", lambda: self._list(False))
+        self.mode.addItem("tools", f"工具 ({len(tools)})", lambda: self._list(True))
+        self.mode.setCurrentItem("prompts")
+        head.addWidget(self.mode)
+        layout.addLayout(head)
+        hint = CaptionLabel("以下为后端注册的定义。要看某场会议实际执行了哪些步骤，请返回审计列表查看「轨迹」。", self)
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        row = QHBoxLayout()
+        self.choose = ComboBox(self)
+        self.choose.setMinimumWidth(300)
+        self.lang = ComboBox(self)
+        self.lang.addItems(["中文", "English"])
+        row.addWidget(self.choose, 1)
+        row.addWidget(self.lang)
+        layout.addLayout(row)
+        self.viewer = QTextBrowser(self)
+        self.viewer.setObjectName("MarkdownViewer")
+        layout.addWidget(self.viewer, 1)
+        self.choose.currentIndexChanged.connect(self._display)
+        self.lang.currentIndexChanged.connect(self._display)
+        done = PrimaryPushButton("返回审计", self)
+        done.clicked.connect(self.accept)
+        layout.addWidget(done, 0, Qt.AlignmentFlag.AlignRight)
+        self._list(False)
+
+    def _list(self, tools: bool) -> None:
+        self._is_tool = tools
+        self.lang.setVisible(not tools)
+        self.choose.blockSignals(True)
+        self.choose.clear()
+        for i, entry in enumerate(self._tools if tools else self._prompts, 1):
+            self.choose.addItem(f"{i:02d}    {entry['name']}")
+        self.choose.blockSignals(False)
+        self._display()
+
+    def _display(self, *_args) -> None:
+        index = self.choose.currentIndex()
+        if index < 0:
+            self.viewer.clear()
+            return
+        if self._is_tool:
+            tool = self._tools[index]
+            self.viewer.setPlainText(tool["description"] + "\n\n参数定义\n\n" +
+                                     json.dumps(tool.get("parameters", {}), indent=2, ensure_ascii=False))
+        else:
+            prompt = self._prompts[index]
+            suffix = "_en" if self.lang.currentIndex() == 1 else ""
+            content = (
+                f"**{prompt['description']}**\n\n"
+                f"输入字段　{'、'.join(prompt.get('variables') or [])}\n\n"
+                f"输出格式　{prompt.get('output_format', '文本')}\n\n"
+                "### 系统提示词\n\n" + prompt.get("system" + suffix, prompt["system"]) +
+                "\n\n### 用户提示词模板\n\n" + prompt.get("user" + suffix, prompt["user"])
+            )
+            self.viewer.setHtml(render_markdown_html(content))
+
+
 class _AgentRunDetailDialog(MessageBoxBase):
     def __init__(self, run: dict[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -350,8 +429,8 @@ class _AgentRunDetailDialog(MessageBoxBase):
         ]
         for idx, tr in enumerate(traces, 1):
             md_lines.append(
-                f"{idx}. **{tr.get('tool') or tr.get('step') or 'step'}** — 状态：`{tr.get('status', 'ok')}`"
-                + (f" ({tr.get('elapsed_ms')}ms)" if tr.get("elapsed_ms") is not None else "")
+                f"{idx}. **{tr.get('label') or tr.get('tool') or tr.get('step') or 'step'}** — 状态：`{tr.get('status', 'ok')}`"
+                + (f" ({tr.get('duration_ms')} ms)" if tr.get("duration_ms") is not None else "")
                 + (f"\n   - {tr.get('summary') or tr.get('detail')}" if (tr.get("summary") or tr.get("detail")) else "")
             )
         viewer = QTextBrowser(self)
@@ -390,24 +469,17 @@ class AdminInterface(QWidget):
         self._health: dict[str, Any] = {}
         self._action_checks: list[tuple[int, CheckBox]] = []
 
-        # Outer scroll so Analytics + 8-tab table workspace fits cleanly on all DPI scales
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        container = QWidget(scroll)
+        container = self
         root = QVBoxLayout(container)
-        root.setContentsMargins(24, 18, 28, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 18, 24, 14)
+        root.setSpacing(12)
 
         # Header
         hdr = QHBoxLayout()
         t_col = QVBoxLayout()
         t_col.setSpacing(2)
-        t_col.addWidget(TitleLabel("后台管理与数据洞察中心", container))
-        t_col.addWidget(CaptionLabel("全局数据可视化分析、组织/会议室/参会人/纪要/待办治理、Agent 运行审计与模型连通性配置", container))
+        t_col.addWidget(TitleLabel("后台管理", container))
+        t_col.addWidget(CaptionLabel("管理会议资料与人员，查看任务处理记录和模型配置。", container))
         hdr.addLayout(t_col, 1)
         self.refresh_btn = PushButton(FIF.SYNC, "刷新全部数据", container)
         self.refresh_btn.clicked.connect(self.refresh_data)
@@ -424,7 +496,7 @@ class AdminInterface(QWidget):
                 ("minutes", "会议纪要"),
                 ("action_items", "待办事项"),
             ],
-            container,
+            container, compact=True,
         )
         root.addWidget(self.ledger)
 
@@ -446,7 +518,7 @@ class AdminInterface(QWidget):
         self.scene_donut = DonutChartWidget("场会议", c1)
         c1_lay.addWidget(self.scene_donut, 1)
         self.c1_footer = CaptionLabel("", c1)
-        self.c1_footer.setFont(ui_font(9, mono=True))
+        self.c1_footer.setWordWrap(True)
         c1_lay.addWidget(self.c1_footer)
         charts_row.addWidget(c1, 1)
 
@@ -479,10 +551,11 @@ class AdminInterface(QWidget):
         c3_lay.addWidget(self.c3_footer)
         charts_row.addWidget(c3, 1)
 
-        root.addLayout(charts_row)
+        charts = QWidget(container)
+        charts_row.setContentsMargins(0, 8, 0, 0)
+        charts.setLayout(charts_row)
 
-        # 8-Tab Fluent Pivot (concise labels so all 8 fit comfortably without horizontal overflow)
-        self.pivot = Pivot(container)
+        self.pivot = SegmentedWidget(container)
         tab_defs = [
             ("orgs", "组织", 0),
             ("rooms", "会议室", 1),
@@ -491,6 +564,7 @@ class AdminInterface(QWidget):
             ("minutes", "纪要", 4),
             ("actions", "待办事项", 5),
             ("runs", "Agent 审计", 6),
+            ("analytics", "统计图表", 8),
             ("settings", "系统设置", 7),
         ]
         for key, label, idx in tab_defs:
@@ -499,7 +573,6 @@ class AdminInterface(QWidget):
         root.addWidget(self.pivot)
 
         self.stack = QStackedWidget(container)
-        self.stack.setMinimumHeight(420)
         self._build_org_tab()
         self._build_room_tab()
         self._build_part_tab()
@@ -508,10 +581,8 @@ class AdminInterface(QWidget):
         self._build_actions_tab()
         self._build_runs_tab()
         self._build_settings_tab()
+        self.stack.addWidget(charts)
         root.addWidget(self.stack, 1)
-
-        scroll.setWidget(container)
-        outer.addWidget(scroll)
 
     # ---- Helper to build standard CRUD table tabs ----
     def _make_table(self, headers: list[str], action_width: int = 110) -> TableWidget:
@@ -526,7 +597,7 @@ class AdminInterface(QWidget):
         tbl.setAlternatingRowColors(True)
         tbl.setShowGrid(False)
         tbl.setWordWrap(False)
-        tbl.setMinimumHeight(310)
+        tbl.setMinimumHeight(110)
         h = tbl.horizontalHeader()
         h.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         tbl.setColumnWidth(0, 210)
@@ -711,6 +782,9 @@ class AdminInterface(QWidget):
         top.addWidget(self.run_type_filter)
         top.addWidget(self.run_search)
         top.addStretch(1)
+        self.definitions_btn = PushButton(FIF.DOCUMENT, "提示词与工具", w)
+        self.definitions_btn.clicked.connect(self._open_definitions)
+        top.addWidget(self.definitions_btn)
         lay.addLayout(top)
         self.run_table = self._make_table(["任务类型", "关联会议", "状态", "输出摘要", "工具步数", "执行时间", "详情"], action_width=90)
         self.run_pager = PaginationBar(15, w)
@@ -718,6 +792,16 @@ class AdminInterface(QWidget):
         lay.addWidget(self.run_table, 1)
         lay.addWidget(self.run_pager)
         self.stack.addWidget(w)
+
+    def _open_definitions(self) -> None:
+        def display(data):
+            dialog = _AgentDefinitionsDialog(*data, parent=self.window())
+            dialog.exec()
+            dialog.deleteLater()
+        self.definitions_btn.setEnabled(False)
+        self._workers.run(self._client.get_agent_definitions, on_ok=display,
+                          on_err=lambda e: toast_error(self, "无法加载提示词", format_error(e)),
+                          on_finally=lambda: self.definitions_btn.setEnabled(True))
 
     def _build_settings_tab(self) -> None:
         w = QWidget()
@@ -831,7 +915,11 @@ class AdminInterface(QWidget):
 
         lay.addWidget(left, 65)
         lay.addWidget(right, 35)
-        self.stack.addWidget(w)
+        settings_scroll = QScrollArea(self.stack)
+        settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setWidget(w)
+        self.stack.addWidget(settings_scroll)
 
     # =========================================================================
     # Refresh & Render All Modules
@@ -925,7 +1013,7 @@ class AdminInterface(QWidget):
         bi_cnt = int(a.get("bilingual_translated_segments") or 0)
         self.c1_meta.setText(f"转写 {tr_cnt} 句 · 音频 {dur}")
         self.c1_footer.setText(
-            f"已关联录音 {a.get('meetings_with_audio_count', 0)} 场 · 双语译文 {bi_cnt} 句 · 知识 {a.get('knowledge_doc_count', 0)} / 术语 {a.get('glossary_count', 0)}"
+            f"含录音 {a.get('meetings_with_audio_count', 0)} 场 · 已翻译 {bi_cnt} 句"
         )
 
         # 2. Action Status Bars
@@ -1165,7 +1253,7 @@ class AdminInterface(QWidget):
         self.llm_url.setText(str(s.get("llm_base_url") or ""))
         self.llm_model.setText(str(s.get("llm_model") or ""))
         self.llm_key.clear()
-        self.llm_key.setPlaceholderText("已配置 LLM 密钥（留空保持不变）" if s.get("has_llm_api_key") else "未配置密钥（使用内置离线智能引擎）")
+        self.llm_key.setPlaceholderText("已配置 LLM 密钥（留空保持不变）" if s.get("has_llm_api_key") else "未配置密钥，使用本地规则提取纪要")
 
         self.emb_url.setText(str(s.get("embedding_base_url") or ""))
         self.emb_model.setText(str(s.get("embedding_model") or ""))
@@ -1196,7 +1284,7 @@ class AdminInterface(QWidget):
                     break
 
         db_path = self._locate_db_path()
-        ver = str(self._health.get("app_version") or self._health.get("version") or "2.3.2")
+        ver = str(self._health.get("app_version") or self._health.get("version") or "2.4.0")
         db_bytes = int(self._health.get("db_size_bytes") or 0)
         if db_bytes <= 0 and db_path and db_path.exists():
             db_bytes = db_path.stat().st_size
@@ -1352,6 +1440,7 @@ class AdminInterface(QWidget):
             self._client.batch_confirm_action_items,
             ids,
             target_status,
+            pending_only=target_status == "confirmed",
             on_ok=lambda r: (toast_success(self, f"已批量更新 {r.get('updated_count', len(ids))} 项待办"), self.refresh_data()),
             on_err=lambda e: toast_error(self, "批量操作失败", format_error(e)),
         )

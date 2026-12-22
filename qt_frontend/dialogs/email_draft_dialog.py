@@ -52,6 +52,8 @@ class EmailDraftDialog(QDialog):
         client: BackendClient,
         meeting: dict[str, Any],
         parent: QWidget | None = None,
+        *,
+        auto_generate: bool = False,
     ) -> None:
         super().__init__(parent)
         self._client = client
@@ -62,7 +64,8 @@ class EmailDraftDialog(QDialog):
         self._current_draft_id: int | None = None
 
         self.setWindowTitle(f"会后跟进邮件草稿 — {meeting.get('title', '')}")
-        self.resize(840, 660)
+        screen = self.screen().availableGeometry()
+        self.resize(min(840, screen.width() - 24), min(660, screen.height() - 48))
         self.setMinimumSize(680, 520)
         apply_surface_qss(self)
 
@@ -180,7 +183,11 @@ class EmailDraftDialog(QDialog):
         foot.addWidget(self.close_btn)
         root.addLayout(foot)
 
-        self._load_drafts()
+        self._sync_buttons()
+        if auto_generate:
+            self._generate_draft()
+        else:
+            self._load_drafts()
 
     def _switch_mode(self, idx: int) -> None:
         if idx == 1:
@@ -264,7 +271,9 @@ class EmailDraftDialog(QDialog):
         }
 
         def _ok(res: dict[str, Any]) -> None:
-            toast_success(self, "邮件草稿已生成", str(res.get("subject") or ""))
+            self.mode_seg.setCurrentItem("preview")
+            self._switch_mode(1)
+            toast_success(self, "已生成草稿，尚未发送")
             self._load_drafts(select_id=int(res["id"]) if res.get("id") else None)
 
         def _err(e: Any) -> None:

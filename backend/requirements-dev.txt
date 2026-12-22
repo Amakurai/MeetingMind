@@ -1,0 +1,3 @@
+-r requirements.txt
+# Used to build an in-memory PDF document in the knowledge ingestion tests.
+PyMuPDF>=1.24.3

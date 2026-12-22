@@ -1,50 +1,34 @@
-# MeetingMind — 智能会议纪要、多语种实时同传与知识库 RAG Agent 桌面系统 (v2.3)
+# MeetingMind 智能会议同传与纪要系统 v2.4.0
 
-MeetingMind 是一套面向**企业会议、高校课堂、跨国研讨与客户/招聘访谈**场景的一体化 AI 会议协同桌面软件，集成了**本地录音/上传与语音转写、沉浸式大屏双语同传字幕、五大知识源混合 RAG 检索与智能术语挖掘、九大工具纪要 Agent 编排（含严格只读 SQL Agent 与 SSE 流式问答）、多版本纪要 Diff/回滚与应用内 HTML 报告打印导出、待办确认闭环**以及**可视化后台管理系统**。
+[验收对照与三分钟讲稿](docs/验收与演示.md) · [需求与架构](docs/architecture_and_requirements.md) · [本地模型与自检](docs/offline-workflow.md)
 
-Windows 版将前后端封装在同一个程序中。带模型的版本支持本机录音识别和中英互译，精简版支持录音保存、文字稿导入、离线整理与检索。外部语音和语言服务分别配置，使用前请核对录音和文字的发送目标。
+### 第一次演示
 
-### 第一次使用
+解压 `MeetingMind-v2.4.0-Windows-x64-Offline.zip` 后保留整个文件夹，运行其中的 `MeetingMind/MeetingMind.exe`。看到标题「独立演示区」后，在会议大厅点 **识别示例录音**。跟着右上角按钮走完转写、纪要、翻译和待办。按 **F1** 查看当前步骤和话术。时间紧时可选 **用示例文字**。
 
-1. 新建会议并选好源语言与目标翻译语言（自动读取系统设置默认偏好，并实时校验会议室排期冲突）。点击「本地录音」或「准实时同传收音」直接通过麦克风采集 16kHz WAV 分片并自动识别翻译，也可拖入已有音频文件。预置的 3 份示例 WAV 均为 16kHz 单声道真实中英文语音（可直接用于离线或云端语音识别验收）。
-2. 识别失败时可另存或重试。每场会议只关联一份录音。上传新录音时，程序会先确认替换意图并检查新文件能否解码。是否同时覆盖文字稿由「覆盖旧转写」控制。对当前录音重新识别时，已有稿件会单独要求确认，识别成功才整稿替换，不会重复追加。
-3. 先听原声校对「未标注」的说话人和专有名词，再运行纪要生成。离线纪要按原文提取，待办由人确认。未识别出的结论、指派或期限仍需核对。旧数据中标记为模拟的片段不会被自动删除。
-4. 「双语翻译与同传」可以翻译文字稿和纪要。校对后，原文有变化的条目需重新翻译。机器译文中的金额、日期、人名和否定句需要人工核对。标注「词表参考」的内容只做了词语替换。
-5. 人工编辑纪要后先保存新版本，再打印或导出。遇到版本冲突，可预览最新内容，选择载入新版或确认将草稿另存。修订后的完整正文按该版内容导出，任务面板里的后续变更需单独维护。
+演示版带 Whisper small 和 OPUS-MT 双向中英翻译模型。未配置文本大模型时，纪要使用规则提取，问答结合转写检索、知识库和只读 SQL。可在「后台管理与分析 → Agent 审计」分别查看执行轨迹和提示词设计。示例音频由 Windows SAPI 合成。六场预置案例用于浏览业务数据，配套短音频和说明文字不逐句对应。
 
-详见[本地模型与验收说明](docs/offline-workflow.md)。
+### 使用自己的材料
 
----
+1. 新建会议，选择源语言和目标语言。在「录音与转写」中上传文件、使用本地录音或实时同传。也能导入多行文字，或在底部输入一句发言，按回车同步到悬浮字幕。
+2. 每场会议只关联一份主录音。已有文字稿时，桌面端会在重新识别或上传前询问是否替换。要保留上一份转写和校对内容，请另建会议。识别未成功时可以重试。
+3. 先校对人名、专业术语和期限。已识别的主录音可点时间回听。点击「生成纪要」查看生成依据和待确认任务。
+4. 在卡片或 Markdown 中修改，保存为新版本后可对比、回滚、发布入库或导出。若有版本冲突，可以保留本地草稿或确认将草稿另存为新版本。任务面板的状态与保存的纪要快照分开维护。
+5. 双语对照可翻译文字稿和纪要。原文变化后要重新翻译。模型译文中的金额、日期、人名、否定句需核对。缺少模型时的「词表参考」仅替换词表短语。
 
-## 核心特性（v2.3 原生 Windows 11 Fluent 桌面版与全流程闭环）
+## 主要功能
 
-1. **原生 PyQt6 + Windows 11 Fluent Design 单进程桌面端（`MeetingMind.exe`）**：
-   - 彻底告别 Web 壳套页面感，采用 **`PyQt6` + `PyQt6-Fluent-Widgets`** 重构原生 Windows 11 Fluent 桌面界面（深青灰 `#0F766E` 主题色、支持浅色/深色模式实时切换、无边框 Fluent 侧栏导航、`QPainter` 抗锯齿统计图表、高密度表格与分页栏），内嵌 FastAPI + SQLite 本地引擎于单一进程中运行。
-   - 同时保留可选的 `--webview` / `--browser` / `-Dev` Web 启动模式；支持单实例防重复启动、原生 Windows 文件对话框、一键打开本地数据目录、SQLite WAL 热备份（`sqlite3.backup()`）、便携模式（`--portable`）与关闭自动优雅落盘（`PRAGMA wal_checkpoint(TRUNCATE)`）。
-2. **原生 Windows 音频采集、准实时麦克风同传与批量转写校对**：
-   - 内置 Windows 原生 WinMM / QtMultimedia 16kHz 单声道 PCM 采集引擎，支持本地整段录音与**准实时分段收音同传**（`POST /api/meetings/{id}/transcripts/live-chunk`，4 秒 16kHz PCM WAV 分片 + 静音门限跳过 + WebSocket 实时广播，且不覆盖会议主录音）及 WAV/MP3/M4A/OGG/WEBM/FLAC 音频上传（200 MB 流式上传防护）。
-   - 内置 3 份真实中英文口语人声演示 WAV（`demo_meeting_weekly.wav`、`demo_meeting_classroom.wav`、`demo_meeting_medai_en.wav`）；转写面板支持点击时间戳联动回放、右侧句段校对面板、批量替换说话人、合并相邻片段以及 SRT/TXT/JSON 原生导出。
-3. **独立置顶半透明桌面悬浮同传字幕窗（`FloatingCaptionWindow`）与译文校对**：
-   - 原生 Windows 置顶无边框半透明悬浮字幕条，可自由拖拽悬浮于腾讯会议、Zoom、Teams 或 PPT 放映界面上方，支持字号 `A-/A+` 调节、WebSocket 实时同步与一键麦克风实时同传；工作台内置 **中→英 / 英→中** 双语对照校对视图（转写与纪要译文均可在线校对保存）。
-4. **五大知识源混合 RAG 检索、真实 PDF/DOCX 解析与纪要一键归档**：
-   - 统一索引**项目资料、历史纪要、专业术语表、参会人档案、会议模板**（支持真实二进制 `.pdf`、`PyMuPDF`/`pypdf` 与 `.docx`、`python-docx` 文档解析入库，20 MB 安全限流），并支持会议纪要一键归档至知识库「历史纪要」（自动幂等去重索引，知识库页同步展示已发布纪要）。
-   - 纯 Python 中英文混合分词 + 段落 overlap 切片 + **BM25 + TF-IDF 余弦混合排序**（可选接入 Embedding API）；线程安全单调缓存版本 + 正则/Embedding LRU 缓存，编辑术语/模板即时生效且内存有界。
-5. **OpenAI Function-Calling 九大工具纪要 Agent、SSE 实时进度与邮件闭环**：
-   - 注册标准 OpenAI Tool Calling Schema（`GET /api/agent/tools`），编排转写整理（含 `TRANSCRIPT_ORGANIZE_PROMPT`）、术语纠偏（含 `TERMINOLOGY_CORRECTION_PROMPT`）、混合 RAG 检索、模板化纪要生成、待办抽取、双语翻译润色、**安全加固只读 `SELECT` SQL Agent**、**OpenAI Function-Calling 多轮工具调用 + SSE 流式语音问答**（支持麦克风直录语音转写提问 `POST /api/asr/transcribe-snippet`）以及跟进邮件草稿全生命周期（定制补充说明、在线编辑保存、删除、标准 RFC 5322 `.eml` 导出与 `mailto:` 唤起）。
-   - 纪要生成通过 `POST /api/agent/meetings/{id}/generate-minutes/stream` 推送真实 5 阶段 SSE 进度；纪要支持**可视化结构化卡片双向同步编辑**、Markdown 编辑、多版本 Unified Diff 对比回滚以及应用内 HTML 打印报告预览导出。
-6. **8 大模块企业级后台管理、桌面快捷键与全局体验优化**：
-   - SQL 聚合加速的仪表盘与多维度图表分析面板；完整支持**组织层级管理（防多跳循环父子校验）、会议室排期冲突检测（HTTP 409 拦截与强制预约）、参会人档案、会议管理、纪要预览审校发布、待办管理、全局 Agent 运行审计（`agent_runs`）与系统设置（LLM / Embedding / ASR 三类服务独立配置与连通性测试、默认会议语言偏好）**，配合轻量分页与数据初始化工具。
-   - 内置全局 `ErrorBoundary` 崩溃恢复保护、可折叠侧边栏、未保存纪要离开提醒及桌面快捷键（`Ctrl+K` 全局搜索、`Ctrl+N` 新建会议、`Ctrl+1..4` 页面切换、`Esc` 关闭弹窗/抽屉）。
-
-详细需求分析、业务流程图、系统架构、15 张核心表 ER 模型与 API 契约见 [docs/architecture_and_requirements.md](docs/architecture_and_requirements.md)。
-
----
+- PyQt6 和 PyQt6-Fluent-Widgets 提供原生 Windows 桌面界面，FastAPI 和 SQLite 在本机运行。支持浅色和深色、全局搜索（Ctrl+K）、新建会议（Ctrl+N）、四个主页面（Ctrl+1 到 Ctrl+4）和演示讲解（F1）。另有可选 React 网页前端。
+- Windows 麦克风以 16 kHz 单声道 PCM 采集。实时模式按停顿分片，按序提交、跳过静音并经 WebSocket 同步字幕。分片不覆盖主录音。支持 WAV、MP3、M4A、OGG、WEBM 和 FLAC 上传，支持 SRT、TXT 和 JSON 转写导出。
+- 项目资料、历史纪要、专业术语、参会人档案、会议模板统一检索。资料支持 PDF 和 DOCX 抽取，使用 BM25 与 TF-IDF 余弦组合打分，可选外部向量服务。纪要可发布到知识库。
+- Agent 的五步生成过程通过 SSE 推送。后端提供 9 个工具定义与 11 个双语提示词模板。可以查看原句、匹配资料和 SQL 结果，按负责人确认任务，生成、编辑和导出邮件草稿。
+- 后台管理组织、会议室、参会人、会议、纪要和待办，另有 Agent 审计、统计图表和系统设置。
 
 ## 快速开始（Windows 独立桌面版）
 
-### 方式一：直接运行独立桌面程序 `dist\MeetingMind.exe`（推荐）
+### 方式一　自行构建的普通单文件版
 
-构建完成后，直接运行独立单文件程序即可（无需安装 Python 或 Node.js）：
+以下示例适用于自行构建的常规单文件版本。本次课堂演示请使用上面的目录版。
 
 ```powershell
 # 默认原生桌面窗口模式（数据默认存储在 %LOCALAPPDATA%\MeetingMind）
@@ -66,7 +50,7 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 .\dist\MeetingMind.exe --smoke-test --port 0 --smoke-out "$env:TEMP\mm_smoke.json"
 ```
 
-> **Windows 目录安全标签提示**：若项目源码目录位于带有 Windows `Low Mandatory Level` 标签的受限/沙盒父目录下，Windows 内核会阻止直接启动该目录下的 `.exe`（退出码 `0xC0000142`）。将 `dist\MeetingMind.exe` 复制到桌面、`%LOCALAPPDATA%\MeetingMind\` 或任意普通目录（支持中文路径）即可正常双击运行。
+> 如源码目录下的程序无法直接打开，可把完整程序目录复制到普通用户目录后再运行。目录版需要保留整个 `_internal` 文件夹。
 
 ### 方式二：使用 `start.ps1` 一键启动
 
@@ -94,6 +78,9 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 4. 自动执行 `--smoke-test` 验证健康检查、`qt_frontend` 客户端就绪与示例会议数据。
 
 ```powershell
+# 课堂演示目录版，含本地模型、独立工作区和隐藏窗口全流程自检
+.\build_exe.ps1 -Mode onedir -Demo -OfflineASR -OfflineTranslation
+
 # 含语音识别和双向翻译，首次构建需联网准备本地模型
 .\build_exe.ps1 -Mode onedir -OfflineASR -OfflineTranslation
 
@@ -115,6 +102,7 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 
 | 模式 | 数据库与上传目录 | 运行日志 |
 | --- | --- | --- |
+| 课堂演示版或 `--demo` | `%LOCALAPPDATA%\MeetingMindDemo\workspace\data\` 与 `uploads\` | `%LOCALAPPDATA%\MeetingMindDemo\workspace\logs\desktop.log` |
 | 默认桌面 EXE 模式 | `%LOCALAPPDATA%\MeetingMind\data\` 与 `uploads\` | `%LOCALAPPDATA%\MeetingMind\logs\desktop.log` |
 | 便携模式 (`--portable`) | `<程序所在目录>\MeetingMindData\data\` 与 `uploads\` | `<程序所在目录>\MeetingMindData\logs\desktop.log` |
 | 自定义目录 (`--data-dir`) | `<指定目录>\data\` 与 `uploads\` | `<指定目录>\logs\desktop.log` |
@@ -124,7 +112,7 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 
 ## 预置演示数据
 
-只在首次建库时自动载入示例。新建库前设置 `MEETINGMIND_SKIP_SEED=1` 可跳过。后续启动会保留已有库和删除记录。
+只在首次建库时自动载入示例。普通模式在新建库前设置 `MEETINGMIND_SKIP_SEED=1` 可跳过。后续启动会保留已有库和删除记录。
 
 **重置演示数据会清空现有会议、录音关联与设置。** 数据库导出不含录音文件。重置、迁移或升级前请退出程序，另行备份完整数据目录，包括 `data` 与 `uploads`。恢复时请留意旧记录可能引用原绝对路径。
 
@@ -163,14 +151,15 @@ Windows 版将前后端封装在同一个程序中。带模型的版本支持本
 ### 后端全套测试（pytest）
 
 ```powershell
-cd backend
+Set-Location -LiteralPath backend
+python -m pip install -r requirements-dev.txt
 python -m pytest -v
 ```
 
 ### 前端类型检查与生产构建
 
 ```powershell
-cd frontend
+Set-Location -LiteralPath frontend
 npm ci
 npm test
 npm run build

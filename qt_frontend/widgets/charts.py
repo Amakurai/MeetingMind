@@ -141,7 +141,7 @@ class HorizontalBarsWidget(QWidget):
             painter.drawText(
                 QRectF(2, y, max(40, w - 95), 18),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                label[:22],
+                painter.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, max(40, w - 95)),
             )
             painter.setPen(QColor(t["text_secondary"]))
             painter.setFont(QFont("Cascadia Code", 9))

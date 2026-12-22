@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
+    QAbstractItemView,
     QScrollArea,
     QSizePolicy,
     QTableWidgetItem,
@@ -37,7 +37,10 @@ from qfluentwidgets import (
 
 from qt_frontend.api_client import BackendClient, QaStreamWorker
 from qt_frontend.audio_helper import WavMicRecorder
+from qt_frontend.meeting_flow import asr_available, sample_recording
 from qt_frontend.theme import (
+    ACTION_STATUS_LABELS,
+    PRIORITY_LABELS,
     RAG_SOURCE_LABELS,
     apply_surface_qss,
     make_hline,
@@ -46,7 +49,7 @@ from qt_frontend.theme import (
     render_markdown_html,
     ui_font,
 )
-from qt_frontend.ui_utils import WorkerPool, format_error, toast_error, toast_info, toast_success, toast_warning
+from qt_frontend.ui_utils import WorkerPool, confirm_dialog, format_error, toast_error, toast_info, toast_success, toast_warning
 
 
 class _AssistantAnswerCard(CardWidget):
@@ -72,10 +75,9 @@ class _AssistantAnswerCard(CardWidget):
         hdr.addStretch(1)
         root.addLayout(hdr)
 
-        self.traces_row = QHBoxLayout()
-        self.traces_row.setSpacing(6)
-        self.traces_container = QWidget(self)
-        self.traces_container.setLayout(self.traces_row)
+        self.traces_container = CaptionLabel("", self)
+        self.traces_container.setWordWrap(True)
+        self._trace_labels: list[str] = []
         self.traces_container.setVisible(False)
         root.addWidget(self.traces_container)
 
@@ -83,10 +85,20 @@ class _AssistantAnswerCard(CardWidget):
         self.browser = QTextBrowser(self)
         self.browser.setObjectName("MarkdownViewer")
         self.browser.setOpenExternalLinks(True)
-        self.browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.browser.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.browser.setMinimumHeight(46)
         root.addWidget(self.browser)
+
+        tools = QHBoxLayout()
+        self.sql_toggle = TogglePushButton("查看查询结果", self)
+        self.cit_toggle = TogglePushButton("查看参考来源", self)
+        tools.addWidget(self.sql_toggle)
+        tools.addWidget(self.cit_toggle)
+        tools.addStretch(1)
+        root.addLayout(tools)
+        self.sql_toggle.hide()
+        self.cit_toggle.hide()
 
         # Optional SQL panel
         self.sql_panel = QFrame(self)
@@ -99,11 +111,13 @@ class _AssistantAnswerCard(CardWidget):
         self.sql_code.setFont(ui_font(9, mono=True))
         self.sql_code.setWordWrap(True)
         self.sql_table = TableWidget(self.sql_panel)
-        self.sql_table.setMinimumHeight(110)
+        self.sql_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.sql_table.verticalHeader().hide()
+        self.sql_table.setMinimumHeight(150)
         self.sql_table.setMaximumHeight(200)
         sql_lay.addWidget(self.sql_title)
-        sql_lay.addWidget(self.sql_code)
         sql_lay.addWidget(self.sql_table)
+        sql_lay.addWidget(self.sql_code)
         self.sql_panel.setVisible(False)
         root.addWidget(self.sql_panel)
 
@@ -115,6 +129,8 @@ class _AssistantAnswerCard(CardWidget):
         self.cit_layout.setSpacing(4)
         self.cit_panel.setVisible(False)
         root.addWidget(self.cit_panel)
+        self.sql_toggle.toggled.connect(self.sql_panel.setVisible)
+        self.cit_toggle.toggled.connect(self.cit_panel.setVisible)
 
     @property
     def answer_text(self) -> str:
@@ -122,11 +138,13 @@ class _AssistantAnswerCard(CardWidget):
 
     def add_trace(self, trace: dict[str, Any]) -> None:
         self.traces_container.setVisible(True)
-        name = str(trace.get("tool") or trace.get("step") or "工具调用")
-        ms = trace.get("elapsed_ms")
-        txt = f"{name} ({ms}ms)" if ms is not None else name
-        tone = "danger" if trace.get("status") == "error" else "neutral"
-        self.traces_row.addWidget(make_tag(txt, tone))
+        name = str(trace.get("label") or trace.get("tool") or "工具调用")
+        ms = trace.get("duration_ms")
+        txt = f"{name} {ms} ms" if ms is not None else name
+        if trace.get("status") in ("error", "blocked"):
+            txt += "（未完成）"
+        self._trace_labels.append(txt)
+        self.traces_container.setText("   ·   ".join(self._trace_labels))
 
     def append_token(self, token: str) -> None:
         self._raw_markdown += token
@@ -143,14 +161,26 @@ class _AssistantAnswerCard(CardWidget):
         self.sql_code.setText(sql)
         self.sql_table.clear()
         self.sql_table.setColumnCount(len(cols))
-        self.sql_table.setHorizontalHeaderLabels([str(c) for c in cols])
+        labels = {"title": "内容", "assignee_name": "负责人", "due_date": "截止日期", "priority": "优先级",
+                  "status": "状态", "meeting_title": "会议名称", "item_count": "数量", "id": "编号",
+                  "total_tasks": "任务总数", "pending_tasks": "待确认", "completed_tasks": "已完成"}
+        self.sql_table.setHorizontalHeaderLabels([labels.get(c, c) for c in cols])
         self.sql_table.setRowCount(len(rows))
         for r_idx, row in enumerate(rows):
             vals = row if isinstance(row, list) else [row.get(c, "") for c in cols] if isinstance(row, dict) else [row]
             for c_idx, val in enumerate(vals[: len(cols)]):
-                self.sql_table.setItem(r_idx, c_idx, QTableWidgetItem(str(val if val is not None else "")))
-        self.sql_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.sql_panel.setVisible(True)
+                mapping = {"status": ACTION_STATUS_LABELS, "priority": PRIORITY_LABELS}.get(cols[c_idx], {})
+                cell = QTableWidgetItem(str(mapping.get(val, val) if val is not None else "—"))
+                cell.setToolTip(cell.text())
+                self.sql_table.setItem(r_idx, c_idx, cell)
+        self.sql_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        for col, key in enumerate(cols):
+            self.sql_table.setColumnHidden(col, key == "id" and len(cols) > 1)
+            if key in ("title", "meeting_title"):
+                self.sql_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+        self.sql_table.resizeRowsToContents()
+        self.sql_toggle.setText(f"只读 SQL 查询 · {len(rows)} 条")
+        self.sql_toggle.show()
 
     def set_citations(self, citations: list[dict[str, Any]]) -> None:
         if not citations:
@@ -161,12 +191,14 @@ class _AssistantAnswerCard(CardWidget):
             if item.widget():
                 item.widget().deleteLater()
         self.cit_layout.addWidget(StrongBodyLabel(f"参考来源与依据 ({len(citations)})", self.cit_panel))
-        for c in citations[:6]:
+        for c in citations:
             row = QHBoxLayout()
             row.setSpacing(6)
             src_type = RAG_SOURCE_LABELS.get(str(c.get("source_type") or ""), str(c.get("source_type") or "引用"))
             title = str(c.get("title") or c.get("source_title") or "知识片段")
-            excerpt = str(c.get("excerpt") or c.get("content") or "").replace("\n", " ")[:110]
+            if c.get("timestamp"):
+                title = f"{c['timestamp']}  {title}"
+            excerpt = str(c.get("snippet") or c.get("excerpt") or c.get("content") or "").replace("\n", " ")[:110]
             row.addWidget(make_tag(src_type, "accent"))
             lbl = CaptionLabel(f"{title}：{excerpt}", self.cit_panel)
             lbl.setWordWrap(True)
@@ -174,7 +206,8 @@ class _AssistantAnswerCard(CardWidget):
             wrap = QWidget(self.cit_panel)
             wrap.setLayout(row)
             self.cit_layout.addWidget(wrap)
-        self.cit_panel.setVisible(True)
+        self.cit_toggle.setText(f"查看参考来源 · {len(citations)} 条")
+        self.cit_toggle.show()
 
     def mark_done(self, ok: bool = True, note: str = "") -> None:
         if ok:
@@ -189,7 +222,12 @@ class _AssistantAnswerCard(CardWidget):
         doc = self.browser.document()
         doc.setTextWidth(max(360, self.browser.viewport().width() - 8))
         h = int(doc.size().height()) + 28
-        self.browser.setFixedHeight(max(52, min(460, h)))
+        self.browser.setFixedHeight(max(68, min(400, h)))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "browser") and self._raw_markdown:
+            self._fit_browser_height()
 
 
 class VoiceQADialog(QDialog):
@@ -200,10 +238,14 @@ class VoiceQADialog(QDialog):
         client: BackendClient,
         meeting: dict[str, Any],
         parent: QWidget | None = None,
+        *,
+        settings: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(parent)
         self._client = client
         self._meeting = meeting
+        self._settings = settings or {}
+        self._closed = False
         self._workers = WorkerPool()
         self._qa_worker: QaStreamWorker | None = None
         self._current_card: _AssistantAnswerCard | None = None
@@ -214,7 +256,8 @@ class VoiceQADialog(QDialog):
         self._recorder.error_occurred.connect(lambda msg: toast_warning(self, "麦克风不可用", msg))
 
         self.setWindowTitle(f"智能会议问答助手 — {meeting.get('title', '')}")
-        self.resize(860, 680)
+        screen = self.screen().availableGeometry()
+        self.resize(min(860, screen.width() - 24), min(680, screen.height() - 48))
         self.setMinimumSize(700, 520)
         apply_surface_qss(self)
 
@@ -226,8 +269,11 @@ class VoiceQADialog(QDialog):
         hdr = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title_box.addWidget(SubtitleLabel("智能会议问答与 SQL 数据分析助手", self))
-        sub = CaptionLabel(f"当前会议：{meeting.get('title', '')} · 支持 RAG 知识检索、多轮上下文与只读 SQL 查询", self)
+        title_box.addWidget(SubtitleLabel("会议问答", self))
+        title = str(meeting.get("title") or "")
+        sub = CaptionLabel("", self)
+        sub.setText(sub.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 410))
+        sub.setToolTip(title)
         title_box.addWidget(sub)
         hdr.addLayout(title_box, 1)
 
@@ -246,8 +292,10 @@ class VoiceQADialog(QDialog):
         self.chips_flow.setContentsMargins(0, 0, 0, 0)
         self.chips_flow.setHorizontalSpacing(8)
         self.chips_flow.setVerticalSpacing(6)
-        self._add_chip("总结本场会议核心决议与风险")
-        self._add_chip("列出当前所有未完成待办事项")
+        self._add_chip("本场有哪些决议和风险？")
+        self._add_chip("列出本场未完成待办事项")
+        self._add_chip("总结本场会议的核心内容")
+        self._add_chip("统计全部会议的待办状态分布")
         root.addWidget(self.chips_widget)
         root.addWidget(make_hline())
 
@@ -265,9 +313,9 @@ class VoiceQADialog(QDialog):
         eh_lay = QVBoxLayout(self.empty_hint)
         eh_lay.setContentsMargins(16, 14, 16, 14)
         eh_lay.setSpacing(4)
-        eh_lay.addWidget(StrongBodyLabel("随时向当前会议与全库数据提问", self.empty_hint))
+        eh_lay.addWidget(StrongBodyLabel("选择上面的问题，或直接提问", self.empty_hint))
         eh_sub = CaptionLabel(
-            "点击上方快捷问题、直接输入文字，或点击左下角“语音提问”说出问题；系统将自动融合本场转写、知识库 RAG 与只读 SQL 分析引擎流式作答。",
+            "想查这场会议的待办，请在问题里加上“本场”。点击“语音提问”开始录音，再点一次结束并提问。",
             self.empty_hint,
         )
         eh_sub.setWordWrap(True)
@@ -283,6 +331,11 @@ class VoiceQADialog(QDialog):
         self.mic_btn = TogglePushButton(FIF.MICROPHONE, "语音提问", self)
         self.mic_btn.setToolTip("按一次开始说话，再按一次自动转写并提问")
         self.mic_btn.clicked.connect(self._toggle_voice_ask)
+        self.sample_btn = PushButton(FIF.PLAY, "示例语音提问", self)
+        self.sample_btn.setToolTip("识别合成语音问题并查询本场待办，不使用麦克风")
+        self._question_audio = sample_recording().with_name("demo_question.wav")
+        self.sample_btn.setVisible(self._question_audio.is_file() and asr_available(self._settings))
+        self.sample_btn.clicked.connect(self._ask_sample)
 
         self.input_edit = LineEdit(self)
         self.input_edit.setPlaceholderText("输入关于本场会议、知识库或全局数据统计的问题（Enter 发送）…")
@@ -296,12 +349,11 @@ class VoiceQADialog(QDialog):
         self.stop_btn.clicked.connect(self._cancel_stream)
 
         footer.addWidget(self.mic_btn)
+        footer.addWidget(self.sample_btn)
         footer.addWidget(self.input_edit, 1)
         footer.addWidget(self.send_btn)
         footer.addWidget(self.stop_btn)
         root.addLayout(footer)
-
-        self._load_sql_examples()
 
     def _add_chip(self, text: str) -> None:
         label = text[:18] + ("…" if len(text) > 18 else "")
@@ -311,21 +363,10 @@ class VoiceQADialog(QDialog):
         btn.clicked.connect(lambda _=False, q=text: self.ask_question(q))
         self.chips_flow.addWidget(btn)
 
-    def _load_sql_examples(self) -> None:
-        def _on_ok(examples: list[dict[str, Any]]) -> None:
-            for ex in examples[:3]:
-                q = str(ex.get("question") or ex.get("title") or "").strip()
-                if q:
-                    self._add_chip(q)
-            self.chips_widget.updateGeometry()
-
-        self._workers.run(self._client.get_sql_examples, on_ok=_on_ok)
-
-    def _scroll_to_bottom(self) -> None:
-        QTimer.singleShot(
-            20,
-            lambda: self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().maximum()),
-        )
+    def _show_answer(self) -> None:
+        if self._current_card:
+            top = self._current_card.y()
+            self.scroll.verticalScrollBar().setValue(max(0, top - 70))
 
     def _send_current_question(self) -> None:
         q = self.input_edit.text().strip()
@@ -345,8 +386,9 @@ class VoiceQADialog(QDialog):
         # User bubble card
         t = palette_tokens()
         user_card = QFrame(self.chat_container)
+        user_card.setObjectName("QuestionBubble")
         user_card.setStyleSheet(
-            f"background-color: {t['accent_bg']}; border: 1px solid {t['accent_border']}; border-radius: 8px;"
+            f"#QuestionBubble {{background-color: {t['accent_bg']}; border: 1px solid {t['accent_border']}; border-radius: 8px;}}"
         )
         u_lay = QVBoxLayout(user_card)
         u_lay.setContentsMargins(12, 8, 12, 8)
@@ -363,21 +405,34 @@ class VoiceQADialog(QDialog):
         card = _AssistantAnswerCard(self.chat_container)
         self._current_card = card
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
-        self._scroll_to_bottom()
+        def reveal_panel(toggle, opened):
+            def reveal():
+                if toggle.isVisible() and toggle.isChecked():
+                    top = toggle.mapTo(self.chat_container, toggle.rect().topLeft()).y()
+                    self.scroll.verticalScrollBar().setValue(max(0, top - 10))
+            if opened:
+                QTimer.singleShot(50, reveal)
+        for toggle in (card.sql_toggle, card.cit_toggle):
+            toggle.toggled.connect(lambda opened, target=toggle: reveal_panel(target, opened))
+        QTimer.singleShot(30, self._show_answer)
 
         self._set_streaming(True)
         mid = int(self._meeting["id"])
         worker = QaStreamWorker(self._client.api_base, mid, question, list(self._history[-8:]))
         self._qa_worker = worker
         worker.trace_received.connect(card.add_trace)
-        worker.token_received.connect(lambda tok: (card.append_token(tok), self._scroll_to_bottom()))
-        worker.sql_received.connect(lambda res: (card.set_sql_result(res), self._scroll_to_bottom()))
-        worker.citations_received.connect(lambda cits: (card.set_citations(cits), self._scroll_to_bottom()))
+        worker.token_received.connect(card.append_token)
+        worker.sql_received.connect(card.set_sql_result)
+        worker.citations_received.connect(card.set_citations)
         worker.completed.connect(lambda data: self._on_stream_done(question, card, data))
         worker.failed.connect(lambda err: self._on_stream_failed(card, err))
         worker.start()
 
     def _set_streaming(self, active: bool) -> None:
+        self.mic_btn.setEnabled(not active)
+        self.sample_btn.setEnabled(not active)
+        self.clear_btn.setEnabled(not active)
+        self.chips_widget.setEnabled(not active)
         self.send_btn.setEnabled(not active)
         self.input_edit.setEnabled(not active)
         self.stop_btn.setVisible(active)
@@ -393,44 +448,73 @@ class VoiceQADialog(QDialog):
             self._history.append({"role": "user", "content": question})
             self._history.append({"role": "assistant", "content": card.answer_text.strip()})
         self._set_streaming(False)
-        self._scroll_to_bottom()
+        QTimer.singleShot(30, self._show_answer)
 
     def _on_stream_failed(self, card: _AssistantAnswerCard, err: str) -> None:
         card.mark_done(ok=False, note=f"问答失败：{err}")
         toast_error(self, "问答请求失败", err)
         self._set_streaming(False)
 
+    def _confirm_voice(self) -> bool:
+        target = str(self._settings.get("asr_target") or "")
+        if target.startswith("openai_whisper|"):
+            return confirm_dialog(self, "使用云端识别？", f"提问录音将发送到 {target.partition('|')[2]} 识别。", yes_text="继续")
+        if self._settings and not asr_available(self._settings):
+            toast_warning(self, "语音未配置，请用文字提问")
+            return False
+        return True
+
+    def _ask_sample(self) -> None:
+        if self._confirm_voice():
+            try:
+                self._recognize_question(self._question_audio.read_bytes(), "zh")
+            except OSError as exc:
+                toast_warning(self, "无法读取示例语音", str(exc))
+
+    def _recognize_question(self, wav: bytes, language: str) -> None:
+        self._set_streaming(True)
+        self.stop_btn.hide()
+        self.mic_btn.setText("识别中…")
+        self.input_edit.setPlaceholderText("正在识别语音，再根据识别结果回答…")
+
+        def done(res):
+            if self._closed:
+                return
+            self._set_streaming(False)
+            question = str(res.get("text") or "").strip()
+            if question:
+                self.ask_question(question)
+            else:
+                toast_warning(self, "未识别到内容", str(res.get("message") or "请检查语音设置或重试。"))
+
+        def failed(error):
+            self._set_streaming(False)
+            if not self._closed:
+                toast_error(self, "语音转写失败", format_error(error))
+
+        def finish():
+            self.mic_btn.setText("语音提问")
+            self.input_edit.setPlaceholderText("输入问题，按回车发送")
+
+        self._workers.run(self._client.transcribe_audio_snippet, wav, language,
+                          on_ok=done, on_err=failed, on_finally=finish)
+
     def _toggle_voice_ask(self) -> None:
         if self._recorder.is_recording:
             wav = self._recorder.stop_full_recording()
             self.mic_btn.setChecked(False)
             self.mic_btn.setText("语音提问")
+            self._set_streaming(False)
             if not wav:
                 toast_warning(self, "未采集到语音", "录音时长过短，请重试。")
                 return
-            self.mic_btn.setEnabled(False)
-            self.mic_btn.setText("识别中…")
-            lang = str(self._meeting.get("language") or "zh")
-
-            def _ok(res: dict[str, Any]) -> None:
-                text = str(res.get("text") or "").strip()
-                if text:
-                    self.input_edit.setText(text)
-                    self._send_current_question()
-                else:
-                    toast_warning(self, "未识别到内容", str(res.get("message") or "请检查 ASR 配置或重试。"))
-
-            def _err(exc: Any) -> None:
-                toast_error(self, "语音转写失败", format_error(exc))
-
-            def _fin() -> None:
-                self.mic_btn.setEnabled(True)
-                self.mic_btn.setText("语音提问")
-
-            self._workers.run(self._client.transcribe_audio_snippet, wav, lang, on_ok=_ok, on_err=_err, on_finally=_fin)
+            self._recognize_question(wav, str(self._meeting.get("language") or "zh"))
             return
 
-        if self._recorder.start_full_recording():
+        if self._confirm_voice() and self._recorder.start_full_recording():
+            self._set_streaming(True)
+            self.stop_btn.hide()
+            self.mic_btn.setEnabled(True)
             self.mic_btn.setChecked(True)
             self.mic_btn.setText("停止 0s")
         else:
@@ -442,6 +526,7 @@ class VoiceQADialog(QDialog):
 
     def _clear_chat(self) -> None:
         self._cancel_stream()
+        self._current_card = None
         self._history.clear()
         for idx in range(self.chat_layout.count() - 2, -1, -1):
             item = self.chat_layout.itemAt(idx)
@@ -467,6 +552,7 @@ class VoiceQADialog(QDialog):
         toast_success(self, "导出成功", f"已保存至 {Path(path).name}")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._closed = True
         self._recorder.stop_full_recording()
         if self._qa_worker and self._qa_worker.isRunning():
             self._qa_worker.cancel()

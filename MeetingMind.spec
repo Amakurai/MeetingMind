@@ -27,6 +27,8 @@ if BUILD_MODE not in {"onefile", "onedir", "both"}:
 
 # Data files bundled into sys._MEIPASS
 datas = []
+if os.environ.get("MEETINGMIND_BUILD_DEMO") == "1":
+    datas.append((str(PROJECT_ROOT / "docs" / "MeetingMind-Demo.txt"), "."))
 if (FRONTEND_DIST_DIR / "index.html").is_file():
     datas.append((str(FRONTEND_DIST_DIR), "frontend_dist"))
 
@@ -201,7 +203,6 @@ excludes = [
     "PyQt6.QtPositioning",
     "PyQt6.QtSensors",
     "PyQt6.QtSerialPort",
-    "PyQt6.QtMultimedia",
     "PyQt6.QtMultimediaWidgets",
     "PyQt6.QtSql",
     "PyQt6.QtDesigner",

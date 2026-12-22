@@ -168,27 +168,29 @@ class _WinMMRecorderThread(threading.Thread):
             return
 
         self.started_ok.set()
+        head = 0
         try:
             while not self._stop_event.is_set():
-                any_ready = False
-                for i in range(num_bufs):
-                    if hdrs[i].dwFlags & _WHDR_DONE:
-                        any_ready = True
-                        nbytes = int(hdrs[i].dwBytesRecorded)
-                        if nbytes > 0:
-                            self._on_pcm(raw_bufs[i].raw[:nbytes])
-                        hdrs[i].dwBytesRecorded = 0
-                        hdrs[i].dwFlags &= ~_WHDR_DONE
-                        winmm.waveInAddBuffer(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(_WAVEHDR))
-                if not any_ready:
+                # WinMM fills this ring in submission order. Iterating from zero
+                # after each wrap could swap adjacent frames if multiple are ready.
+                if not hdrs[head].dwFlags & _WHDR_DONE:
                     time.sleep(0.03)
+                    continue
+                nbytes = int(hdrs[head].dwBytesRecorded)
+                if nbytes > 0:
+                    self._on_pcm(raw_bufs[head].raw[:nbytes])
+                hdrs[head].dwBytesRecorded = 0
+                hdrs[head].dwFlags &= ~_WHDR_DONE
+                winmm.waveInAddBuffer(hwi, ctypes.byref(hdrs[head]), ctypes.sizeof(_WAVEHDR))
+                head = (head + 1) % num_bufs
         except Exception as exc:
             self._on_error(str(exc))
         finally:
             try:
                 winmm.waveInStop(hwi)
                 winmm.waveInReset(hwi)
-                for i in range(num_bufs):
+                for offset in range(num_bufs):
+                    i = (head + offset) % num_bufs
                     nbytes = int(hdrs[i].dwBytesRecorded)
                     if nbytes > 0:
                         self._on_pcm(raw_bufs[i].raw[:nbytes])
@@ -199,7 +201,7 @@ class _WinMMRecorderThread(threading.Thread):
 
 
 class WavMicRecorder(QObject):
-    """Native Windows 16kHz mono PCM recorder supporting full recording & 4s live chunk streaming."""
+    """Native Windows 16kHz mono PCM recorder supporting full recording and pause-aware live chunks."""
 
     chunk_ready = pyqtSignal(bytes, float)  # (wav_bytes, offset_sec)
     elapsed_changed = pyqtSignal(int)
@@ -216,7 +218,8 @@ class WavMicRecorder(QObject):
         self._ticks = 0
 
         self._chunk_timer = QTimer(self)
-        self._chunk_timer.timeout.connect(self._flush_chunk)
+        self._chunk_timer.timeout.connect(self._poll_live_audio)
+        self._target_sec = 4.0
 
         self._sec_timer = QTimer(self)
         self._sec_timer.setInterval(1000)
@@ -256,7 +259,10 @@ class WavMicRecorder(QObject):
 
         t = _WinMMRecorderThread(self._append_pcm, lambda msg: self.error_occurred.emit(msg))
         t.start()
-        t.started_ok.wait(timeout=2.5)
+        if not t.started_ok.wait(timeout=2.5):
+            t.stop()
+            self.error_occurred.emit("麦克风没有响应，请检查输入设备。")
+            return False
         if t.start_failed_msg:
             self.error_occurred.emit(t.start_failed_msg)
             return False
@@ -264,7 +270,8 @@ class WavMicRecorder(QObject):
         self._thread = t
         self._sec_timer.start()
         if chunk_mode:
-            self._chunk_timer.start(max(1500, int(chunk_sec * 1000)))
+            self._target_sec = max(1.5, chunk_sec)
+            self._chunk_timer.start(150)
         return True
 
     def start_full_recording(self) -> bool:
@@ -282,6 +289,19 @@ class WavMicRecorder(QObject):
             raw = bytes(self._buffer)
             self._buffer.clear()
         return raw
+
+    def _poll_live_audio(self) -> None:
+        # Wait for a pause around the target length so words at a timer
+        # boundary stay together. Cap latency when the speaker never pauses.
+        bytes_per_second = TARGET_SAMPLE_RATE * 2
+        with self._lock:
+            duration = len(self._buffer) / bytes_per_second
+            if duration < self._target_sec * 0.55:
+                return
+            quiet_seconds = 0.55 if duration < self._target_sec else 0.32
+            tail = bytes(self._buffer[-int(quiet_seconds * bytes_per_second):])
+        if duration >= self._target_sec * 1.45 or compute_pcm16_rms(tail) < self._rms_threshold:
+            self._flush_chunk()
 
     def _flush_chunk(self) -> None:
         pcm = self._drain_pcm16k()
@@ -346,6 +366,7 @@ class _MciAudioBackend(QObject):
         super().__init__(parent)
         _MciAudioBackend._counter += 1
         self._alias = f"mm_audio_{os.getpid()}_{_MciAudioBackend._counter}"
+        self._generation = 0
         self._temp_file: Path | None = None
         self._is_open = False
         self._is_playing = False
@@ -362,6 +383,7 @@ class _MciAudioBackend(QObject):
         self.stop_and_close()
         if not url:
             return
+        generation = self._generation
 
         def _download() -> None:
             try:
@@ -373,13 +395,20 @@ class _MciAudioBackend(QObject):
                     fd, tmp_name = tempfile.mkstemp(prefix="mm_play_", suffix=ext)
                     os.close(fd)
                     Path(tmp_name).write_bytes(resp.content)
-                self._file_ready.emit(tmp_name, 0)
+                if generation != self._generation:
+                    Path(tmp_name).unlink(missing_ok=True)
+                    return
+                self._file_ready.emit(tmp_name, generation)
             except Exception as exc:
-                self.load_failed.emit(str(exc))
+                if generation == self._generation:
+                    self.load_failed.emit(str(exc))
 
         threading.Thread(target=_download, daemon=True).start()
 
-    def _open_local_file(self, path_str: str, _unused: int) -> None:
+    def _open_local_file(self, path_str: str, generation: int) -> None:
+        if generation != self._generation:
+            Path(path_str).unlink(missing_ok=True)
+            return
         self._close_mci()
         self._cleanup_temp()
         self._temp_file = Path(path_str)
@@ -480,6 +509,7 @@ class _MciAudioBackend(QObject):
             self._temp_file = None
 
     def stop_and_close(self) -> None:
+        self._generation += 1
         self._pending_seek_ms = None
         self._close_mci()
         self._cleanup_temp()
@@ -562,6 +592,11 @@ class AudioPlayerBar(CardWidget):
     def load_audio(self, url: str | None, duration_sec: float | None = None, label: str = "") -> None:
         self.stop()
         self._pending_seek_ms = None
+        self._position_ms = 0
+        self._duration_ms = 0
+        self.slider.setValue(0)
+        if self._qt_player is not None:
+            self._qt_player.setSource(QUrl())
         if not url:
             self._audio_url = ""
             self._duration_ms = 0
@@ -598,7 +633,7 @@ class AudioPlayerBar(CardWidget):
         if self._duration_ms > 0:
             ms = min(ms, max(0, self._duration_ms - 100))
         if self._qt_player is not None:
-            self._pending_seek_ms = ms
+            self._pending_seek_ms = None if self._qt_player.isSeekable() else ms
             self._qt_player.setPosition(ms)
             self._qt_player.play()
         elif self._mci_player is not None:

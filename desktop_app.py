@@ -614,7 +614,7 @@ def _check_offline_workflow(client: Any, base: str, audio: Path, language: str) 
 def _run_smoke_test(
     port: int, smoke_out: str | None, logger: logging.Logger,
     audio: Path | None = None, language: str = "zh",
-    *, expect_web_spa: bool = False,
+    *, expect_web_spa: bool = False, check_demo: bool = False,
 ) -> int:
     import httpx
 
@@ -697,6 +697,9 @@ def _run_smoke_test(
             assert r_missing_api.status_code == 404 and summary["checks"]["api_404"]["is_json"]
             if audio is not None:
                 summary["checks"]["offline"] = _check_offline_workflow(client, base, audio, language)
+            if check_demo:
+                from qt_frontend.demo_check import check_demo as run_demo_check
+                summary["checks"]["demo"] = run_demo_check(base)
 
         summary["ok"] = True
         exit_code = 0
@@ -869,6 +872,10 @@ def _run_pywebview_mode(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MeetingMind 独立桌面应用启动器")
     parser.add_argument(
+        "--demo", action="store_true",
+        help="演示模式使用单独的数据目录和本地默认配置，首次启动载入示例会议",
+    )
+    parser.add_argument(
         "--portable",
         action="store_true",
         help="便携模式：将数据目录存放在程序同级 MeetingMindData 目录下",
@@ -912,10 +919,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="启用调试日志与 WebView 开发者工具",
     )
     parser.add_argument("--smoke-audio", type=Path, help="在全新的自检目录中验证本地语音识别和纪要生成")
+    parser.add_argument("--smoke-demo", action="store_true", help="在空目录中验证隐藏的原生窗口、示例录音和语音问答")
     parser.add_argument("--smoke-language", default="zh", help="自检音频语种，默认 zh")
     args = parser.parse_args(argv)
     if args.smoke_audio is not None and not (args.smoke_test and args.data_dir):
         parser.error("--smoke-audio requires --smoke-test and --data-dir")
+    if args.smoke_demo:
+        if not (args.smoke_test and args.data_dir):
+            parser.error("--smoke-demo requires --smoke-test and --data-dir")
+        target = Path(args.data_dir).expanduser()
+        if target.exists() and (not target.is_dir() or any(target.iterdir())):
+            parser.error("--smoke-demo requires a new or empty directory")
+        args.demo = True
     return args
 
 
@@ -959,6 +974,24 @@ def main(argv: list[str] | None = None) -> int:
             backend_dir = get_project_root() / "backend"
             if str(backend_dir) not in sys.path:
                 sys.path.insert(0, str(backend_dir))
+
+        demo = args.demo or (is_frozen() and (get_bundle_dir() / "MeetingMind-Demo.txt").is_file())
+        if demo:
+            # An unpacked demonstration must never connect to the user's normal
+            # database or inherit a cloud provider from the launching terminal.
+            os.environ["MEETINGMIND_DEMO"] = "1"
+            for name in ("DATABASE_URL", "LLM_API_KEY", "OPENAI_API_KEY", "ASR_API_KEY", "EMBEDDING_API_KEY",
+                         "MEETINGMIND_SKIP_SEED", "ASR_MODEL", "ASR_BASE_URL", "LLM_BASE_URL",
+                         "OPENAI_BASE_URL", "EMBEDDING_BASE_URL"):
+                os.environ.pop(name, None)
+            os.environ["ASR_MODE"] = "local"
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            if is_frozen():
+                os.environ.pop("MEETINGMIND_OFFLINE_MODEL_DIR", None)
+                os.environ.pop("MEETINGMIND_TRANSLATION_DIR", None)
+            if not args.data_dir and not args.portable:
+                local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+                args.data_dir = str(local / "MeetingMindDemo" / "workspace")
 
         if args.smoke_audio is not None:
             if not args.smoke_audio.is_file():
@@ -1052,6 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.smoke_audio,
                 args.smoke_language,
                 expect_web_spa=has_web_dist,
+                check_demo=args.smoke_demo,
             )
 
         # 6. Launch desktop UI (primary: Native PyQt6 Fluent UI; optional --webview / --browser)

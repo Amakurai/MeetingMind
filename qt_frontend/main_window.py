@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -18,8 +19,9 @@ from qfluentwidgets import (
 
 from qt_frontend.api_client import BackendClient
 from qt_frontend.dialogs.command_palette import CommandPaletteDialog
+from qt_frontend.dialogs.demo_guide import DemoGuide
 from qt_frontend.theme import apply_stacked_surface, apply_surface_qss, init_fluent_theme
-from qt_frontend.ui_utils import confirm_dialog, toast_info
+from qt_frontend.ui_utils import confirm_dialog, toast_info, toast_warning
 from qt_frontend.views.admin_view import AdminInterface
 from qt_frontend.views.knowledge_view import KnowledgeInterface
 from qt_frontend.views.meetings_view import MeetingsInterface
@@ -52,12 +54,14 @@ class MeetingMindMainWindow(FluentWindow):
         self._backend_url = backend_url.rstrip("/")
         self.client = BackendClient(self._backend_url)
 
-        self.setWindowTitle("MeetingMind — 智能会议纪要与同传工作台")
+        suffix = "（独立演示区）" if os.environ.get("MEETINGMIND_DEMO") == "1" else ""
+        self.setWindowTitle("MeetingMind — 智能会议纪要与同传工作台" + suffix)
         icon = _resolve_app_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)
-        self.resize(1380, 860)
-        self.setMinimumSize(1120, 720)
+        screen = self.screen().availableGeometry()
+        self.setMinimumSize(960, 560)
+        self.resize(min(1380, screen.width()), min(860, screen.height()))
 
         # Disable translucent DWM Mica (avoids Win11 24H2 dark-backdrop bleed-through on Light theme)
         # and use crisp, opaque Windows 11 Light/Dark surfaces.
@@ -69,7 +73,7 @@ class MeetingMindMainWindow(FluentWindow):
 
         # Keep left Fluent Navigation expanded by default with crisp readable labels
         self.navigationInterface.setExpandWidth(206)
-        self.navigationInterface.setMinimumExpandWidth(960)
+        self.navigationInterface.setMinimumExpandWidth(1170)
         self.navigationInterface.setCollapsible(True)
         # Hide unused router return button in top-left chrome
         if hasattr(self.navigationInterface, "panel") and hasattr(self.navigationInterface.panel, "returnButton"):
@@ -90,6 +94,14 @@ class MeetingMindMainWindow(FluentWindow):
         # Bottom utility items (Command Palette + Theme Toggle)
         self.navigationInterface.addSeparator(NavigationItemPosition.BOTTOM)
         self.navigationInterface.addItem(
+            routeKey="demoGuide",
+            icon=FIF.HELP,
+            text="演示讲解 (F1)",
+            onClick=self.open_demo_guide,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
+        self.navigationInterface.addItem(
             routeKey="globalSearch",
             icon=FIF.SEARCH,
             text="快捷搜索 (Ctrl+K)",
@@ -108,6 +120,9 @@ class MeetingMindMainWindow(FluentWindow):
 
         # Wire cross-view signals
         self.meetings_view.meeting_selected.connect(self.open_meeting)
+        self.meetings_view.sample_requested.connect(self._open_sample)
+        self.workbench_view.new_requested.connect(self._shortcut_new_meeting)
+        self.workbench_view.sample_started.connect(lambda: self.switchTo(self.workbench_view))
         self.workbench_view.back_requested.connect(self._go_to_meetings)
         self.knowledge_view.open_meeting_requested.connect(self.open_meeting)
         self.admin_view.open_meeting_requested.connect(self.open_meeting)
@@ -117,6 +132,7 @@ class MeetingMindMainWindow(FluentWindow):
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
         # Global keyboard shortcuts
+        QShortcut(QKeySequence("F1"), self, activated=self.open_demo_guide)
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self.open_command_palette)
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self._shortcut_new_meeting)
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switchTo(self.meetings_view))
@@ -125,7 +141,8 @@ class MeetingMindMainWindow(FluentWindow):
         QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.switchTo(self.admin_view))
 
         self._apply_all_surfaces()
-        self.navigationInterface.expand(useAni=False)
+        if self.width() >= 1170:
+            self.navigationInterface.expand(useAni=False)
         self.switchTo(self.meetings_view)
         if auto_load:
             self.meetings_view.refresh_data()
@@ -159,7 +176,6 @@ class MeetingMindMainWindow(FluentWindow):
 
     def _go_to_meetings(self) -> None:
         self.switchTo(self.meetings_view)
-        self.meetings_view.refresh_data()
 
     def _on_demo_reset(self) -> None:
         self.meetings_view.refresh_data()
@@ -168,9 +184,21 @@ class MeetingMindMainWindow(FluentWindow):
             self.workbench_view._clear_editor_transient_state()
             self.workbench_view.load_meeting(self.workbench_view._meeting_id)
 
-    def open_meeting(self, meeting_id: int) -> None:
+    def _open_sample(self, kind: str) -> None:
+        if not self.workbench_view.can_change_meeting():
+            return
+        self.workbench_view.start_sample(kind, self.meetings_view._settings)
+
+    def open_meeting(self, meeting_id: int) -> bool:
+        wb = self.workbench_view
+        if wb._meeting_id == int(meeting_id) and (wb.busy or wb.has_unsaved_or_recording):
+            self.switchTo(wb)
+            return True
+        if not wb.can_change_meeting():
+            return False
         self.switchTo(self.workbench_view)
-        self.workbench_view.load_meeting(int(meeting_id))
+        wb.load_meeting(int(meeting_id))
+        return True
 
     def _shortcut_new_meeting(self) -> None:
         self.switchTo(self.meetings_view)
@@ -181,6 +209,34 @@ class MeetingMindMainWindow(FluentWindow):
         self._apply_all_surfaces()
         mode = "深色模式" if isDarkTheme() else "浅色模式"
         toast_info(self, f"已切换为 Windows 11 {mode}")
+
+    def _guide_step(self) -> int:
+        page = self.stackedWidget.currentWidget()
+        if page is self.knowledge_view:
+            return 8
+        if page is self.admin_view:
+            return 9
+        wb = self.workbench_view
+        if page is not wb or not wb._meeting:
+            return 0
+        if wb._recording() or not wb._segments:
+            return 7
+        if wb.stack.currentIndex() == 2:
+            if wb._minutes_dirty or wb.min_stack.currentIndex() == 1:
+                return 3
+            if int((wb._minutes or {}).get("current_version", 0)) >= 2:
+                return 4
+            return 2 if wb._minutes else 1
+        if wb.stack.currentIndex() == 3:
+            return 6 if wb._next_action == "email" else 5
+        if wb.stack.currentIndex() == 1:
+            return 4
+        return 1
+
+    def open_demo_guide(self) -> None:
+        guide = DemoGuide(self._guide_step(), self)
+        guide.exec()
+        guide.deleteLater()
 
     def open_command_palette(self) -> None:
         dlg = CommandPaletteDialog(self.client, self)
@@ -213,20 +269,23 @@ class MeetingMindMainWindow(FluentWindow):
             self.knowledge_view.switch_to_tab("glossary")
         elif kind == "action_item":
             if entry.get("meeting_id"):
-                self.open_meeting(int(entry["meeting_id"]))
-                self.workbench_view.tabs.setCurrentItem("actions")
-                self.workbench_view.stack.setCurrentIndex(3)
+                if self.open_meeting(int(entry["meeting_id"])):
+                    self.workbench_view.go_to("actions")
             else:
                 self.switchTo(self.admin_view)
                 self.admin_view.pivot.setCurrentItem("actions")
                 self.admin_view.stack.setCurrentIndex(5)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self.workbench_view.busy:
+            toast_warning(self, "正在处理会议，请完成后再关闭")
+            event.ignore()
+            return
         if self.workbench_view.has_unsaved_or_recording:
             if not confirm_dialog(
                 self,
                 "退出 MeetingMind",
-                "当前存在未保存的纪要修改或正在进行的麦克风录音，确定要关闭应用吗？",
+                "当前有未保存的内容或正在进行的录音。退出会放弃未保存的内容，确定继续吗？",
                 yes_text="仍要退出",
             ):
                 event.ignore()

@@ -692,6 +692,11 @@ _NOT_ACTION = re.compile(
 )
 
 
+_STATUS_ZH = {"pending_confirm": "待确认", "confirmed": "已确认", "in_progress": "进行中",
+              "completed": "已完成", "cancelled": "已取消"}
+_PRIORITY_ZH = {"urgent": "紧急", "high": "高", "medium": "中", "low": "低"}
+
+
 def _is_decision(clause: str) -> bool:
     return bool(_DECISION.search(clause) and not _TENTATIVE.search(clause))
 
@@ -1629,25 +1634,37 @@ class LLMService:
         q_lower = question.lower()
         parts: list[str] = []
 
-        # 1. If SQL query executed, lead with concrete structured data
+        # A task list is easier to read as one assignment per line. The client
+        # can still show the full query and all returned rows on request.
         if sql_result and sql_result.get("rows") is not None:
-            parts.append(f"**数据统计结论（SQL 只读查询）**\n{sql_result.get('summary', '')}")
             rows = sql_result.get("rows") or []
             cols = sql_result.get("columns") or []
-            if rows and cols:
-                preview_lines = []
+            if {"title", "assignee_name", "due_date", "status"}.issubset(cols):
+                scope = "本场会议" if "本场会议" in sql_result.get("summary", "") else "查询结果"
+                parts.append(f"**{scope} · 找到 {len(rows)} 项符合条件的待办**")
+                assignments = []
                 for row in rows[:8]:
-                    if isinstance(row, dict):
-                        kv = "，".join(f"{c}: {row.get(c, '—')}" for c in cols[:5])
-                        preview_lines.append(f"- {kv}")
-                if preview_lines:
-                    parts.append("\n".join(preview_lines))
+                    item = row if isinstance(row, dict) else dict(zip(cols, row))
+                    who = item.get("assignee_name") or "未指派"
+                    status = _STATUS_ZH.get(item.get("status"), item.get("status") or "未知")
+                    meeting = f"　《{item['meeting_title']}》" if scope == "查询结果" and item.get("meeting_title") else ""
+                    assignments.append(f"- **{who}**　{item.get('title')}　"
+                                       f"截止 {item.get('due_date') or '待定'} · {status}{meeting}")
+                if assignments:
+                    parts.append("\n".join(assignments))
+                if len(rows) > 8:
+                    parts.append("更多记录可展开查询结果查看。")
+            else:
+                parts.append(f"**只读 SQL 查询**\n{sql_result.get('summary', '')}")
+                if rows and cols:
+                    parts.append("\n".join("- " + "，".join(f"{c} {row.get(c, '—')}" for c in cols[:5])
+                                           for row in rows[:8] if isinstance(row, dict)))
 
         # 2. Decisions / Risks / Summary targeted queries
         wants_decisions = any(k in q_lower for k in ("决议", "结论", "拍板", "共识", "决定", "decision"))
         wants_risks = any(k in q_lower for k in ("风险", "阻塞", "隐患", "痛点", "担心", "risk", "blocker"))
         wants_summary = any(k in q_lower for k in ("总结", "摘要", "概述", "讲了什么", "核心内容", "summary"))
-        wants_actions = any(k in q_lower for k in ("待办", "行动项", "任务", "负责", "截止", "action", "todo"))
+        wants_actions = any(k in q_lower for k in ("待办", "代办", "行动项", "任务", "负责", "截止", "action", "todo"))
 
         if minutes_data:
             if wants_summary and minutes_data.get("summary"):
@@ -1665,25 +1682,27 @@ class LLMService:
 
         if wants_actions and action_items and not sql_result:
             act_lines = [
-                f"- **{a.get('title')}**（负责人：{a.get('assignee_name') or '待分配'}，截止：{a.get('due_date') or '待定'}，状态：{a.get('status')}，优先级：{a.get('priority')}）"
+                f"- **{a.get('title')}**（负责人：{a.get('assignee_name') or '待分配'}，截止：{a.get('due_date') or '待定'}，状态：{_STATUS_ZH.get(a.get('status'), '未知')}，优先级：{_PRIORITY_ZH.get(a.get('priority'), '未知')}）"
                 for a in action_items[:8]
             ]
             parts.append(f"**本次会议待办事项（共 {len(action_items)} 条）**\n" + "\n".join(act_lines))
 
-        # 3. Grounded transcript citations
-        if transcript_hits:
+        # Task status comes from the tracker. Old spoken instructions can be
+        # stale or cancelled and must not contradict a filtered result.
+        if transcript_hits and not sql_result:
             t_lines = []
             for hit in transcript_hits[:4]:
                 ts = hit.get("timestamp") or format_timestamp(hit.get("start_time"))
                 sp = hit.get("speaker") or hit.get("speaker_name") or "发言人"
                 txt = (hit.get("snippet") or hit.get("text") or "").strip()
-                t_lines.append(f"- `[{ts}]` **{sp}**：{txt}")
+                speaker = f"{sp}　" if sp not in ("未标注", "发言人") else ""
+                t_lines.append(f"- `[{ts}]` {speaker}{txt}")
             parts.append("**相关会议发言溯源**\n" + "\n".join(t_lines))
 
         # 4. Knowledge Base RAG citations
         if rag_hits and (
             any(k in q_lower for k in ("知识库", "资料", "术语", "历史", "文档", "模板", "rag", "规范", "标准"))
-            or len(parts) < 2
+            or not parts
         ):
             r_lines = []
             for hit in rag_hits[:4]:
@@ -2076,15 +2095,15 @@ class LLMService:
         self, question: str, meeting_id: int | None = None
     ) -> tuple[str, str]:
         q = question.strip()
-        ql = q.lower()
+        ql = q.lower().replace("代办", "待办")
         scoped = meeting_id is not None and any(
-            k in ql for k in ("本次", "当前", "这场", "本场", "这个会议", "this meeting", "current meeting")
+            k in ql for k in ("本次", "这次", "当前", "这场", "本场", "这个会议", "本次会议", "this meeting", "current meeting")
         )
         mid = int(meeting_id) if (scoped and meeting_id is not None) else None
 
         # 1. Action items per assignee leaderboard (check before general priority/status counts)
         if any(k in ql for k in ("待办", "任务", "行动", "action")) and any(
-            k in ql for k in ("每人", "各位负责人", "各负责人", "按负责人", "按人", "工作量", "谁负责", "负责人排行", "排行")
+            k in ql for k in ("每人", "各位负责人", "各负责人", "按负责人", "按人", "工作量", "负责人排行", "排行")
         ):
             where = f"WHERE meeting_id = {mid} " if mid else ""
             return (
@@ -2097,7 +2116,7 @@ class LLMService:
 
         # 2. Detailed list of high-priority / urgent / pending / incomplete action items
         if any(k in ql for k in ("待办", "行动项", "任务", "action", "todo")) and any(
-            k in ql for k in ("列出", "明细", "清单", "哪些", "未完成", "高优", "高优先级", "紧急", "未确认", "待确认", "list")
+            k in ql for k in ("列出", "明细", "清单", "哪些", "查询", "谁负责", "列一下", "未完成", "高优", "高优先级", "紧急", "未确认", "待确认", "list")
         ) and not any(k in ql for k in ("各优先级", "各状态", "按优先级", "按状态")):
             conds = []
             if mid:
@@ -2122,7 +2141,7 @@ class LLMService:
                 f"FROM action_items a LEFT JOIN meetings m ON a.meeting_id = m.id {where}"
                 "ORDER BY CASE a.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, "
                 "a.due_date ASC LIMIT 50",
-                "查询符合条件的高优/重点待办事项明细列表",
+                "查询本场会议的待办明细" if mid else "查询全部会议的待办明细",
             )
 
         # 3. Action items by priority
@@ -2306,7 +2325,7 @@ class LLMService:
                 for a in action_items:
                     lines.append(
                         f"| {a.get('title', '')} | {a.get('assignee_name') or '待分配'} | "
-                        f"{a.get('due_date') or '待定'} | {a.get('priority', 'medium')} | {a.get('status', 'pending_confirm')} |"
+                        f"{a.get('due_date') or '待定'} | {_PRIORITY_ZH.get(a.get('priority'), '中')} | {_STATUS_ZH.get(a.get('status'), '待确认')} |"
                     )
             else:
                 lines.append("- 本次会议暂无新增待办事项。")

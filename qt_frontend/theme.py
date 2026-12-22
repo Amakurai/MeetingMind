@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from datetime import datetime
 from typing import Any
 
@@ -71,6 +72,13 @@ RAG_SOURCE_LABELS: dict[str, str] = {
 }
 
 AGENT_TASK_LABELS: dict[str, str] = {
+    "generate_minutes": "生成纪要",
+    "meeting_sql_agent": "会议数据查询",
+    "correct_terminology": "修正术语",
+    "retrieve_knowledge": "检索知识库",
+    "extract_action_items": "提取待办",
+    "translate_and_polish": "翻译与润色",
+    "generate_email_draft": "生成邮件草稿",
     "minutes_pipeline": "纪要生成流水线",
     "stream_voice_qa": "流式语音问答",
     "voice_qa": "语音/文本会议问答",
@@ -328,6 +336,11 @@ def apply_surface_qss(root: QWidget) -> None:
             border: 1px solid {t["border"]};
             border-radius: 10px;
         }}
+        QFrame#StartExample {{
+            background-color: {t["accent_bg"]};
+            border: 1px solid {t["accent_border"]};
+            border-radius: 10px;
+        }}
         QFrame#LedgerDivider {{
             background-color: {t["border_subtle"]};
         }}
@@ -446,20 +459,25 @@ def render_markdown_html(md_text: str) -> str:
     """Render Markdown safely to styled HTML suitable for QTextBrowser in Light/Dark mode."""
     t = palette_tokens()
     body = _MD.render(md_text or "")
+    # QTextDocument applies its own heading scale on top of the stylesheet.
+    # An explicit span also keeps the same proportions on high-DPI screens.
+    def heading(match: re.Match) -> str:
+        size = {"1": 19, "2": 16, "3": 14}[match[1]]
+        return (f'<p style="margin:10px 0 4px 0;"><span style="font-size:{size}px;'
+                f'font-weight:600;">{match[2]}</span></p>')
+
+    body = re.sub(r"<h([123])>(.*?)</h\1>", heading, body, flags=re.S)
     return f"""
     <html>
     <head>
       <style>
         body {{
           font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
-          font-size: 13px;
-          line-height: 1.65;
+          font-size: 14px;
+          line-height: 135%;
           color: {t["text"]};
           margin: 0;
         }}
-        h1 {{ font-size: 18px; font-weight: 600; margin: 12px 0 8px 0; padding-bottom: 6px; border-bottom: 1px solid {t["border"]}; }}
-        h2 {{ font-size: 15px; font-weight: 600; margin: 12px 0 6px 0; color: {t["text"]}; }}
-        h3 {{ font-size: 13.5px; font-weight: 600; margin: 10px 0 4px 0; }}
         p {{ margin: 6px 0; }}
         ul, ol {{ margin: 6px 0 8px 18px; padding: 0; }}
         li {{ margin: 3px 0; }}

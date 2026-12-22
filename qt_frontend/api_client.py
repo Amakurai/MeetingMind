@@ -311,18 +311,19 @@ class BackendClient:
     def delete_action_item(self, item_id: int) -> None:
         self._request("DELETE", f"/action-items/{item_id}")
 
-    def batch_confirm_action_items(self, ids: list[int], status: str = "confirmed") -> dict[str, Any]:
-        return self._request("POST", "/action-items/batch-confirm", json_body={"ids": ids, "status": status})
+    def batch_confirm_action_items(self, ids: list[int], status: str = "confirmed", *, pending_only: bool = False) -> dict[str, Any]:
+        return self._request("POST", "/action-items/batch-confirm", json_body={
+            "ids": ids, "status": status, "pending_only": pending_only,
+        })
 
     def get_settings(self) -> dict[str, Any]:
         raw = self._request("GET", "/admin/settings") or {}
-        cleaned = {k: v for k, v in raw.items() if not k.endswith("_api_key")}
-        return cleaned
+        return {k: v for k, v in raw.items() if k.startswith("has_") or not k.endswith("_api_key")}
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         body = {k: v for k, v in payload.items() if not k.startswith("has_")}
         raw = self._request("PUT", "/admin/settings", json_body=body) or {}
-        return {k: v for k, v in raw.items() if not k.endswith("_api_key")}
+        return {k: v for k, v in raw.items() if k.startswith("has_") or not k.endswith("_api_key")}
 
     # --- Transcripts & Audio ---
     def list_transcripts(self, meeting_id: int) -> list[dict[str, Any]]:
@@ -347,12 +348,15 @@ class BackendClient:
         language: str | None = None,
         replace_existing: bool = False,
         expected_audio: str | None = None,
+        expected_asr_target: str | None = None,
     ) -> dict[str, Any]:
         form_data: dict[str, str] = {}
         if language:
             form_data["language"] = language
         if replace_existing:
             form_data["replace_existing"] = "true"
+        if expected_asr_target:
+            form_data["expected_asr_target"] = expected_asr_target
         if expected_audio:
             form_data["replace_audio"] = "true"
             form_data["expected_audio"] = expected_audio
@@ -368,15 +372,18 @@ class BackendClient:
         self,
         meeting_id: int,
         *,
-        replace_existing: bool = True,
+        replace_existing: bool = False,
         expected_audio: str | None = None,
         expected_updated_at: str | None = None,
+        expected_asr_target: str | None = None,
     ) -> dict[str, Any]:
         form_data: dict[str, str] = {}
         if expected_audio:
             form_data["expected_audio"] = expected_audio
         if expected_updated_at:
             form_data["expected_updated_at"] = expected_updated_at
+        if expected_asr_target:
+            form_data["expected_asr_target"] = expected_asr_target
         return self._request(
             "POST",
             f"/meetings/{meeting_id}/transcripts/retranscribe",
@@ -576,6 +583,11 @@ class BackendClient:
 
     def extract_action_items(self, meeting_id: int) -> dict[str, Any]:
         return self._request("POST", f"/agent/meetings/{meeting_id}/extract-action-items")
+
+    def get_agent_definitions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        prompts = self._request("GET", "/agent/prompts")
+        tools = self._request("GET", "/agent/tools")
+        return prompts["prompts"], [item["function"] for item in tools["tools"]]
 
     def list_agent_runs(self, meeting_id: int) -> list[dict[str, Any]]:
         return _unwrap_list(self._request("GET", f"/agent/meetings/{meeting_id}/runs"))

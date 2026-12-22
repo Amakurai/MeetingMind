@@ -384,8 +384,8 @@ class KnowledgeInterface(QWidget):
         hdr = QHBoxLayout()
         t_col = QVBoxLayout()
         t_col.setSpacing(2)
-        t_col.addWidget(TitleLabel("知识库与 Hybrid RAG 中心", self))
-        t_col.addWidget(CaptionLabel("统一治理项目资料、历史纪要、专业术语表与会议模板，支持 BM25 + 向量混合语义检索调试", self))
+        t_col.addWidget(TitleLabel("知识库中心", self))
+        t_col.addWidget(CaptionLabel("跨五类资料搜索，查看匹配的原文和来源。", self))
         hdr.addLayout(t_col, 1)
 
         self.mine_btn = PushButton(FIF.ROBOT, "智能术语挖掘", self)
@@ -403,11 +403,11 @@ class KnowledgeInterface(QWidget):
         self.ledger = MetricLedger(
             [
                 ("docs", "项目知识文档"),
-                ("minutes", "可检索纪要"),
+                ("minutes", "已发布纪要"),
                 ("glossary", "专业术语词条"),
                 ("chunks", "RAG 索引分片"),
             ],
-            self,
+            self, compact=True,
         )
         root.addWidget(self.ledger)
 
@@ -421,7 +421,7 @@ class KnowledgeInterface(QWidget):
         s_row = QHBoxLayout()
         s_row.setSpacing(8)
         self.rag_input = SearchLineEdit(rag_card)
-        self.rag_input.setPlaceholderText("输入检索词或自然语言问题（如：多模态切片延迟优化 / 医学影像量化指标）…")
+        self.rag_input.setPlaceholderText("输入关键词搜索资料，例如 MeetingMind 或 会议大脑")
         self.rag_input.returnPressed.connect(self._run_rag_search)
 
         self.topk_spin = SpinBox(rag_card)
@@ -429,14 +429,14 @@ class KnowledgeInterface(QWidget):
         self.topk_spin.setValue(6)
         self.topk_spin.setFixedWidth(116)
 
-        self.rag_btn = PrimaryPushButton(FIF.SEARCH, "Hybrid 检索", rag_card)
+        self.rag_btn = PrimaryPushButton(FIF.SEARCH, "检索知识库", rag_card)
         self.rag_btn.clicked.connect(self._run_rag_search)
         self.rag_clear_btn = PushButton("收起结果", rag_card)
         self.rag_clear_btn.setVisible(False)
         self.rag_clear_btn.clicked.connect(lambda: self._toggle_rag_results(False))
 
         s_row.addWidget(self.rag_input, 1)
-        s_row.addWidget(CaptionLabel("Top-K:", rag_card))
+        s_row.addWidget(CaptionLabel("结果上限", rag_card))
         s_row.addWidget(self.topk_spin)
         s_row.addWidget(self.rag_btn)
         s_row.addWidget(self.rag_clear_btn)
@@ -460,7 +460,7 @@ class KnowledgeInterface(QWidget):
         self.rag_scroll = QScrollArea(rag_card)
         self.rag_scroll.setWidgetResizable(True)
         self.rag_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.rag_scroll.setMaximumHeight(210)
+        self.rag_scroll.setMinimumHeight(130)
         self.rag_scroll.setVisible(False)
         self.rag_hits_box = QWidget(self.rag_scroll)
         self.rag_hits_lay = QVBoxLayout(self.rag_hits_box)
@@ -469,12 +469,13 @@ class KnowledgeInterface(QWidget):
         self.rag_scroll.setWidget(self.rag_hits_box)
         rag_lay.addWidget(self.rag_scroll)
 
+        self.rag_card = rag_card
         root.addWidget(rag_card)
 
         # 4-tab Segmented Bar + Stack
         tab_row = QHBoxLayout()
         self.tabs = SegmentedWidget(self)
-        self.tabs.addItem("docs", "项目资料", lambda: self.stack.setCurrentIndex(0))
+        self.tabs.addItem("docs", "全部文档", lambda: self.stack.setCurrentIndex(0))
         self.tabs.addItem("minutes", "历史纪要", lambda: self.stack.setCurrentIndex(1))
         self.tabs.addItem("glossary", "专业术语表", lambda: self.stack.setCurrentIndex(2))
         self.tabs.addItem("templates", "会议模板", lambda: self.stack.setCurrentIndex(3))
@@ -532,6 +533,7 @@ class KnowledgeInterface(QWidget):
         return tbl, pager
 
     def switch_to_tab(self, key: str) -> None:
+        self._toggle_rag_results(False)
         mapping = {"docs": 0, "minutes": 1, "glossary": 2, "templates": 3}
         if key in mapping:
             self.tabs.setCurrentItem(key)
@@ -555,7 +557,7 @@ class KnowledgeInterface(QWidget):
             self._glossary = glos
             self._templates = tpls
             self.ledger.set_metric("docs", len([d for d in docs if d.get("category") != "historical_minutes"]))
-            self.ledger.set_metric("minutes", len(mins), sub=f"已归档文档 {len([d for d in docs if d.get('category') == 'historical_minutes'])}")
+            self.ledger.set_metric("minutes", sum(m.get("status") == "published" for m in mins), sub=f"已归档文档 {len([d for d in docs if d.get('category') == 'historical_minutes'])}")
             self.ledger.set_metric("glossary", len(glos))
             chunks = stats.get("total_chunks") or stats.get("chunk_count") or stats.get("indexed_chunks") or 0
             mode = stats.get("scoring_mode") or stats.get("mode") or "Hybrid BM25+TF-IDF"
@@ -696,6 +698,12 @@ class KnowledgeInterface(QWidget):
     def _toggle_rag_results(self, show: bool) -> None:
         self.rag_scroll.setVisible(show)
         self.rag_clear_btn.setVisible(show)
+        for widget in (self.stack, self.tabs, self.filter_edit, self.add_item_btn):
+            widget.setVisible(not show)
+        if not show:
+            self.rag_meta_lbl.clear()
+        else:
+            self.rag_scroll.verticalScrollBar().setValue(0)
 
     def _run_rag_search(self) -> None:
         q = self.rag_input.text().strip()
@@ -703,12 +711,16 @@ class KnowledgeInterface(QWidget):
             toast_info(self, "请输入检索词")
             return
         cats = [code for code, chk in self._rag_checks.items() if chk.isChecked()]
+        if not cats:
+            toast_info(self, "请至少选择一种资料来源")
+            return
         self.rag_btn.setEnabled(False)
 
         def _ok(res: dict[str, Any]) -> None:
             hits = res.get("hits") or res.get("results") or []
             mode = res.get("scoring_mode") or "hybrid"
-            self.rag_meta_lbl.setText(f"命中 {len(hits)} 条 · 模式：{mode}")
+            self.rag_meta_lbl.setText(f"匹配 {len(hits)} 条")
+            self.rag_meta_lbl.setToolTip(str(mode))
             while self.rag_hits_lay.count():
                 item = self.rag_hits_lay.takeAt(0)
                 if item.widget():
@@ -745,7 +757,7 @@ class KnowledgeInterface(QWidget):
         self._workers.run(
             self._client.search_knowledge,
             q,
-            categories=cats or None,
+            categories=cats,
             top_k=self.topk_spin.value(),
             on_ok=_ok,
             on_err=lambda e: toast_error(self, "知识检索失败", format_error(e)),

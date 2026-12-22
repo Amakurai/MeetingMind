@@ -37,7 +37,9 @@ from app.models.entities import (
     TranscriptSegment,
 )
 from app.services.asr_service import bundled_model, canonical_mode
-from app.services.llm_service import format_timestamp, get_llm_config, llm_service
+from app.services.llm_service import (
+    _is_action, _is_decision, _is_risk, format_timestamp, get_llm_config, llm_service,
+)
 from app.services.minutes_content import apply_text_revision, summary_span
 from app.services.rag_service import (
     find_glossary_matches as rag_find_glossary_matches,
@@ -916,6 +918,8 @@ def _render_minutes_markdown(
             if isinstance(r, dict):
                 txt = r.get("risk") or r.get("content") or ""
                 severity = str(r.get("severity") or "").strip().upper()
+                if not en:
+                    severity = {"LOW": "低", "MEDIUM": "中", "HIGH": "高", "CRITICAL": "严重"}.get(severity, severity)
                 label = f"**[{severity}]** " if severity else ""
                 mitigation = str(r.get("mitigation") or "").strip()
                 mit = ((" | Mitigation: " if en else " | 建议措施：") + mitigation) if mitigation else ""
@@ -934,8 +938,10 @@ def _render_minutes_markdown(
             owner = str(action.get("assignee_name") or "").strip()
             if owner.casefold() in _UNKNOWN_SPEAKERS:
                 owner = "Unassigned" if en else "待分配"
-            cells = (action.get("title"), owner, action.get("due_date") or ("TBD" if en else "待定"),
-                     action.get("priority") or "medium")
+            priority = action.get("priority") or "medium"
+            if not en:
+                priority = {"low": "低", "medium": "中", "high": "高", "urgent": "紧急"}.get(priority, priority)
+            cells = (action.get("title"), owner, action.get("due_date") or ("TBD" if en else "待定"), priority)
             lines.append("| " + " | ".join(map(_markdown_cell, cells)) + " |")
         lines.append("")
 
@@ -1743,7 +1749,12 @@ def _generate_minutes(
         if term_diffs
         else "未发现与术语表匹配的待纠正别名",
         int((time.perf_counter() - t2) * 1000),
-        detail={"corrected_count": len(term_diffs)},
+        detail={
+            "corrected_count": len(term_diffs),
+            "changes": [
+                {key: diff.get(key) for key in ("seq_no", "before", "after")} for diff in term_diffs[:12]
+            ],
+        },
     )
     traces.append(tr2)
     _emit_step(1, tr2)
@@ -1757,9 +1768,18 @@ def _generate_minutes(
     tr3 = _make_trace(
         3,
         "retrieve_knowledge",
-        f"检索 5 大知识源命中 {rag_res['total_hits']} 条高相关上下文",
+        f"在知识库中找到 {rag_res['total_hits']} 条参考资料",
         int((time.perf_counter() - t3) * 1000),
-        detail={"hits": rag_res["total_hits"]},
+        # Keep the actual retrieval snapshot with this run. Repeating the search
+        # after archiving a document could return different results.
+        detail={
+            "hits": rag_res["total_hits"],
+            "citations": [
+                {"source_type": hit.get("source_type"), "title": hit.get("title"),
+                 "snippet": str(hit.get("snippet") or "")[:170]}
+                for hit in rag_res["citations"][:8]
+            ],
+        },
     )
     traces.append(tr3)
     _emit_step(2, tr3)
@@ -1986,6 +2006,7 @@ def _generate_minutes(
         "generate_minutes",
         f"生成摘要、{len(sections)} 章节、{len(decisions)} 决议与 {len(risks)} 风险，写入版本 v{next_version}",
         int((time.perf_counter() - t4) * 1000),
+        detail={"version": next_version, "llm_configured": llm_cfg.is_configured},
     )
     traces.append(tr4)
     if act_trace:
@@ -2134,6 +2155,10 @@ def translate_and_polish(
 # ---------------------------------------------------------------------------
 def _should_trigger_sql(question: str) -> bool:
     ql = question.lower()
+    if any(k in ql for k in ("待办", "代办", "任务", "行动项")) and any(
+        k in ql for k in ("未完成", "有哪些", "查询", "列一下", "哪些人")
+    ):
+        return True
     sql_cues = (
         "统计",
         "数量",
@@ -2172,6 +2197,13 @@ def _search_meeting_transcripts(
     segments: list[TranscriptSegment | dict[str, Any]], question: str, top_k: int = 5
 ) -> list[dict[str, Any]]:
     q_tokens = set(re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2}|[\u4e00-\u9fff]", (question or "").lower()))
+    ql = question.casefold()
+    checks = [check for keywords, check in (
+        (("待办", "代办", "任务", "行动项", "负责", "截止", "action item"), _is_action),
+        (("决议", "决定", "拍板", "decision"), _is_decision),
+        (("风险", "阻塞", "risk", "blocker"), _is_risk),
+    ) if any(k in ql for k in keywords)]
+    overview = any(k in ql for k in ("概述", "摘要", "总结", "summary"))
     scored: list[tuple[float, int, str, float, str]] = []
     for seg in segments:
         if isinstance(seg, dict):
@@ -2189,12 +2221,17 @@ def _search_meeting_transcripts(
         blob = f"{sp} {cleaned} {raw}".lower()
         overlap = sum(1 for tk in q_tokens if tk in blob)
         score = overlap / max(1, min(len(q_tokens), 12)) if q_tokens else 0.2
+        if checks:
+            if any(check(cleaned or raw) for check in checks):
+                score += 0.7
+            elif overlap < 2:
+                continue
         scored.append((score, seq_no, sp, start_t, (cleaned or raw).strip()))
 
     scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
     results: list[dict[str, Any]] = []
     for sc, seq_no, sp, start_t, snippet in scored[:top_k]:
-        if sc > 0 or len(results) < 2:
+        if sc > 0 or (overview and not checks and len(results) < 2):
             results.append(
                 {
                     "source_type": "transcript",
@@ -2209,6 +2246,36 @@ def _search_meeting_transcripts(
     return results
 
 
+def _minutes_highlights(db: Session, doc: MinutesDocument) -> tuple[str, list, list]:
+    """Read revised text once, without embedding a second copy of the task table in the email."""
+    if not prefers_saved_markdown(db, doc):
+        return doc.summary, _parse_json_list_safe(doc.decisions_json), _parse_json_list_safe(doc.risks_json)
+    body = doc.markdown_content or ""
+    tokens = MarkdownIt("js-default").parse(body)
+    lines = body.splitlines()
+    sections = {}
+    current = None
+    for i, token in enumerate(tokens):
+        if token.type != "heading_open" or token.level or token.tag not in ("h1", "h2") or not token.map:
+            continue
+        if current:
+            sections[current[0]] = lines[current[1]:token.map[0]]
+        current = (tokens[i + 1].content.strip().casefold(), token.map[1])
+    if current:
+        sections[current[0]] = lines[current[1]:]
+
+    def bullets(names):
+        rows = next((sections[name] for name in names if name in sections), [])
+        return [re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", row) for row in rows if row.strip()]
+
+    decisions = bullets(("关键决议事项", "关键决议", "核心决议", "decisions", "key decisions"))
+    risks = bullets(("风险点与阻塞项", "风险与阻塞", "风险与待跟进问题", "risks and blockers", "risks"))
+    summary = doc.summary if summary_span(body) else ""
+    if not (summary or decisions or risks):
+        summary = body.strip() or doc.summary
+    return summary, decisions, risks
+
+
 def _load_qa_meeting_snapshot(db: Session, meeting_id: int) -> dict[str, Any]:
     """Load meeting data & runtime LLM config synchronously in a worker thread for non-blocking SSE QA."""
     meeting = _require_meeting(db, meeting_id)
@@ -2220,15 +2287,8 @@ def _load_qa_meeting_snapshot(db: Session, meeting_id: int) -> dict[str, Any]:
     minutes_context_text = ""
     if meeting.minutes:
         doc = meeting.minutes
-        try:
-            decs = json.loads(doc.decisions_json or "[]")
-        except Exception:
-            decs = []
-        try:
-            rsks = json.loads(doc.risks_json or "[]")
-        except Exception:
-            rsks = []
-        minutes_data = {"title": doc.title, "summary": doc.summary, "decisions": decs, "risks": rsks}
+        summary, decs, rsks = _minutes_highlights(db, doc)
+        minutes_data = {"title": doc.title, "summary": summary, "decisions": decs, "risks": rsks}
         minutes_context_text = (doc.markdown_content or doc.summary or "")[:2200]
 
     action_dicts = [
@@ -2639,13 +2699,7 @@ def generate_email_draft(
     decisions: list[Any] = []
     risks: list[Any] = []
     if meeting.minutes:
-        doc = meeting.minutes
-        summary = doc.summary or ""
-        if prefers_saved_markdown(db, doc):
-            summary = doc.markdown_content.strip() or summary
-        else:
-            decisions = _parse_json_list_safe(doc.decisions_json)
-            risks = _parse_json_list_safe(doc.risks_json)
+        summary, decisions, risks = _minutes_highlights(db, meeting.minutes)
     elif meeting.transcripts:
         seg_dicts = [_segment_to_dict(s) for s in meeting.transcripts]
         summary = llm_service.generate_summary(

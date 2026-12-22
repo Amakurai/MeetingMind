@@ -7,6 +7,7 @@ from typing import Any
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QTableWidgetItem,
@@ -21,6 +22,7 @@ from qfluentwidgets import (
     PushButton,
     SearchLineEdit,
     SegmentedWidget,
+    StrongBodyLabel,
     TableWidget,
     TitleLabel,
     TransparentToolButton,
@@ -28,6 +30,7 @@ from qfluentwidgets import (
 
 from qt_frontend.api_client import ApiError, BackendClient
 from qt_frontend.dialogs.meeting_dialog import MeetingEditDialog
+from qt_frontend.meeting_flow import asr_available, engine_description, sample_recording
 from qt_frontend.theme import (
     LANG_LABELS,
     MEETING_STATUS_LABELS,
@@ -52,6 +55,7 @@ class MeetingsInterface(QWidget):
     """Primary native Fluent Meetings Lobby."""
 
     meeting_selected = pyqtSignal(int)
+    sample_requested = pyqtSignal(str)
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -61,10 +65,12 @@ class MeetingsInterface(QWidget):
         self._meetings: list[dict[str, Any]] = []
         self._scene_filter = ""
         self._status_filter = ""
+        self._fetch_id = 0
+        self._settings: dict[str, Any] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
-        root.setSpacing(14)
+        root.setSpacing(12)
 
         # Top header
         hdr = QHBoxLayout()
@@ -72,7 +78,8 @@ class MeetingsInterface(QWidget):
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         title_col.addWidget(TitleLabel("会议大厅", self))
-        title_col.addWidget(CaptionLabel("管理项目会议、高校课堂与访谈全生命周期，双击任意场次直接进入同传与纪要工作台", self))
+        self.engine_label = CaptionLabel("正在检查语音与翻译配置…", self)
+        title_col.addWidget(self.engine_label)
         hdr.addLayout(title_col, 1)
 
         self.refresh_btn = PushButton(FIF.SYNC, "刷新", self)
@@ -83,15 +90,36 @@ class MeetingsInterface(QWidget):
         hdr.addWidget(self.new_btn)
         root.addLayout(hdr)
 
+        example = QFrame(self)
+        example.setObjectName("StartExample")
+        row = QHBoxLayout(example)
+        row.setContentsMargins(18, 14, 18, 14)
+        row.setSpacing(10)
+        copy = QVBoxLayout()
+        copy.setSpacing(5)
+        copy.addWidget(StrongBodyLabel("试一场会议  ·  双语字幕课堂测试", example))
+        self.example_note = CaptionLabel("用 20 秒合成录音或示例文字新建会议，体验从转写到确认待办的流程。", example)
+        self.example_note.setWordWrap(True)
+        copy.addWidget(self.example_note)
+        row.addLayout(copy, 1)
+        self.sample_text_btn = PushButton(FIF.DOCUMENT, "用示例文字", example)
+        self.sample_audio_btn = PrimaryPushButton(FIF.PLAY, "识别示例录音", example)
+        self.sample_text_btn.clicked.connect(lambda: self.sample_requested.emit("text"))
+        self.sample_audio_btn.clicked.connect(lambda: self.sample_requested.emit("audio"))
+        self.sample_audio_btn.setEnabled(False)
+        row.addWidget(self.sample_text_btn)
+        row.addWidget(self.sample_audio_btn)
+        root.addWidget(example)
+
         # Unified 4-cell KPI ledger
         self.ledger = MetricLedger(
             [
                 ("meetings", "会议总数"),
                 ("minutes", "已生成纪要"),
-                ("pending", "待确认待办"),
-                ("knowledge", "知识库资产"),
+                ("pending", "待确认事项"),
+                ("knowledge", "知识库文档"),
             ],
-            self,
+            self, compact=True,
         )
         root.addWidget(self.ledger)
 
@@ -115,7 +143,8 @@ class MeetingsInterface(QWidget):
 
         self.search_edit = SearchLineEdit(self)
         self.search_edit.setPlaceholderText("搜索会议标题、主持人或会议室…")
-        self.search_edit.setFixedWidth(280)
+        self.search_edit.setMaximumWidth(280)
+        self.search_edit.setMinimumWidth(170)
         self.search_edit.textChanged.connect(self._apply_table_filter)
 
         filt.addWidget(self.scene_seg)
@@ -128,7 +157,7 @@ class MeetingsInterface(QWidget):
         self.table = TableWidget(self)
         self.table.setColumnCount(8)
         self.table.setHorizontalHeaderLabels(
-            ["会议标题", "场景", "状态", "同传语种", "组织 / 会议室", "排期时间", "转写 · 纪要 · 待办", "操作"]
+            ["会议标题", "场景", "状态", "语种", "组织 / 会议室", "会议时间", "会议进度", "操作"]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -148,16 +177,20 @@ class MeetingsInterface(QWidget):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(2, 78)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(3, 98)
+        self.table.setColumnWidth(3, 88)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         self.table.setColumnWidth(4, 168)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(5, 154)
+        self.table.setColumnWidth(5, 140)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(6, 174)
+        self.table.setColumnWidth(6, 146)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(7, 144)
         root.addWidget(self.table, 1)
+        self.no_result = CaptionLabel("", self)
+        self.no_result.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.no_result.hide()
+        root.addWidget(self.no_result)
 
         self.pagination = PaginationBar(page_size=15, parent=self)
         self.pagination.page_changed.connect(lambda _: self._render_page())
@@ -165,19 +198,42 @@ class MeetingsInterface(QWidget):
 
         self._filtered: list[dict[str, Any]] = []
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # Keep the title and the entry button in view on classroom projectors.
+        if hasattr(self, "table"):
+            self.table.setColumnHidden(4, self.width() < 1330)
+            self.table.setColumnHidden(3, self.width() < 1140)
+            self.table.setColumnHidden(1, self.width() < 945)
+            self.table.setColumnHidden(5, self.width() < 850)
+            self.ledger.setVisible(self.height() >= 600)
+
     def refresh_data(self) -> None:
         self.refresh_btn.setEnabled(False)
+        self._fetch_id += 1
+        request_id = self._fetch_id
+        scene, status = self._scene_filter, self._status_filter
 
-        def _fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        def _fetch():
             dash = self._client.get_dashboard()
             meetings = self._client.list_meetings(
-                scene_type=self._scene_filter or None,
-                status=self._status_filter or None,
+                scene_type=scene or None,
+                status=status or None,
             )
-            return dash, meetings
+            return dash, meetings, self._client.get_settings()
 
-        def _ok(res: tuple[dict[str, Any], list[dict[str, Any]]]) -> None:
-            dash, meetings = res
+        def _ok(res) -> None:
+            if request_id != self._fetch_id:
+                return
+            dash, meetings, self._settings = res
+            self.engine_label.setText(engine_description(self._settings))
+            ready = asr_available(self._settings) and sample_recording().is_file()
+            self.sample_audio_btn.setEnabled(ready)
+            self.sample_audio_btn.setToolTip("用当前识别服务处理 20 秒合成录音" if ready else "需要示例录音和可用的语音识别服务")
+            self.example_note.setText(
+                "用 20 秒合成录音或示例文字新建会议。按 F1 查看操作和讲解示例。"
+                if ready else "语音识别或示例音频不可用。用示例文字可直接体验纪要生成和待办确认。"
+            )
             total_m = int(dash.get("meetings", 0) or 0)
             total_min = int(dash.get("minutes", 0) or 0)
             cov = int(round((total_min / total_m) * 100)) if total_m > 0 else 0
@@ -229,6 +285,9 @@ class MeetingsInterface(QWidget):
 
     def _render_page(self) -> None:
         rows = self.pagination.slice_items(self._filtered)
+        self.no_result.setText("没有匹配的会议，请调整筛选条件。" if self._meetings or self._scene_filter or self._status_filter
+                               else "还没有会议。可以新建会议，也可以用上方示例开始。")
+        self.no_result.setVisible(not rows)
         # Reset to 0 rows first so Qt cleanly destroys previous cellWidgets (prevents ghost badges on theme switch)
         self.table.setRowCount(0)
         self.table.setRowCount(len(rows))
@@ -261,14 +320,21 @@ class MeetingsInterface(QWidget):
             org_room = " / ".join(x for x in [m.get("organization_name"), m.get("room_name")] if x) or "未指定"
             self.table.setItem(idx, 4, QTableWidgetItem(org_room))
 
-            self.table.setItem(idx, 5, QTableWidgetItem(format_datetime(m.get("scheduled_start"))))
+            time_item = QTableWidgetItem(format_datetime(m.get("scheduled_start") or m.get("created_at")))
+            time_item.setToolTip("排期时间" if m.get("scheduled_start") else "创建时间")
+            self.table.setItem(idx, 5, time_item)
 
             t_cnt = int(m.get("transcript_count") or 0)
             a_cnt = int(m.get("action_item_count") or 0)
             has_min = "有纪要" if m.get("has_minutes") else "无纪要"
             dur = format_seconds(m.get("audio_duration_sec")) if m.get("audio_file_path") else ""
             meta = f"{t_cnt} 句 · {has_min} · {a_cnt} 待办" + (f" · {dur}" if dur else "")
-            self.table.setItem(idx, 6, QTableWidgetItem(meta))
+            progress = f"已生成 · {a_cnt} 项" if m.get("has_minutes") else (
+                f"转写 {t_cnt} 句" if t_cnt else ("已存录音" if m.get("audio_file_path") else "待录入")
+            )
+            progress_item = QTableWidgetItem(progress)
+            progress_item.setToolTip(meta)
+            self.table.setItem(idx, 6, progress_item)
 
             # Action buttons cell
             act = QWidget(self.table)
