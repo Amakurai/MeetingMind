@@ -172,7 +172,7 @@ def test_upload_wav_audio_transcribe_and_playback(
     # A participant list must not turn non-speech into attributed dialogue.
     p_resp = client.post(
         "/api/admin/participants",
-        json={"name": "林致远", "email": "lin@example.com", "aliases": "林总,Leo"},
+        json={"name": "张磊", "email": "lei@example.com", "aliases": "张经理,Leo"},
     )
     assert p_resp.status_code in (200, 201)
     p_id = p_resp.json()["id"]
@@ -188,7 +188,7 @@ def test_upload_wav_audio_transcribe_and_playback(
         files={"file": ("demo_meeting.wav", sample_wav_bytes, "audio/wav")},
         data={
             "language": "zh",
-            "speaker_hints": "林致远,陈思琪",
+            "speaker_hints": "张磊,李敏",
             "replace_existing": "false",
         },
     )
@@ -236,7 +236,7 @@ def test_upload_wav_audio_transcribe_and_playback(
 
     manual = client.post(
         f"/api/meetings/{mid}/transcripts/realtime",
-        json={"speaker_name": "林总", "text": "需要保留的人工校对稿。"},
+        json={"speaker_name": "张经理", "text": "需要保留的人工校对稿。"},
     ).json()
     assert manual[0]["participant_id"] == p_id
     replace_resp = client.post(
@@ -708,8 +708,8 @@ def test_websocket_realtime_transcript_heartbeat_and_broadcast(client: TestClien
             ws1.send_json(
                 {
                     "type": "transcript",
-                    "speaker_name": "陈思琪",
-                    "text": "Hybrid RAG 实时推流通过 WebSocket 写入成功。",
+                    "speaker_name": "李敏",
+                    "text": "WMS 实时推流通过 WebSocket 写入成功。",
                     "language": "zh",
                 }
             )
@@ -719,26 +719,26 @@ def test_websocket_realtime_transcript_heartbeat_and_broadcast(client: TestClien
             assert msg2["type"] == "transcript"
             assert msg1["segment"]["id"] == msg2["segment"]["id"]
             assert msg1["segment"]["seq_no"] == 1
-            assert msg1["segment"]["speaker_name"] == "陈思琪"
+            assert msg1["segment"]["speaker_name"] == "李敏"
             assert msg1["segment"]["end_time"] > msg1["segment"]["start_time"]
             assert msg1["segment"]["source"] == "websocket"
 
             # REST POST /realtime also broadcasts to connected WebSocket listeners
             rest_resp = client.post(
                 f"/api/meetings/{mid}/transcripts/realtime",
-                json={"speaker_name": "王昊然", "text": "REST 实时接口同步广播到 WebSocket。"},
+                json={"speaker_name": "王鹏", "text": "REST 实时接口同步广播到 WebSocket。"},
             )
             assert rest_resp.status_code == 200
             ws_rest_1 = ws1.receive_json()
             ws_rest_2 = ws2.receive_json()
             assert ws_rest_1["type"] == "transcript"
             assert ws_rest_1["segment"]["seq_no"] == 2
-            assert ws_rest_2["segment"]["speaker_name"] == "王昊然"
+            assert ws_rest_2["segment"]["speaker_name"] == "王鹏"
 
     # Confirm both messages are durably persisted in SQLite
     persisted = client.get(f"/api/meetings/{mid}/transcripts").json()
     assert len(persisted) == 2
-    assert [p["speaker_name"] for p in persisted] == ["陈思琪", "王昊然"]
+    assert [p["speaker_name"] for p in persisted] == ["李敏", "王鹏"]
 
 
 # ---------------------------------------------------------------------------
@@ -768,24 +768,24 @@ def test_transcript_stats_distribution_and_empty_meeting(client: TestClient) -> 
         f"/api/meetings/{mid}/transcripts/realtime",
         json=[
             {
-                "speaker_name": "林致远",
-                "text": "大家好，今天同步整体产品架构与里程碑安排。",
+                "speaker_name": "张磊",
+                "text": "大家好，今天同步整体项目排期与里程碑安排。",
                 "start_time": 0.0,
                 "end_time": 10.0,
                 "language": "zh",
                 "confidence": 0.98,
             },
             {
-                "speaker_name": "陈思琪",
-                "text": "混合检索与术语纠偏已经完成两轮压测，召回率超过百分之九十二，风险可控。",
+                "speaker_name": "李敏",
+                "text": "后端接口和幂等校验已经完成两轮压测，尾延迟稳定可控，风险较低。",
                 "start_time": 10.0,
                 "end_time": 35.0,
                 "language": "zh",
                 "confidence": 0.96,
             },
             {
-                "speaker_name": "陈思琪",
-                "text": "Hybrid RAG and BM25 latency stayed well below SLA targets.",
+                "speaker_name": "李敏",
+                "text": "WMS and RabbitMQ latency stayed well below SLA targets.",
                 "start_time": 35.0,
                 "end_time": 50.0,
                 "language": "en",
@@ -811,18 +811,18 @@ def test_transcript_stats_distribution_and_empty_meeting(client: TestClient) -> 
         {"language": "en", "count": 1},
     ]
 
-    # Speakers sorted by duration_sec descending: 陈思琪 (40s = 0.8) before 林致远 (10s = 0.2)
+    # Speakers sorted by duration_sec descending: 李敏 (40s = 0.8) before 张磊 (10s = 0.2)
     assert len(stats["speakers"]) == 2
     top_sp = stats["speakers"][0]
     sec_sp = stats["speakers"][1]
-    assert top_sp["speaker_name"] == "陈思琪"
+    assert top_sp["speaker_name"] == "李敏"
     assert top_sp["segment_count"] == 2
     assert top_sp["duration_sec"] == pytest.approx(40.0, abs=0.05)
     assert top_sp["duration_ratio"] == pytest.approx(0.8, abs=0.01)
     assert top_sp["words_per_min"] > 0
     assert top_sp["avg_confidence"] == pytest.approx(0.95, abs=0.01)
 
-    assert sec_sp["speaker_name"] == "林致远"
+    assert sec_sp["speaker_name"] == "张磊"
     assert sec_sp["duration_sec"] == pytest.approx(10.0, abs=0.05)
     assert sec_sp["duration_ratio"] == pytest.approx(0.2, abs=0.01)
     assert (top_sp["duration_ratio"] + sec_sp["duration_ratio"]) == pytest.approx(1.0, abs=0.01)

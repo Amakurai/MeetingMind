@@ -13,6 +13,7 @@ from typing import Any
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -75,6 +76,7 @@ from qt_frontend.theme import (
     RAG_SOURCE_LABELS,
     SCENE_LABELS,
     apply_dialog_qss,
+    apply_surface_qss,
     format_datetime,
     format_diff_html,
     format_seconds,
@@ -87,6 +89,11 @@ from qt_frontend.ui_utils import (
     WorkerPool,
     confirm_dialog,
     format_error,
+    freeze_table,
+    make_cell_button,
+    make_cell_checkbox,
+    make_cell_combo,
+    make_crud_cell,
     toast_error,
     toast_info,
     toast_success,
@@ -94,137 +101,11 @@ from qt_frontend.ui_utils import (
 )
 from qt_frontend.widgets.floating_caption import FloatingCaptionWindow
 
-
-class _ImportTextDialog(MessageBoxBase):
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel("批量导入会议对话文本", self))
-        self.viewLayout.addWidget(CaptionLabel("支持每行“说话人: 内容”或纯文本，自动切分时间戳并入库。", self))
-        form = QFormLayout()
-        self.speaker_edit = LineEdit(self)
-        self.speaker_edit.setText("发言人")
-        self.raw_edit = PlainTextEdit(self)
-        self.raw_edit.setPlaceholderText("例如：\n张敏: 欢迎参加本次架构评审会。\n李明: 我们先同步检索延迟优化进展。")
-        self.raw_edit.setMinimumHeight(200)
-        self.replace_chk = CheckBox("清空当前已有转写后再导入", self)
-        self.translate_chk = CheckBox("导入时自动生成双语译文", self)
-        form.addRow("默认说话人", self.speaker_edit)
-        form.addRow("对话正文 *", self.raw_edit)
-        form.addRow("", self.replace_chk)
-        form.addRow("", self.translate_chk)
-        self.viewLayout.addLayout(form)
-        self.yesButton.setText("开始导入")
-        self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(560)
-        apply_dialog_qss(self.widget)
-
-    def validate(self) -> bool:
-        return bool(self.raw_edit.toPlainText().strip())
-
-    def get_payload(self) -> dict[str, Any]:
-        return {
-            "raw_text": self.raw_edit.toPlainText().strip(),
-            "default_speaker": self.speaker_edit.text().strip() or "发言人",
-            "replace_existing": bool(self.replace_chk.isChecked()),
-            "auto_translate": bool(self.translate_chk.isChecked()),
-        }
-
-
-class _BatchSpeakerDialog(MessageBoxBase):
-    def __init__(self, speakers: list[str], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel("批量替换说话人名称", self))
-        form = QFormLayout()
-        self.from_combo = ComboBox(self)
-        self.from_combo.addItem("全部句段（不限原说话人）", userData=None)
-        for sp in sorted({s for s in speakers if s}):
-            self.from_combo.addItem(sp, userData=sp)
-        self.to_edit = LineEdit(self)
-        self.to_edit.setPlaceholderText("目标标准姓名，如：林教授 / 陈博士")
-        form.addRow("原说话人", self.from_combo)
-        form.addRow("替换为 *", self.to_edit)
-        self.viewLayout.addLayout(form)
-        self.yesButton.setText("批量替换")
-        self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(440)
-        apply_dialog_qss(self.widget)
-
-    def validate(self) -> bool:
-        return bool(self.to_edit.text().strip())
-
-    def get_payload(self) -> dict[str, Any]:
-        return {
-            "from_speaker": self.from_combo.currentData(),
-            "to_speaker": self.to_edit.text().strip(),
-        }
-
-
-class _ActionItemEditDialog(MessageBoxBase):
-    def __init__(self, meeting_id: int, item: dict[str, Any] | None = None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._meeting_id = meeting_id
-        self.viewLayout.addWidget(SubtitleLabel("编辑待办事项" if item else "新增待办事项", self))
-        form = QFormLayout()
-        form.setSpacing(8)
-        self.title_edit = LineEdit(self)
-        self.title_edit.setPlaceholderText("清晰的行动项标题")
-        self.desc_edit = PlainTextEdit(self)
-        self.desc_edit.setFixedHeight(78)
-        self.assignee_edit = LineEdit(self)
-        self.assignee_edit.setPlaceholderText("负责人姓名")
-        self.due_edit = LineEdit(self)
-        self.due_edit.setPlaceholderText("YYYY-MM-DD（可选）")
-        self.prio_combo = ComboBox(self)
-        for code, lbl in PRIORITY_LABELS.items():
-            self.prio_combo.addItem(lbl, userData=code)
-        self.status_combo = ComboBox(self)
-        for code, lbl in ACTION_STATUS_LABELS.items():
-            self.status_combo.addItem(lbl, userData=code)
-
-        form.addRow("事项标题 *", self.title_edit)
-        form.addRow("详细说明", self.desc_edit)
-        form.addRow("负责人", self.assignee_edit)
-        form.addRow("截止日期", self.due_edit)
-        form.addRow("优先级", self.prio_combo)
-        form.addRow("流转状态", self.status_combo)
-        self.viewLayout.addLayout(form)
-
-        if item:
-            self.title_edit.setText(str(item.get("title") or ""))
-            self.desc_edit.setPlainText(str(item.get("description") or ""))
-            self.assignee_edit.setText(str(item.get("assignee_name") or ""))
-            self.due_edit.setText(str(item.get("due_date") or ""))
-            self._sel(self.prio_combo, item.get("priority") or "medium")
-            self._sel(self.status_combo, item.get("status") or "pending_confirm")
-        else:
-            self._sel(self.prio_combo, "medium")
-            self._sel(self.status_combo, "pending_confirm")
-
-        self.yesButton.setText("保存")
-        self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(480)
-        apply_dialog_qss(self.widget)
-
-    @staticmethod
-    def _sel(combo: ComboBox, val: Any) -> None:
-        for i in range(combo.count()):
-            if combo.itemData(i) == val:
-                combo.setCurrentIndex(i)
-                return
-
-    def validate(self) -> bool:
-        return bool(self.title_edit.text().strip())
-
-    def get_payload(self) -> dict[str, Any]:
-        return {
-            "meeting_id": self._meeting_id,
-            "title": self.title_edit.text().strip(),
-            "description": self.desc_edit.toPlainText().strip(),
-            "assignee_name": self.assignee_edit.text().strip(),
-            "due_date": self.due_edit.text().strip() or None,
-            "priority": self.prio_combo.currentData() or "medium",
-            "status": self.status_combo.currentData() or "pending_confirm",
-        }
+from qt_frontend.dialogs.workbench_dialogs import (
+    _ActionItemEditDialog,
+    _BatchSpeakerDialog,
+    _ImportTextDialog,
+)
 
 
 class WorkbenchInterface(QWidget):
@@ -266,6 +147,11 @@ class WorkbenchInterface(QWidget):
         self._next_action = ""
         self._audio_key = None
         self._ws_meeting_id: int | None = None
+        self._last_diff_text: str | None = None
+        self._table_revs: dict[int, int] = {0: 0, 1: 0, 2: 0}
+        self._fitted_state: dict[int, tuple[int, int, int]] = {}
+        self._last_meta_width = -1
+        self._defer_flow = False
 
         self._ws_worker: TranscriptWsWorker | None = None
         self._minutes_worker: MinutesStreamWorker | None = None
@@ -479,7 +365,7 @@ class WorkbenchInterface(QWidget):
         self._update_flow()
 
     def _update_flow(self) -> None:
-        if not self._meeting:
+        if not self._meeting or self._defer_flow:
             return
         count = len(self._segments)
         translated = sum(bool(s.get("translated_text")) and not is_reference(s["translated_text"]) for s in self._segments)
@@ -616,8 +502,8 @@ class WorkbenchInterface(QWidget):
         self._busy = "sample"
         self.sample_started.emit()
         self._start_waiting("正在识别示例录音" if audio else "正在导入示例文字",
-                            "这段合成录音约 20 秒。首次加载模型需要一点时间。" if audio
-                            else "为这次体验单独创建一场会议。")
+                            "这段示例录音约 25 秒。首次加载本地模型需要一些时间。" if audio
+                            else "正在创建示例会议并导入五句对话文本。")
         def run():
             raw = sample_recording().read_bytes() if audio else None
             meeting = self._client.create_meeting({
@@ -821,7 +707,7 @@ class WorkbenchInterface(QWidget):
         self.push_sp_edit.setPlaceholderText("发言人")
         self.push_sp_edit.setFixedWidth(117)
         self.push_txt_edit = LineEdit(page)
-        self.push_txt_edit.setPlaceholderText("输入一句发言，按回车添加，例如「请王老师在周五前提交测试报告。」")
+        self.push_txt_edit.setPlaceholderText("输入一句发言，按回车添加，例如「请张经理在周五前提交接口测试报告。」")
         self.push_txt_edit.returnPressed.connect(self._push_realtime_line)
         self.push_btn = PrimaryPushButton(FIF.SEND, "添加发言", page)
         self.push_btn.clicked.connect(self._push_realtime_line)
@@ -1177,7 +1063,30 @@ class WorkbenchInterface(QWidget):
         for widget in (self.seg_speaker_edit, self.seg_text_edit, self.seg_clean_edit, self.seg_trans_edit):
             widget.clear()
         self.min_note_edit.clear()
+        self._last_diff_text = None
         self.diff_browser.setPlainText("保存第二版后，可以对比两次修改。")
+
+    def reset_to_empty(self) -> None:
+        self._stop_ws()
+        self._close_aux_windows()
+        self._fetch_id += 1
+        self._loading = False
+        self._meeting_id = None
+        self._meeting = None
+        self._minutes = None
+        self._segments = []
+        self._versions = []
+        self._action_items = []
+        self._minutes_dirty = False
+        self._cards_dirty = False
+        self.push_txt_edit.clear()
+        self.push_sp_edit.clear()
+        self._clear_editor_transient_state()
+        self.title_label.setText("会议工作台")
+        self.welcome_title.setText("先选择一场会议")
+        self.welcome_note.setText("从会议大厅打开已有会议，或新建会议，开始录音与记录。")
+        self.welcome_buttons.show()
+        self._set_loaded_state(False)
 
     def load_meeting(self, meeting_id: int, *, discard: bool = False) -> None:
         meeting_id = int(meeting_id)
@@ -1223,21 +1132,27 @@ class WorkbenchInterface(QWidget):
             self._meeting = meeting
             self._action_items = list(meeting.get("action_items") or [])
             self._versions = versions
-            if not keep_minutes:
-                self._minutes = meeting.get("minutes")
-                self._render_minutes(meeting.get("agent_runs") or [])
-            if not keep_editor:
-                self._selected_seg_id = None
-                self.editor_panel.hide()
             self._segments = list(meeting.get("transcripts") or [])
-            self._render_bilingual(drafts=drafts)
-            if translation is not None:
-                self.bi_min_tgt.setPlainText(translation)
-            self._render_meeting_header(meeting)
-            self._render_transcripts()
-            self._render_versions()
-            self._render_action_items()
-            self._set_loaded_state(True)
+            with freeze_table(self):
+                self._defer_flow = True
+                try:
+                    minutes_html: str | None = None
+                    if not keep_minutes:
+                        self._minutes = meeting.get("minutes")
+                        minutes_html = self._render_minutes(meeting.get("agent_runs") or [])
+                    if not keep_editor:
+                        self._selected_seg_id = None
+                        self.editor_panel.hide()
+                    self._render_meeting_header(meeting)
+                    self._render_bilingual(drafts=drafts, minutes_html=minutes_html)
+                    if translation is not None:
+                        self.bi_min_tgt.setPlainText(translation)
+                    self._render_transcripts()
+                    self._render_versions()
+                    self._render_action_items()
+                finally:
+                    self._defer_flow = False
+                self._set_loaded_state(True)
             if changed:
                 self.tr_table.scrollToTop()
                 self.bi_table.scrollToTop()
@@ -1307,10 +1222,12 @@ class WorkbenchInterface(QWidget):
                 break
         self.status_combo.blockSignals(False)
         for combo, key in ((self.bi_src_combo, "language"), (self.bi_tgt_combo, "target_language")):
+            combo.blockSignals(True)
             for i in range(combo.count()):
                 if combo.itemData(i) == m.get(key):
                     combo.setCurrentIndex(i)
                     break
+            combo.blockSignals(False)
         self._refresh_translation_hint()
         self.audio_bar.setVisible(bool(m.get("audio_file_path")))
         audio_key = (m["id"], m.get("audio_file_path"))
@@ -1341,12 +1258,20 @@ class WorkbenchInterface(QWidget):
         self._ws_meeting_id = meeting_id
         self.ws_status_lbl.setText("正在连接字幕…")
         ws.connection_changed.connect(
-            lambda ok: self.ws_status_lbl.setText("字幕已连接" if ok else "字幕重连中…") if self._ws_worker is ws else None
+            lambda ok, w=ws: self._on_ws_status(w, ok)
         )
         ws.segment_received.connect(
-            lambda seg, replace: self._on_ws_segment(seg, replace) if self._ws_worker is ws else None
+            lambda seg, replace, w=ws: self._on_ws_segment(seg, replace) if self._ws_worker is w else None
         )
         ws.start()
+
+    def _on_ws_status(self, worker: TranscriptWsWorker, ok: bool) -> None:
+        if self._ws_worker is not worker:
+            return
+        try:
+            self.ws_status_lbl.setText("字幕已连接" if ok else "字幕重连中…")
+        except RuntimeError:
+            pass
 
     def _stop_ws(self) -> None:
         if self._ws_worker is not None:
@@ -1395,14 +1320,21 @@ class WorkbenchInterface(QWidget):
     def _fit_tables(self) -> None:
         if self._closing:
             return
-        self._update_meta()
-        for table, columns in ((self.tr_table, (3,)), (self.bi_table, (1, 2)), (self.act_table, (1,))):
-            if table.isVisible():
-                table.resizeRowsToContents()
-                # The Fluent delegate draws extra padding on both sides of text.
-                metrics = table.fontMetrics()
+        if self.width() != self._last_meta_width:
+            self._last_meta_width = self.width()
+            self._update_meta()
+        for key, table, columns in ((0, self.tr_table, (3,)), (1, self.bi_table, (1, 2)), (2, self.act_table, (1,))):
+            if not table.isVisible():
+                continue
+            state = (table.viewport().width(), table.rowCount(), self._table_revs[key])
+            if self._fitted_state.get(key) == state:
+                continue
+            self._fitted_state[key] = state
+            min_h = max(table.verticalHeader().minimumSectionSize(), 44 if key == 2 else 48)
+            metrics = table.fontMetrics()
+            with freeze_table(table):
                 for row in range(table.rowCount()):
-                    height = table.rowHeight(row)
+                    height = min_h
                     for column in columns:
                         item = table.item(row, column)
                         if item and item.text():
@@ -1416,25 +1348,27 @@ class WorkbenchInterface(QWidget):
 
     def _render_transcripts(self) -> None:
         self.tr_table.blockSignals(True)
-        self.tr_table.clearSelection()
-        self.tr_table.setRowCount(len(self._segments))
-        for i, s in enumerate(self._segments):
-            num = QTableWidgetItem(str(s.get("seq_no") or i + 1))
-            num.setData(Qt.ItemDataRole.UserRole, int(s["id"]))
-            self.tr_table.setItem(i, 0, num)
-            playable = can_seek(self._meeting or {}, s)
-            when = QTableWidgetItem(("▶  " if playable else "") + format_seconds(s.get("start_time")))
-            when.setToolTip("点击回听这句话" if playable else "此句没有对应的录音位置")
-            self.tr_table.setItem(i, 1, when)
-            speaker = QTableWidgetItem(str(s.get("speaker_name") or "发言人"))
-            speaker.setToolTip(speaker.text())
-            self.tr_table.setItem(i, 2, speaker)
-            content = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
-            content.setToolTip(str(s.get("text") or ""))
-            self.tr_table.setItem(i, 3, content)
-            if self._selected_seg_id == s.get("id"):
-                self.tr_table.selectRow(i)
+        with freeze_table(self.tr_table):
+            self.tr_table.clearSelection()
+            self.tr_table.setRowCount(len(self._segments))
+            for i, s in enumerate(self._segments):
+                num = QTableWidgetItem(str(s.get("seq_no") or i + 1))
+                num.setData(Qt.ItemDataRole.UserRole, int(s["id"]))
+                self.tr_table.setItem(i, 0, num)
+                playable = can_seek(self._meeting or {}, s)
+                when = QTableWidgetItem(("▶  " if playable else "") + format_seconds(s.get("start_time")))
+                when.setToolTip("点击回听这句话" if playable else "此句没有对应的录音位置")
+                self.tr_table.setItem(i, 1, when)
+                speaker = QTableWidgetItem(str(s.get("speaker_name") or "发言人"))
+                speaker.setToolTip(speaker.text())
+                self.tr_table.setItem(i, 2, speaker)
+                content = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
+                content.setToolTip(str(s.get("text") or ""))
+                self.tr_table.setItem(i, 3, content)
+                if self._selected_seg_id == s.get("id"):
+                    self.tr_table.selectRow(i)
         self.tr_table.blockSignals(False)
+        self._table_revs[0] += 1
         self._resize_timer.start(30)
 
     def _on_tr_cell_clicked(self, row: int, col: int) -> None:
@@ -1833,24 +1767,34 @@ class WorkbenchInterface(QWidget):
         for j, item in enumerate((meta, src, tgt)):
             item.setToolTip(item.text())
             self.bi_table.setItem(i, j, item)
-        btn = PushButton("保存", self.bi_table)
-        btn.setToolTip("保存这一句的译文")
-        btn.clicked.connect(lambda _=False, row=i, x=sid: self._save_bilingual_row(row, x))
         wrapper = QWidget(self.bi_table)
+        wrapper.setObjectName("TableCellWrap")
+        btn = make_cell_button("保存", wrapper, tooltip="保存这一句的译文", height=26)
+        btn.clicked.connect(lambda _=False, row=i, x=sid: self._save_bilingual_row(row, x))
         layout = QHBoxLayout(wrapper)
         layout.setContentsMargins(5, 4, 5, 4)
         layout.addWidget(btn)
         self.bi_table.setCellWidget(i, 3, wrapper)
 
-    def _render_bilingual(self, *, update_minutes: bool = True, drafts: dict[int, str] | None = None) -> None:
-        self.bi_table.setRowCount(0)
-        self.bi_table.setRowCount(len(self._segments))
-        for i, seg in enumerate(self._segments):
-            self._set_bilingual_row(i, seg)
-            if drafts and seg["id"] in drafts:
-                self.bi_table.item(i, 2).setText(drafts[seg["id"]])
+    def _render_bilingual(
+        self,
+        *,
+        update_minutes: bool = True,
+        drafts: dict[int, str] | None = None,
+        minutes_html: str | None = None,
+    ) -> None:
+        with freeze_table(self.bi_table):
+            self.bi_table.setRowCount(0)
+            self.bi_table.setRowCount(len(self._segments))
+            for i, seg in enumerate(self._segments):
+                self._set_bilingual_row(i, seg)
+                if drafts and seg["id"] in drafts:
+                    self.bi_table.item(i, 2).setText(drafts[seg["id"]])
+        self._table_revs[1] += 1
         if update_minutes:
-            self.bi_min_src.setHtml(render_markdown_html((self._minutes or {}).get("markdown_content") or "尚未生成纪要。"))
+            if minutes_html is None:
+                minutes_html = render_markdown_html((self._minutes or {}).get("markdown_content") or "尚未生成纪要。")
+            self.bi_min_src.setHtml(minutes_html)
             self.bi_min_tgt.setPlainText(str((self._minutes or {}).get("translated_markdown") or ""))
             self.bi_min_tgt.setReadOnly(not self._minutes)
         self._refresh_translation_hint()
@@ -1876,6 +1820,7 @@ class WorkbenchInterface(QWidget):
             if cell and cell.text().strip() == text:
                 cell.setText(text)
                 cell.setToolTip(text)
+                self._table_revs[1] += 1
                 self.bi_table.resizeRowToContents(index)
             self._refresh_translation_hint()
             toast_success(self, "译文已保存")
@@ -1985,6 +1930,7 @@ class WorkbenchInterface(QWidget):
 
     def _on_minutes_sse_done(self, result: dict[str, Any]) -> None:
         self._ws_ignored = False
+        self._client.mark_mutated()
         self._set_busy()
         version = result["minutes"]["current_version"]
         count = sum(item.get("status") == "pending_confirm" for item in result.get("action_items", []))
@@ -2070,9 +2016,10 @@ class WorkbenchInterface(QWidget):
         finally:
             self._updating_minutes_ui = False
 
-    def _render_minutes(self, agent_runs: list[dict[str, Any]]) -> None:
+    def _render_minutes(self, agent_runs: list[dict[str, Any]]) -> str | None:
         self._render_evidence(agent_runs)
         m = self._minutes or {}
+        rendered_html: str | None = None
         self._updating_minutes_ui = True
         try:
             for i in range(self.min_status_combo.count()):
@@ -2081,7 +2028,8 @@ class WorkbenchInterface(QWidget):
                     break
             md = str(m.get("markdown_content") or "")
             if m:
-                self.min_preview.setHtml(render_markdown_html(md))
+                rendered_html = render_markdown_html(md)
+                self.min_preview.setHtml(rendered_html)
             else:
                 self.min_preview.setPlainText("添加发言或上传录音后，点击“生成纪要”。可在上方选用其他模板。")
             self.min_md_edit.setPlainText(md)
@@ -2090,6 +2038,7 @@ class WorkbenchInterface(QWidget):
             self._updating_minutes_ui = False
         self._populate_cards()
         self._minutes_dirty = self._cards_dirty = False
+        return rendered_html
 
     def _apply_card_edits(self) -> None:
         if not self._cards_dirty:
@@ -2176,30 +2125,32 @@ class WorkbenchInterface(QWidget):
         submit()
 
     def _render_versions(self) -> None:
-        self.ver_table.clearSelection()
-        self.ver_table.setRowCount(len(self._versions))
-        can_compare = len(self._versions) > 1
-        self.diff_btn.setEnabled(can_compare)
-        self.rollback_btn.setEnabled(can_compare)
-        self.diff_browser.setPlainText("选择两个版本，点击“对比”查看具体修改。" if can_compare else
-                                       "保存第二版后，可以对比两次修改。")
-        self.v1_combo.clear()
-        self.v2_combo.clear()
-        for i, v in enumerate(self._versions):
-            vno = int(v["version_number"])
-            self.ver_table.setRowHeight(i, 34)
-            it = QTableWidgetItem(f"v{vno}")
-            it.setData(Qt.ItemDataRole.UserRole, vno)
-            self.ver_table.setItem(i, 0, it)
-            note = QTableWidgetItem(str(v.get("change_note") or ""))
-            note.setToolTip(note.text())
-            self.ver_table.setItem(i, 1, note)
-            when = format_datetime(v.get("created_at"))
-            stamp = QTableWidgetItem(when[5:16] if len(when) >= 16 else when)
-            stamp.setToolTip(when)
-            self.ver_table.setItem(i, 2, stamp)
-            self.v1_combo.addItem(f"v{vno}", userData=vno)
-            self.v2_combo.addItem(f"v{vno}", userData=vno)
+        with freeze_table(self.ver_table):
+            self.ver_table.clearSelection()
+            self.ver_table.setRowCount(len(self._versions))
+            can_compare = len(self._versions) > 1
+            self.diff_btn.setEnabled(can_compare)
+            self.rollback_btn.setEnabled(can_compare)
+            self._last_diff_text = None
+            self.diff_browser.setPlainText("选择两个版本，点击“对比”查看具体修改。" if can_compare else
+                                           "保存第二版后，可以对比两次修改。")
+            self.v1_combo.clear()
+            self.v2_combo.clear()
+            for i, v in enumerate(self._versions):
+                vno = int(v["version_number"])
+                self.ver_table.setRowHeight(i, 34)
+                it = QTableWidgetItem(f"v{vno}")
+                it.setData(Qt.ItemDataRole.UserRole, vno)
+                self.ver_table.setItem(i, 0, it)
+                note = QTableWidgetItem(str(v.get("change_note") or ""))
+                note.setToolTip(note.text())
+                self.ver_table.setItem(i, 1, note)
+                when = format_datetime(v.get("created_at"))
+                stamp = QTableWidgetItem(when[5:16] if len(when) >= 16 else when)
+                stamp.setToolTip(when)
+                self.ver_table.setItem(i, 2, stamp)
+                self.v1_combo.addItem(f"v{vno}", userData=vno)
+                self.v2_combo.addItem(f"v{vno}", userData=vno)
         if len(self._versions) >= 2:
             self.v1_combo.setCurrentIndex(1)
             self.v2_combo.setCurrentIndex(0)
@@ -2222,7 +2173,9 @@ class WorkbenchInterface(QWidget):
         def display(result):
             if (self._fetch_id == request_id and self.v1_combo.currentData() == v1
                     and self.v2_combo.currentData() == v2):
-                self.diff_browser.setHtml(format_diff_html(str(result.get("unified_diff") or "")))
+                diff_text = str(result.get("unified_diff") or "")
+                self._last_diff_text = diff_text
+                self.diff_browser.setHtml(format_diff_html(diff_text))
         self._workers.run(
             self._client.diff_minutes_versions,
             self._meeting_id,
@@ -2286,78 +2239,67 @@ class WorkbenchInterface(QWidget):
 
     def _render_action_items(self) -> None:
         items = [a for a in self._action_items if not self._action_filter or a.get("status") == self._action_filter]
-        self._act_checks: list[tuple[int, CheckBox]] = []
-        self.act_table.setRowCount(0)
-        self.act_table.setRowCount(len(items))
-        for i, a in enumerate(items):
-            self.act_table.setRowHeight(i, 44)
-            aid = int(a["id"])
-            if a.get("status") == "pending_confirm":
-                chk = CheckBox("", self.act_table)
-                chk.setToolTip("只确认勾选的待办")
-                chk_box = QWidget(self.act_table)
-                chk_box.setObjectName("TableCellWrap")
-                cl = QHBoxLayout(chk_box)
-                cl.setContentsMargins(8, 0, 0, 0)
-                cl.addWidget(chk)
-                self._act_checks.append((aid, chk))
-                self.act_table.setCellWidget(i, 0, chk_box)
-                chk.stateChanged.connect(self._update_flow)
+        prio_options = [(lbl, code) for code, lbl in PRIORITY_LABELS.items()]
+        status_options = [(lbl, code) for code, lbl in ACTION_STATUS_LABELS.items()]
+        self._act_checks: list[tuple[int, QCheckBox]] = []
+        with freeze_table(self.act_table):
+            self.act_table.setRowCount(0)
+            self.act_table.setRowCount(len(items))
+            for i, a in enumerate(items):
+                self.act_table.setRowHeight(i, 44)
+                aid = int(a["id"])
+                if a.get("status") == "pending_confirm":
+                    chk_box = QWidget(self.act_table)
+                    chk_box.setObjectName("TableCellWrap")
+                    chk = make_cell_checkbox(chk_box, tooltip="只确认勾选的待办")
+                    cl = QHBoxLayout(chk_box)
+                    cl.setContentsMargins(8, 0, 0, 0)
+                    cl.addWidget(chk)
+                    self._act_checks.append((aid, chk))
+                    self.act_table.setCellWidget(i, 0, chk_box)
+                    chk.stateChanged.connect(self._update_flow)
 
-            t_item = QTableWidgetItem(str(a.get("title") or ""))
-            if a.get("description"):
-                t_item.setToolTip(str(a["description"]))
-            self.act_table.setItem(i, 1, t_item)
-            self.act_table.setItem(i, 2, QTableWidgetItem(str(a.get("assignee_name") or "未指派")))
+                t_item = QTableWidgetItem(str(a.get("title") or ""))
+                if a.get("description"):
+                    t_item.setToolTip(str(a["description"]))
+                self.act_table.setItem(i, 1, t_item)
+                self.act_table.setItem(i, 2, QTableWidgetItem(str(a.get("assignee_name") or "未指派")))
 
-            p_combo = ComboBox(self.act_table)
-            for code, lbl in PRIORITY_LABELS.items():
-                p_combo.addItem(lbl, userData=code)
-            for k in range(p_combo.count()):
-                if p_combo.itemData(k) == a.get("priority"):
-                    p_combo.setCurrentIndex(k)
-                    break
-            p_combo.currentIndexChanged.connect(lambda _idx, x=aid, cb=p_combo: self._quick_update_action(x, {"priority": cb.currentData()}))
-            self.act_table.setCellWidget(i, 3, p_combo)
+                p_combo = make_cell_combo(prio_options, a.get("priority"), self.act_table)
+                p_combo.currentIndexChanged.connect(lambda _idx, x=aid, cb=p_combo: self._quick_update_action(x, {"priority": cb.currentData()}))
+                self.act_table.setCellWidget(i, 3, p_combo)
 
-            s_combo = ComboBox(self.act_table)
-            for code, lbl in ACTION_STATUS_LABELS.items():
-                s_combo.addItem(lbl, userData=code)
-            for k in range(s_combo.count()):
-                if s_combo.itemData(k) == a.get("status"):
-                    s_combo.setCurrentIndex(k)
-                    break
-            s_combo.currentIndexChanged.connect(lambda _idx, x=aid, cb=s_combo: self._quick_update_action(x, {"status": cb.currentData()}))
-            self.act_table.setCellWidget(i, 4, s_combo)
+                s_combo = make_cell_combo(status_options, a.get("status"), self.act_table)
+                s_combo.currentIndexChanged.connect(lambda _idx, x=aid, cb=s_combo: self._quick_update_action(x, {"status": cb.currentData()}))
+                self.act_table.setCellWidget(i, 4, s_combo)
 
-            self.act_table.setItem(i, 5, QTableWidgetItem(str(a.get("due_date") or "—")))
+                self.act_table.setItem(i, 5, QTableWidgetItem(str(a.get("due_date") or "—")))
 
-            ts = a.get("source_timestamp")
-            row = source_row(self._segments, ts)
-            if row is not None:
-                segment = self._segments[row]
-                play = can_seek(self._meeting or {}, segment)
-                ts_btn = PushButton(("▶ " if play else "原句 ") + format_seconds(ts), self.act_table)
-                ts_btn.setToolTip(str(segment.get("text") or "查看对应转写"))
-                ts_btn.setFixedHeight(30)
-                ts_btn.clicked.connect(lambda _=False, sec=float(ts): self._seek_audio_from_action(sec))
-                self.act_table.setCellWidget(i, 6, ts_btn)
-            else:
-                self.act_table.setItem(i, 6, QTableWidgetItem(format_seconds(ts) if ts is not None else "—"))
+                ts = a.get("source_timestamp")
+                row = source_row(self._segments, ts)
+                if row is not None:
+                    segment = self._segments[row]
+                    play = can_seek(self._meeting or {}, segment)
+                    ts_btn = make_cell_button(
+                        ("▶ " if play else "原句 ") + format_seconds(ts),
+                        self.act_table,
+                        tooltip=str(segment.get("text") or "查看对应转写"),
+                        height=30,
+                    )
+                    ts_btn.clicked.connect(lambda _=False, sec=float(ts): self._seek_audio_from_action(sec))
+                    self.act_table.setCellWidget(i, 6, ts_btn)
+                else:
+                    self.act_table.setItem(i, 6, QTableWidgetItem(format_seconds(ts) if ts is not None else "—"))
 
-            ops = QWidget(self.act_table)
-            ops.setObjectName("TableCellWrap")
-            ol = QHBoxLayout(ops)
-            ol.setContentsMargins(4, 2, 4, 2)
-            ol.setSpacing(4)
-            be = TransparentToolButton(FIF.EDIT, ops)
-            be.clicked.connect(lambda _=False, item=a: self._edit_action_item(item))
-            bd = TransparentToolButton(FIF.DELETE, ops)
-            bd.clicked.connect(lambda _=False, x=aid: self._delete_action_item(x))
-            ol.addWidget(be)
-            ol.addWidget(bd)
-            self.act_table.setCellWidget(i, 7, ops)
+                self.act_table.setCellWidget(
+                    i, 7, make_crud_cell(
+                        lambda _=False, item=a: self._edit_action_item(item),
+                        lambda _=False, x=aid: self._delete_action_item(x),
+                        self.act_table,
+                    )
+                )
 
+        self._table_revs[2] += 1
         self._resize_timer.start(30)
 
     def _seek_audio_from_action(self, sec: float) -> None:
@@ -2567,6 +2509,12 @@ class WorkbenchInterface(QWidget):
             self._render_evidence((self._meeting or {}).get("agent_runs") or [])
             self.min_preview.setHtml(render_markdown_html(self.min_md_edit.toPlainText()))
             self.bi_min_src.setHtml(render_markdown_html(str(self._minutes.get("markdown_content") or "")))
+        if self._action_items:
+            self._render_action_items()
+        if self._last_diff_text is not None:
+            self.diff_browser.setHtml(format_diff_html(self._last_diff_text))
+        if self._qa_dialog is not None and self._qa_dialog.isVisible():
+            apply_surface_qss(self._qa_dialog)
 
     def shutdown(self) -> None:
         self._closing = True

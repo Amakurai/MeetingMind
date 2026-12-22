@@ -365,7 +365,7 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
           {[
             { id: 'all', label: `全部场景 (${meetings.length})` },
             { id: 'meeting', label: '项目会议' },
-            { id: 'classroom', label: '高校课堂' },
+            { id: 'classroom', label: '课程培训' },
             { id: 'interview', label: '客户访谈' },
           ].map((s) => (
             <button
@@ -581,7 +581,7 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
                 className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white"
               >
                 <option value="meeting">项目会议</option>
-                <option value="classroom">高校课堂</option>
+                <option value="classroom">课程培训</option>
                 <option value="interview">客户访谈</option>
               </select>
             </div>

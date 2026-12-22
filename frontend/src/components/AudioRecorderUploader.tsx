@@ -53,9 +53,9 @@ interface SpeechRecognitionInstance {
   stop: () => void;
 }
 
-const IMPORT_PLACEHOLDER = `[00:05] 林致远：大家好，今天我们评审 MeetingMind v2.1 新版本上线计划。
-[00:22] 陈思琪：Hybrid RAG 检索与智能术语挖掘接口已经就绪，召回准确率超过 92%。
-[00:40] 王昊然：音频能量切分与大屏同传字幕已联调完毕，建议周五前完成压测。`;
+const IMPORT_PLACEHOLDER = `[00:05] 张磊：大家好，今天确认仓储系统 v3.4 波次拣货和欧洲仓接口的联调进度。
+[00:22] 李敏：RabbitMQ 回执消费和幂等键校验已经联调完成，复核接口 P95 在 210ms 左右。
+[00:40] 王鹏：旧款扫码枪增加本地缓存队列后支持断网补传，建议周四前完成真机压测。`;
 
 function encodeMonoWav(audioBuffer: AudioBuffer): Blob {
   const numChannels = audioBuffer.numberOfChannels;

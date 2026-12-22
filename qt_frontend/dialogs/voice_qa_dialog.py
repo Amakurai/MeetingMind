@@ -332,7 +332,7 @@ class VoiceQADialog(QDialog):
         self.mic_btn.setToolTip("按一次开始说话，再按一次自动转写并提问")
         self.mic_btn.clicked.connect(self._toggle_voice_ask)
         self.sample_btn = PushButton(FIF.PLAY, "示例语音提问", self)
-        self.sample_btn.setToolTip("识别合成语音问题并查询本场待办，不使用麦克风")
+        self.sample_btn.setToolTip("使用内置示例语音提问并查询本场待办")
         self._question_audio = sample_recording().with_name("demo_question.wav")
         self.sample_btn.setVisible(self._question_audio.is_file() and asr_available(self._settings))
         self.sample_btn.clicked.connect(self._ask_sample)
@@ -443,6 +443,7 @@ class VoiceQADialog(QDialog):
 
     def _on_stream_done(self, question: str, card: _AssistantAnswerCard, data: dict[str, Any]) -> None:
         cancelled = data.get("status") == "cancelled"
+        self._client.mark_mutated()
         card.mark_done(ok=not cancelled, note="已手动停止" if cancelled else "回答完成")
         if card.answer_text.strip():
             self._history.append({"role": "user", "content": question})

@@ -260,7 +260,7 @@ def test_knowledge_rag_search_and_admin_connectivity(qtbot, live_pyqt_server: st
         kb.refresh_data()
         qtbot.waitUntil(lambda: kb.docs_table.rowCount() >= 1, timeout=8000)
 
-        kb.rag_input.setText("RAG")
+        kb.rag_input.setText("WMS")
         kb._run_rag_search()
         qtbot.waitUntil(
             lambda: (not kb.rag_scroll.isHidden())
@@ -432,11 +432,11 @@ def test_demo_minutes_review_and_followup(qtbot, live_pyqt_server: str, monkeypa
         assert len(json.loads(original["decisions_json"])) == len(json.loads(original["risks_json"])) == 1
         assert original["current_version"] == 1
         evidence = wb.evidence_browser.toPlainText()
-        assert "会议大脑 → MeetingMind" in evidence and "检索到的资料" in evidence
+        assert "仓储系统 → WMS" in evidence and "检索到的资料" in evidence
         assert "整理 → 纠偏 → 检索 → 纪要 → 待办" in evidence
         assert len(wb._act_checks) == 2
         wb._switch_minutes_mode(1)
-        summary = "在教室试用双语字幕，网络不稳定时使用备用录音。"
+        summary = "本周先在华东仓上线新版扫码入库，扫码枪断网时启用离线扫码方案。"
         wb.card_summary_edit.setPlainText(summary)
         assert wb.has_unsaved_or_recording and not wb.can_change_meeting()
         wb.min_save_btn.click()
@@ -452,7 +452,7 @@ def test_demo_minutes_review_and_followup(qtbot, live_pyqt_server: str, monkeypa
         qa.ask_question("请问这次会议有哪些代办事项，分别由谁负责？")
         qtbot.waitUntil(lambda: bool(qa._history) and qa.send_btn.isEnabled(), timeout=12000)
         assert len(qa._current_card._sql_data["rows"]) == 2
-        assert all(name in qa._current_card.answer_text for name in ("王老师", "李老师"))
+        assert all(name in qa._current_card.answer_text for name in ("张经理", "王主管"))
         qa.close()
         wb.go_to("actions")
         first, second = [aid for aid, _ in wb._act_checks]
@@ -523,3 +523,136 @@ def test_demo_live_text_preserves_translation_and_proofread(qtbot, live_pyqt_ser
     finally:
         wb.shutdown()
         client.close()
+
+
+def test_module_switch_optimizations_and_lazy_rendering(qtbot, live_pyqt_server: str) -> None:
+    """Verify disabled switch animation, mutation_seq tracking, stale-skip refresh, lazy admin tabs, and theme refresh."""
+    from qt_frontend.main_window import MeetingMindMainWindow
+    from qt_frontend.theme import cached_fluent_icon
+    from qfluentwidgets import FluentIcon as FIF, isDarkTheme
+
+    win = MeetingMindMainWindow(live_pyqt_server, dark=False, auto_load=True)
+    qtbot.addWidget(win)
+    try:
+        assert win.stackedWidget.isAnimationEnabled() is False
+        qtbot.waitUntil(lambda: win.meetings_view.table.rowCount() >= 6, timeout=8000)
+
+        # Read-only requests & search must not bump mutation_seq
+        seq0 = win.client.mutation_seq
+        _ = win.client.list_meetings()
+        _ = win.client.search_knowledge("RAG")
+        assert win.client.mutation_seq == seq0
+
+        # Navigate across Knowledge & Admin to populate initial caches
+        win.switchTo(win.knowledge_view)
+        qtbot.waitUntil(lambda: win.knowledge_view.docs_table.rowCount() >= 1, timeout=8000)
+        win.switchTo(win.admin_view)
+        qtbot.waitUntil(lambda: win.admin_view.org_table.rowCount() >= 1, timeout=8000)
+
+        # Hidden admin tabs are lazily deferred until visited
+        assert 1 in win.admin_view._dirty_tabs
+        for key, idx, table_attr in (
+            ("rooms", 1, "room_table"),
+            ("participants", 2, "part_table"),
+            ("meetings", 3, "mtg_table"),
+            ("minutes", 4, "min_table"),
+            ("actions", 5, "act_table"),
+            ("runs", 6, "run_table"),
+        ):
+            win.admin_view.pivot.setCurrentItem(key)
+            win.admin_view.stack.setCurrentIndex(idx)
+            assert idx not in win.admin_view._dirty_tabs
+            assert getattr(win.admin_view, table_attr).rowCount() >= 1
+
+        # Revisiting views without mutations skips redundant refresh_data calls
+        calls = {"meetings": 0, "knowledge": 0, "admin": 0}
+        orig_m = win.meetings_view.refresh_data
+        orig_k = win.knowledge_view.refresh_data
+        orig_a = win.admin_view.refresh_data
+        win.meetings_view.refresh_data = lambda: (calls.__setitem__("meetings", calls["meetings"] + 1), orig_m())[1]  # type: ignore[method-assign]
+        win.knowledge_view.refresh_data = lambda: (calls.__setitem__("knowledge", calls["knowledge"] + 1), orig_k())[1]  # type: ignore[method-assign]
+        win.admin_view.refresh_data = lambda: (calls.__setitem__("admin", calls["admin"] + 1), orig_a())[1]  # type: ignore[method-assign]
+
+        win.switchTo(win.meetings_view)
+        win.switchTo(win.knowledge_view)
+        win.switchTo(win.admin_view)
+        assert calls == {"meetings": 0, "knowledge": 0, "admin": 0}
+
+        # Mutating via win.client bumps mutation_seq and invalidates cached views on switch
+        created = win.client.create_meeting({"title": "模块切换缓存失效测试会议", "language": "zh", "target_language": "en"})
+        assert win.client.mutation_seq == seq0 + 1
+        win.switchTo(win.meetings_view)
+        qtbot.waitUntil(lambda: calls["meetings"] == 1, timeout=4000)
+        qtbot.waitUntil(
+            lambda: any(
+                win.meetings_view.table.item(r, 0) is not None
+                and win.meetings_view.table.item(r, 0).text() == "模块切换缓存失效测试会议"
+                for r in range(win.meetings_view.table.rowCount())
+            ),
+            timeout=8000,
+        )
+        win.switchTo(win.admin_view)
+        qtbot.waitUntil(lambda: calls["admin"] == 1, timeout=4000)
+        qtbot.waitUntil(lambda: not win.admin_view._dirty_tabs or 6 not in win.admin_view._dirty_tabs, timeout=8000)
+        win.client.delete_meeting(int(created["id"]))
+        assert win.client.mutation_seq == seq0 + 2
+
+        # Theme toggle updates cached icons and tags cleanly
+        light_icon = cached_fluent_icon(FIF.EDIT, 15)
+        initial_dark = isDarkTheme()
+        win.toggle_app_theme()
+        assert isDarkTheme() is (not initial_dark)
+        dark_icon = cached_fluent_icon(FIF.EDIT, 15)
+        assert light_icon is not dark_icon
+        win.toggle_app_theme()
+        assert isDarkTheme() is initial_dark
+    finally:
+        win.close()
+
+
+def test_reset_workspace_resets_workbench_and_dialog_guards(qtbot, live_pyqt_server: str) -> None:
+    """Verify workspace reset clears deleted meeting state, dialog table guards, closed client retry, and caption close."""
+    from PyQt6.QtWidgets import QAbstractItemView
+
+    from qt_frontend.api_client import BackendClient
+    from qt_frontend.dialogs.knowledge_dialogs import _GlossarySuggestDialog
+    from qt_frontend.main_window import MeetingMindMainWindow
+
+    win = MeetingMindMainWindow(live_pyqt_server, dark=False, auto_load=True)
+    qtbot.addWidget(win)
+    try:
+        qtbot.waitUntil(lambda: win.meetings_view.table.rowCount() >= 6, timeout=8000)
+        created = win.client.create_meeting({"title": "待重置清理测试会议", "language": "zh", "target_language": "en"})
+        mid = int(created["id"])
+        assert win.open_meeting(mid) is True
+        qtbot.waitUntil(lambda: win.workbench_view._meeting_id == mid and win.workbench_view._meeting is not None, timeout=8000)
+
+        # Open and close floating caption cleanly
+        win.workbench_view.open_floating_caption()
+        fc = win.workbench_view._floating_win
+        assert fc is not None
+        fc.close()
+        assert fc._closing is True
+        assert fc._ws_worker is None
+
+        # Simulate workspace reset while deleted meeting is active
+        win.client.delete_meeting(mid)
+        win._on_demo_reset()
+        wb = win.workbench_view
+        assert wb._meeting_id is None
+        assert wb._meeting is None
+        assert wb.body.currentIndex() == 1
+
+        # Glossary suggestion dialog table must be read-only and row-selectable
+        sug_dlg = _GlossarySuggestDialog(win.client, [], on_adopted=lambda: None, parent=win)
+        qtbot.addWidget(sug_dlg)
+        assert sug_dlg.table.editTriggers() == QAbstractItemView.EditTrigger.NoEditTriggers
+        assert sug_dlg.table.selectionBehavior() == QAbstractItemView.SelectionBehavior.SelectRows
+        sug_dlg.close()
+
+        # Closed BackendClient falls back to a transient httpx.Client without raising RuntimeError
+        tmp_client = BackendClient(live_pyqt_server)
+        tmp_client.close()
+        assert tmp_client.health().get("status") == "ok"
+    finally:
+        win.close()

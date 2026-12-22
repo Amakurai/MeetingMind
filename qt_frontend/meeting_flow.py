@@ -7,18 +7,18 @@ from pathlib import Path
 from typing import Any
 
 
-SAMPLE_TITLE = "双语字幕课堂测试"
-SAMPLE_TEXT = """主持人：大家好，今天讨论会议大脑的课堂测试。
-主持人：我们决定，先在教室试用双语字幕。
-主持人：当前的风险是网络不稳定。
-主持人：请王老师在周五前提交测试报告。
-主持人：请李老师在周四前准备备用录音。"""
+SAMPLE_TITLE = "华东仓接口联调碰头会"
+SAMPLE_TEXT = """主持人：大家好，今天确认仓储系统的新版扫码入库上线安排。
+主持人：我们决定，本周先在华东仓上线新版扫码入库。
+主持人：当前的风险是旧款扫码枪偶尔断网。
+主持人：请张经理在周五前提交接口测试报告。
+主持人：请王主管在周四前准备离线扫码方案。"""
 
 
 def sample_recording() -> Path:
     if getattr(sys, "frozen", False):
-        return Path(sys._MEIPASS) / "demo_wavs" / "demo_lesson.wav"
-    return Path(__file__).resolve().parents[1] / "backend" / "uploads" / "demo_lesson.wav"
+        return Path(sys._MEIPASS) / "demo_wavs" / "demo_sample_meeting.wav"
+    return Path(__file__).resolve().parents[1] / "backend" / "uploads" / "demo_sample_meeting.wav"
 
 
 def asr_available(settings: dict[str, Any]) -> bool:
@@ -51,8 +51,8 @@ def is_reference(text: str | None) -> bool:
 
 
 def is_seed_audio(meeting: dict[str, Any]) -> bool:
-    # The original examples pair a short synthesized clip with a much longer
-    # hand-written transcript. Only a fresh recognition has aligned timestamps.
+    # Seeded meetings pair a short synthesized clip with a longer sample
+    # transcript. Only a fresh recognition has aligned timestamps.
     path = Path(meeting.get("audio_file_path") or "")
     return path.name.startswith("demo_meeting_") and any(
         seg.get("source") == "audio" for seg in meeting.get("transcripts", [])

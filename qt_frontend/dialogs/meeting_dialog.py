@@ -86,7 +86,7 @@ class MeetingEditDialog(MessageBoxBase):
 
         # Title
         self.title_edit = LineEdit(body)
-        self.title_edit.setPlaceholderText("例如：AI 会议系统架构评审会")
+        self.title_edit.setPlaceholderText("例如：Q2 仓储接口联调评审会")
         if meeting:
             self.title_edit.setText(str(meeting.get("title") or ""))
         form.addRow("会议标题 *", self.title_edit)

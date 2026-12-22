@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any, Callable
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -23,7 +28,7 @@ from qfluentwidgets import (
 )
 
 from qt_frontend.api_client import ApiError, TaskWorker
-from qt_frontend.theme import make_vline, ui_font
+from qt_frontend.theme import cached_fluent_icon, make_vline, ui_font
 
 
 def format_error(err: Any) -> str:
@@ -253,3 +258,98 @@ class PaginationBar(QWidget):
             self.current_page += 1
             self._sync_ui()
             self.page_changed.emit(self.current_page)
+
+
+@contextmanager
+def freeze_table(table: QWidget):
+    """Temporarily suspend repaints while rebuilding table rows/cell widgets."""
+    prev = table.updatesEnabled()
+    table.setUpdatesEnabled(False)
+    try:
+        yield
+    finally:
+        table.setUpdatesEnabled(prev)
+
+
+def make_cell_button(
+    text: str,
+    parent: QWidget | None = None,
+    *,
+    tooltip: str = "",
+    height: int = 26,
+) -> QPushButton:
+    btn = QPushButton(text, parent)
+    btn.setObjectName("CellActionBtn")
+    btn.setFixedHeight(height)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    return btn
+
+
+def make_cell_icon_button(
+    icon: Any,
+    parent: QWidget | None = None,
+    *,
+    tooltip: str = "",
+    size: int = 28,
+    icon_size: int = 15,
+) -> QToolButton:
+    btn = QToolButton(parent)
+    btn.setObjectName("CellIconBtn")
+    btn.setIcon(cached_fluent_icon(icon, icon_size))
+    btn.setIconSize(QSize(icon_size, icon_size))
+    btn.setFixedSize(size, size)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    return btn
+
+
+def make_cell_checkbox(parent: QWidget | None = None, *, tooltip: str = "") -> QCheckBox:
+    chk = QCheckBox("", parent)
+    chk.setObjectName("CellCheckBox")
+    chk.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tooltip:
+        chk.setToolTip(tooltip)
+    return chk
+
+
+def make_cell_combo(
+    items: list[tuple[str, Any]],
+    current_data: Any,
+    parent: QWidget | None = None,
+) -> QComboBox:
+    combo = QComboBox(parent)
+    combo.setObjectName("CellCombo")
+    selected_idx = -1
+    for idx, (label, data) in enumerate(items):
+        combo.addItem(label, data)
+        if data == current_data:
+            selected_idx = idx
+    if selected_idx >= 0:
+        combo.setCurrentIndex(selected_idx)
+    return combo
+
+
+def make_crud_cell(
+    on_edit: Callable[..., Any],
+    on_del: Callable[..., Any],
+    parent: QWidget | None = None,
+    *,
+    edit_tip: str = "编辑",
+    del_tip: str = "删除",
+) -> QWidget:
+    box = QWidget(parent)
+    box.setObjectName("TableCellWrap")
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(4, 2, 4, 2)
+    lay.setSpacing(6)
+    b_edit = make_cell_icon_button(FIF.EDIT, box, tooltip=edit_tip)
+    b_edit.clicked.connect(on_edit)
+    b_del = make_cell_icon_button(FIF.DELETE, box, tooltip=del_tip)
+    b_del.clicked.connect(on_del)
+    lay.addWidget(b_edit)
+    lay.addWidget(b_del)
+    lay.addStretch(1)
+    return box

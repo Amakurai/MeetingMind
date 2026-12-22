@@ -20,9 +20,9 @@ const rooms: MeetingRoom[] = [
 ];
 
 const participants: Participant[] = [
-  { id: 101, name: '林致远', role_title: '产品总监', department: '产品部', organization_id: 2 },
-  { id: 102, name: '陈思琪', role_title: '算法架构师', department: '算法部', organization_id: 1 },
-  { id: 103, name: '王昊然', role_title: '前端负责人', department: '研发部', organization_id: 1 },
+  { id: 101, name: '张磊', role_title: '产品经理', department: '产品部', organization_id: 2 },
+  { id: 102, name: '李敏', role_title: '后端架构师', department: '研发部', organization_id: 1 },
+  { id: 103, name: '王鹏', role_title: '终端研发', department: '研发部', organization_id: 1 },
 ];
 
 const templates: MeetingTemplate[] = [
@@ -44,7 +44,7 @@ const initialMeeting: Meeting = {
   template_id: 201,
   template_name: '研发周会模板',
   host_id: 101,
-  host_name: '林致远',
+  host_name: '张磊',
   scheduled_start: '2026-12-21T02:03:00.000000',
   participants: [
     { id: 1, participant_id: 101, participant: participants[0] },
@@ -184,8 +184,8 @@ it('后台会议管理支持新建会议并提交完整字段与参会人', asyn
   fireEvent.change(screen.getByLabelText('主持人'), { target: { value: '102' } });
   fireEvent.change(screen.getByLabelText('会议开始时间'), { target: { value: '2026-12-22T14:30' } });
 
-  // Uncheck the third default-selected participant (王昊然)
-  const wangCheckbox = screen.getByRole('checkbox', { name: /王昊然/ });
+  // Uncheck the third default-selected participant (王鹏)
+  const wangCheckbox = screen.getByRole('checkbox', { name: /王鹏/ });
   expect((wangCheckbox as HTMLInputElement).checked).toBe(true);
   fireEvent.click(wangCheckbox);
 
@@ -224,17 +224,17 @@ it('后台会议管理支持编辑已有会议，正确回填本地时间与参�
     formatLocalDateTimeInput(new Date('2026-12-21T02:03:00Z'))
   );
 
-  const linBox = within(dialog).getByRole('checkbox', { name: /林致远/ }) as HTMLInputElement;
-  const chenBox = within(dialog).getByRole('checkbox', { name: /陈思琪/ }) as HTMLInputElement;
-  const wangBox = within(dialog).getByRole('checkbox', { name: /王昊然/ }) as HTMLInputElement;
-  expect(linBox.checked).toBe(true);
-  expect(chenBox.checked).toBe(true);
+  const zhangBox = within(dialog).getByRole('checkbox', { name: /张磊/ }) as HTMLInputElement;
+  const liBox = within(dialog).getByRole('checkbox', { name: /李敏/ }) as HTMLInputElement;
+  const wangBox = within(dialog).getByRole('checkbox', { name: /王鹏/ }) as HTMLInputElement;
+  expect(zhangBox.checked).toBe(true);
+  expect(liBox.checked).toBe(true);
   expect(wangBox.checked).toBe(false);
 
   fireEvent.change(within(dialog).getByLabelText('会议标题 *'), { target: { value: '架构评审终稿' } });
   fireEvent.change(within(dialog).getByLabelText('会议室'), { target: { value: '11' } });
   fireEvent.change(within(dialog).getByLabelText('会议状态'), { target: { value: 'completed' } });
-  fireEvent.click(chenBox); // remove 102
+  fireEvent.click(liBox); // remove 102
   fireEvent.click(wangBox); // add 103
 
   fireEvent.click(within(dialog).getByRole('button', { name: '保存会议' }));

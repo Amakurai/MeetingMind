@@ -28,7 +28,6 @@ htmlcov/
 # PyInstaller build outputs (distributed via GitHub Releases)
 dist/
 *.manifest
-/双击启动新版演示.lnk
 
 # Frontend / Node
 frontend/node_modules/

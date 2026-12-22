@@ -54,9 +54,9 @@ def test_full_end_to_end_meeting_lifecycle(
     org = client.post(
         "/api/admin/organizations",
         json={
-            "name": "星云智研联调中心",
-            "code": "E2E-NEBULA",
-            "description": "端到端全链路验收组织",
+            "name": "联拓联调中心",
+            "code": "E2E-LT",
+            "description": "端到端全链路测试组织",
         },
     )
     assert org.status_code == 201, org.text
@@ -79,12 +79,12 @@ def test_full_end_to_end_meeting_lifecycle(
     p1 = client.post(
         "/api/admin/participants",
         json={
-            "name": "林致远",
-            "email": "zhiyuan.lin@e2e.local",
-            "role_title": "产品总监",
+            "name": "张磊",
+            "email": "lei.zhang@e2e.local",
+            "role_title": "产品经理",
             "department": "产品部",
-            "aliases": "林总,Leo",
-            "expertise": "产品路线图,商业化",
+            "aliases": "张经理,Leo",
+            "expertise": "WMS,需求规划",
             "organization_id": org_id,
         },
     )
@@ -94,12 +94,12 @@ def test_full_end_to_end_meeting_lifecycle(
     p2 = client.post(
         "/api/admin/participants",
         json={
-            "name": "陈思琪",
-            "email": "siqi.chen@e2e.local",
-            "role_title": "算法架构师",
+            "name": "李敏",
+            "email": "min.li@e2e.local",
+            "role_title": "后端架构师",
             "department": "算法部",
-            "aliases": "思琪,Sophia",
-            "expertise": "Hybrid RAG,BM25,Agent",
+            "aliases": "敏姐,Mina",
+            "expertise": "PostgreSQL,RabbitMQ,WMS",
             "organization_id": org_id,
         },
     )
@@ -212,7 +212,7 @@ def test_full_end_to_end_meeting_lifecycle(
         files={"file": ("e2e_meeting.wav", sample_wav_bytes, "audio/wav")},
         data={
             "language": "zh",
-            "speaker_hints": "林致远,陈思琪",
+            "speaker_hints": "张磊,李敏",
             "replace_existing": "false",
         },
     )
@@ -231,18 +231,18 @@ def test_full_end_to_end_meeting_lifecycle(
         f"/api/meetings/{meeting_id}/transcripts/realtime",
         json=[
             {
-                "speaker_name": "林致远",
+                "speaker_name": "张磊",
                 "text": "嗯，那个，我们决定周五前完成海布瑞德拉格与发斯特API的全链路验收并发布 V2.0 正式版。",
                 "language": "zh",
             },
             {
-                "speaker_name": "陈思琪",
-                "text": "就是说，风险点在于高并发下外网大模型超时可能导致阻塞，我负责在本周四前补充离线降级压测报告并提交给林致远审阅。",
+                "speaker_name": "李敏",
+                "text": "就是说，风险点在于高并发下外网大模型超时可能导致阻塞，我负责在本周四前补充离线降级压测报告并提交给张磊审阅。",
                 "language": "zh",
             },
             {
-                "speaker_name": "林致远",
-                "text": "好的，请陈思琪下周一前跟进 SQL Agent 防注入白名单测试与邮件通知模板确认。",
+                "speaker_name": "张磊",
+                "text": "好的，请李敏下周一前跟进 SQL Agent 防注入白名单测试与邮件通知模板确认。",
                 "language": "zh",
             },
         ],
@@ -259,7 +259,7 @@ def test_full_end_to_end_meeting_lifecycle(
         ws.send_json(
             {
                 "type": "transcript",
-                "speaker_name": "陈思琪",
+                "speaker_name": "李敏",
                 "text": "决议通过：同意将 Hybrid RAG 索引重建接入文档上传钩子。",
                 "language": "zh",
             }
@@ -347,7 +347,7 @@ def test_full_end_to_end_meeting_lifecycle(
             "markdown_content": v2_markdown,
             "status": "reviewed",
             "change_note": "人工补充签字发布节点",
-            "created_by": "林致远",
+            "created_by": "张磊",
         },
     )
     assert edit_resp.status_code == 200, edit_resp.text
@@ -447,8 +447,8 @@ def test_full_end_to_end_meeting_lifecycle(
     assert email_resp.status_code == 200, email_resp.text
     draft = email_resp.json()
     assert draft["meeting_id"] == meeting_id
-    assert "zhiyuan.lin@e2e.local" in draft["recipients"]
-    assert "siqi.chen@e2e.local" in draft["recipients"]
+    assert "lei.zhang@e2e.local" in draft["recipients"]
+    assert "min.li@e2e.local" in draft["recipients"]
     assert len(draft["body_markdown"]) > 40
 
     drafts_list = client.get(f"/api/agent/meetings/{meeting_id}/email-drafts")

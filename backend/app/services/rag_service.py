@@ -57,7 +57,7 @@ ALL_KNOWLEDGE_CATEGORIES: tuple[str, ...] = (
 
 SCENE_KEYWORDS: dict[str, str] = {
     "meeting": "企业会议 周会 技术评审 研发对齐 meeting",
-    "classroom": "高校课堂 课程 教学 讲座 笔记 classroom",
+    "classroom": "课程讲座 培训 研讨 笔记 实训 classroom",
     "interview": "客户访谈 需求调研 用户访谈 投研 interview",
 }
 
@@ -90,6 +90,33 @@ BUILTIN_PROTECTED_TERMS: tuple[str, ...] = (
     "react",
     "typescript",
     "pagedattention",
+    "postgresql",
+    "rabbitmq",
+    "redis",
+    "mvcc",
+    "wal",
+    "wms",
+    "sku",
+    "erp",
+    "asn",
+    "ddp",
+    "vat",
+    "uat",
+    "rca",
+    "edi",
+    "webhook",
+    "oauth2",
+    "grafana",
+    "prometheus",
+    "iso 27001",
+    "gdpr",
+    "blue-green",
+    "on-premise",
+    "audit trail",
+    "idempotency",
+    "deadlock",
+    "sharding",
+    "reconciliation",
 )
 
 EN_STOPWORDS: frozenset[str] = frozenset(
@@ -1952,406 +1979,11 @@ def invalidate_index() -> None:
     invalidate_rag_cache()
 
 
-# ---------------------------------------------------------------------------
-# Smart Glossary Term Mining & One-Click Suggestion Engine
-# ---------------------------------------------------------------------------
-_KNOWN_TECH_TERMS: dict[str, tuple[str, str, str]] = {
-    "rag": ("检索增强生成", "AI算法", "R A G,拉格,rag"),
-    "hybrid rag": ("混合检索增强生成", "AI算法", "海布瑞德RAG,混合拉格,hybrid rag"),
-    "graphrag": ("图谱增强检索生成", "AI算法", "图RAG,格拉夫RAG,graph rag"),
-    "grpc": ("高性能远程过程调用框架", "后端架构", "G R P C,吉RPC,g rpc,grpc"),
-    "oauth2": ("开放授权协议 2.0", "安全合规", "OAuth 2.0,欧奥斯2,oauth2"),
-    "oauth": ("开放授权协议", "安全合规", "O Auth,欧奥斯,oauth"),
-    "transformer": ("Transformer 自注意力神经网络架构", "AI算法", "川斯佛默,变形金刚架构,transformer"),
-    "kubernetes": ("云原生容器编排平台", "云原生架构", "K8s,库伯内提斯,kubernetes"),
-    "k8s": ("Kubernetes 容器编排集群", "云原生架构", "K 8 S,K八S,k8s"),
-    "redis": ("高性能内存键值缓存数据库", "后端工程", "瑞迪斯,雷迪斯,redis"),
-    "kafka": ("分布式高吞吐事件流消息队列", "分布式系统", "卡夫卡,kafka"),
-    "webrtc": ("实时音视频通信协议", "语音技术", "韦伯RTC,web rtc,webrtc"),
-    "vllm": ("高吞吐大模型推理服务引擎", "AI系统架构", "V L L M,微LLM,vllm"),
-    "lora": ("低秩自适应参数高效微调", "AI算法", "劳拉微调,罗拉微调,lora"),
-    "qlora": ("量化低秩自适应微调", "AI算法", "Q劳拉,量化LoRA,qlora"),
-    "pagedattention": ("分页注意力显存管理算法", "AI系统架构", "分页注意力,paged attention"),
-    "continuous batching": ("连续动态批处理调度", "AI系统架构", "连续批处理,动态批处理"),
-    "prometheus": ("云原生时序监控与告警系统", "云原生架构", "普罗米修斯,prometheus"),
-    "opentelemetry": ("云原生分布式链路可观测性框架", "云原生架构", "OTel,可观测性框架,opentelemetry"),
-    "dicom": ("医学数字成像与通信标准", "医学影像", "戴康,医学影像格式,dicom"),
-    "mtls": ("双向传输层安全认证", "安全合规", "M T L S,双向TLS,mtls"),
-    "rbac": ("基于角色的访问控制", "安全合规", "R B A C,阿巴克,rbac"),
-    "jwt": ("JSON 网络认证令牌", "安全合规", "J W T,杰WT,jwt"),
-    "qps": ("每秒查询请求吞吐量", "性能指标", "Q P S,每秒请求数,qps"),
-    "tps": ("每秒事务处理量", "性能指标", "T P S,每秒事务数,tps"),
-    "p99": ("99分位尾延迟指标", "性能指标", "P九九,99线延迟,p99"),
-    "ttft": ("大模型首字输出延迟", "性能指标", "T T F T,首Token延迟,ttft"),
-    "hipaa": ("医疗健康数据隐私合规法案", "医疗合规", "希帕法案,hipaa"),
-    "gdpr": ("欧盟通用数据保护条例", "安全合规", "G D P R,欧盟隐私条例,gdpr"),
-    "zero trust": ("零信任安全架构", "安全合规", "零信任,zero trust"),
-    "service mesh": ("微服务网格治理架构", "云原生架构", "服务网格,service mesh"),
-    "istio": ("云原生服务网格控制面", "云原生架构", "伊斯提奥,istio"),
-    "envoy": ("高性能云原生边缘与服务代理", "云原生架构", "恩沃伊,envoy"),
-    "mcp": ("模型上下文协议", "AI Agent", "M C P,模型上下文,mcp"),
-    "langgraph": ("图状态机 Agent 编排框架", "AI Agent", "朗格拉夫,lang graph"),
-    "langchain": ("大模型应用编排框架", "AI Agent", "朗链,lang chain"),
-    "tensorrt": ("NVIDIA 深度学习推理加速引擎", "AI系统架构", "腾森RT,tensor rt"),
-    "cuda": ("GPU 通用并行计算架构", "AI系统架构", "库达,cuda"),
-    "pytorch": ("PyTorch 深度学习框架", "AI算法", "派托奇,pytorch"),
-    "onnx": ("开放神经网络交换格式", "AI算法", "欧尼克斯,onnx"),
-    "docker": ("轻量级应用容器引擎", "云原生架构", "多克,道客,docker"),
-    "postgresql": ("企业级开源关系型数据库", "后端工程", "PG数据库,波斯特SQL,postgres"),
-    "elasticsearch": ("分布式全文检索引擎", "信息检索", "ES检索引擎,elastic search"),
-    "graphql": ("强类型图查询 API 规范", "前后端通信", "格拉夫QL,graph ql"),
-    "typescript": ("静态类型 JavaScript 超集", "前端工程", "TS语言,type script"),
-    "react": ("声明式前端用户界面框架", "前端工程", "瑞艾克特,react"),
-    "fastapi": ("FastAPI 异步 Web 框架", "后端工程", "法斯特API,fast api,fastapi"),
-    "sqlite": ("SQLite 嵌入式关系数据库", "后端工程", "西口莱特,S Q Lite,sqlite"),
-    "websocket": ("全双工实时通信协议", "前后端通信", "韦伯索克特,web socket,websocket"),
-    "sse": ("服务器推送事件流", "前后端通信", "S S E,爱思爱思E,sse"),
-    "sla": ("服务等级协议", "企业交付", "S L A,服务可用性协议,sla"),
-    "poc": ("概念验证试点部署", "企业交付", "P O C,皮欧西,poc"),
-    "asr": ("自动语音识别技术", "语音技术", "A S R,语音转文字,asr"),
-    "vad": ("语音活动检测", "语音技术", "V A D,端点检测,vad"),
-    "llm": ("大语言模型", "AI算法", "L L M,大模型,llm"),
-    "vlm": ("视觉语言多模态大模型", "AI算法", "V L M,视觉大模型,vlm"),
-    "rlhf": ("基于人类反馈的强化学习对齐", "AI算法", "R L H F,人类反馈强化学习,rlhf"),
-    "dpo": ("直接偏好优化对齐算法", "AI算法", "D P O,偏好优化,dpo"),
-    "moe": ("混合专家模型架构", "AI算法", "M O E,混合专家,moe"),
-    "vit": ("视觉 Transformer 神经网络", "医学影像", "V i T,视觉变换器,vit"),
-    "fp8": ("8位浮点低精度推理量化", "AI系统架构", "F P 8,8位浮点,fp8"),
-    "bf16": ("Brain Float 16 混合精度格式", "AI系统架构", "B F 16,脑浮点16,bf16"),
-    "hbm3": ("第三代高带宽显存", "AI系统架构", "H B M 3,高带宽显存,hbm3"),
-    "ci/cd": ("持续集成与持续交付流水线", "云原生架构", "C I C D,持续集成,cicd"),
-    "circuit breaker": ("分布式微服务熔断器模式", "云原生架构", "熔断器,circuit breaker"),
-    "rate limiting": ("高并发接口限流保护机制", "后端架构", "接口限流,令牌桶限流"),
-    "quantization": ("大模型权重量化压缩技术", "AI算法", "模型量化,INT4量化,quantization"),
-    "distillation": ("大模型知识蒸馏技术", "AI算法", "知识蒸馏,模型蒸馏,distillation"),
-    "hallucination": ("大模型事实幻觉现象", "AI算法", "模型幻觉,事实幻觉,hallucination"),
-    "embedding": ("稠密语义向量嵌入表示", "信息检索", "向量嵌入,词向量,embedding"),
-    "reranker": ("检索结果交叉编码精排模型", "信息检索", "精排模型,重排序,reranker"),
-    "okr": ("目标与关键成果管理体系", "研发管理", "O K R,okr"),
-    "kpi": ("关键绩效考核指标", "研发管理", "K P I,kpi"),
-    "roi": ("投资回报率指标", "商业与金融", "R O I,投入产出比,roi"),
-    "sso": ("企业级单点登录认证", "安全合规", "S S O,单点登录,sso"),
-    "oidc": ("OpenID Connect 身份认证层", "安全合规", "O I D C,oidc"),
-    "waf": ("Web 应用安全防火墙", "安全合规", "W A F,应用防火墙,waf"),
-    "cdn": ("全球内容分发加速网络", "云原生架构", "C D N,内容分发网络,cdn"),
-    "ecapa-tdnn": ("声纹识别与说话人嵌入模型", "语音技术", "ECAPA,声纹模型,ecapa tdnn"),
-}
 
-_SUGGEST_EN_EXCLUDED: frozenset[str] = frozenset(
-    {
-        "the", "this", "that", "these", "those", "with", "from", "into", "over", "under",
-        "about", "after", "before", "between", "during", "through", "where", "which",
-        "while", "when", "what", "who", "whom", "whose", "there", "here", "then", "than",
-        "have", "has", "had", "will", "would", "should", "could", "might", "must", "shall",
-        "been", "being", "also", "very", "just", "only", "more", "most", "some", "such",
-        "each", "every", "both", "other", "another", "first", "second", "third", "next",
-        "last", "good", "great", "best", "high", "low", "new", "old", "big", "small",
-        "hello", "everyone", "thanks", "thank", "please", "sorry", "welcome", "today",
-        "tomorrow", "yesterday", "monday", "tuesday", "wednesday", "thursday", "friday",
-        "saturday", "sunday", "january", "february", "march", "april", "june", "july",
-        "august", "september", "october", "november", "december", "week", "month", "year",
-        "meeting", "summary", "report", "update", "notes", "note", "team", "project",
-        "system", "plan", "task", "item", "action", "issue", "risk", "decision", "status",
-        "ok", "yes", "no", "id", "vs", "am", "pm", "mr", "ms", "mrs", "dr", "prof",
-        "alpha", "beta", "final", "draft", "version", "demo", "test", "user", "admin",
-        "data", "file", "code", "time", "part", "step", "list", "view", "page", "mode",
-        "true", "false", "null", "none", "http", "https", "www", "com", "cn", "org",
-    }
+
+# Re-export glossary mining helpers for backward compatibility.
+from app.services.glossary_miner import (
+    _KNOWN_TECH_TERMS,
+    _infer_term_category,
+    suggest_glossary_terms,
 )
-
-_EN_TERM_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Multi-word capitalized technical phrases (e.g., Continuous Batching, Zero Trust, Service Mesh)
-    re.compile(
-        r"(?<![A-Za-z0-9])(?:[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,2})(?![A-Za-z0-9])"
-    ),
-    # Hyphenated / slashed technical compounds (e.g., Text-to-SQL, CI/CD, ECAPA-TDNN, Llama-3)
-    re.compile(
-        r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)+(?![A-Za-z0-9])"
-    ),
-    # CamelCase / PascalCase / mixed-case tech names (e.g., gRPC, FastAPI, vLLM, PyTorch, GraphRAG, OAuth2, mTLS)
-    re.compile(
-        r"(?<![A-Za-z0-9])(?:[a-z]{1,4}[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z][A-Za-z]*\d+[A-Za-z0-9]*)(?![A-Za-z0-9])"
-    ),
-    # Uppercase acronyms (2-10 chars, e.g., RAG, SLA, QPS, DICOM, HIPAA, RBAC, JWT, MCP)
-    re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,10}(?![A-Za-z0-9])"),
-    # Capitalized standalone tech words (e.g., Transformer, Kubernetes, Prometheus, Redis, Kafka, Quantization)
-    re.compile(r"(?<![A-Za-z0-9])[A-Z][a-z]{4,}(?![A-Za-z0-9])"),
-)
-
-_ZH_DOMAIN_SUFFIXES: tuple[str, ...] = (
-    "负载均衡", "弹性扩容", "知识图谱", "注意力机制", "动态批处理", "声纹识别",
-    "架构", "算法", "模型", "引擎", "协议", "沙箱", "网关", "集群", "缓存",
-    "调度", "推理", "量化", "微调", "蒸馏", "纠偏", "检索", "切片", "向量",
-    "索引", "同传", "声纹", "降噪", "合规", "审计", "加密", "脱敏", "熔断",
-    "限流", "压测", "回滚", "容器", "监控", "告警", "追踪", "影像", "病灶",
-    "白名单", "零信任", "高并发", "多模态", "私有化", "微服务", "分布式",
-)
-_ZH_DOMAIN_RE = re.compile(
-    r"[\u4e00-\u9fff]{1,4}(?:" + "|".join(re.escape(s) for s in _ZH_DOMAIN_SUFFIXES) + r")"
-)
-_ZH_LEADING_TRIM_RE = re.compile(
-    r"^(?:以及|并且|通过|采用|使用|支持|基于|实现|完成|优化|进行|需要|可以|我们|大家|今天|本次|这个|那个|一个|多个|所有|主要|目前|当前|关于|针对|确保|避免|提升|降低|增加|引入|接入|启动|部署|运行|配置|建立|保持|重点|结合|融合|面向|提供|新增|具备|存在|出现|的|了|和|与|在|对|把|将|是|为|及|或|并|用|按|到|从)+"
-)
-_VERSION_OR_UNIT_RE = re.compile(
-    r"^(?:v?\d+(?:\.\d+)*|\d+(?:ms|s|kb|mb|gb|tb|px|hz|khz)?)$", re.IGNORECASE
-)
-
-
-def _infer_term_category(term: str, context: str) -> str:
-    combined = f"{term} {context}".lower()
-    if any(k in combined for k in ("dicom", "hipaa", "医学", "影像", "病灶", "临床", "诊断", "ct", "mri", "vit")):
-        return "医学影像"
-    if any(k in combined for k in ("oauth", "mtls", "rbac", "jwt", "gdpr", "sso", "waf", "零信任", "合规", "审计", "加密", "脱敏", "安全", "白名单", "沙箱", "注入")):
-        return "安全合规"
-    if any(k in combined for k in ("k8s", "kubernetes", "docker", "istio", "envoy", "prometheus", "opentelemetry", "网关", "熔断", "限流", "容器", "集群", "微服务", "云原生", "高并发", "负载均衡", "ci/cd")):
-        return "云原生架构"
-    if any(k in combined for k in ("whisper", "webrtc", "asr", "vad", "声纹", "语音", "字幕", "同传", "降噪", "音频")):
-        return "语音技术"
-    if any(k in combined for k in ("rag", "llm", "vlm", "lora", "transformer", "attention", "vllm", "cuda", "pytorch", "onnx", "推理", "量化", "微调", "蒸馏", "检索", "向量", "大模型", "多模态", "算法", "图谱")):
-        return "AI算法"
-    if any(k in combined for k in ("qps", "tps", "p99", "ttft", "sla", "压测", "延迟", "吞吐", "性能")):
-        return "性能指标"
-    if any(k in combined for k in ("金融", "投研", "roi", "poc", "合规", "客户")):
-        return "金融合规"
-    if any(k in combined for k in ("okr", "kpi", "面试", "评审", "管理", "里程碑")):
-        return "研发管理"
-    return "技术架构"
-
-
-def _generate_term_metadata(term: str, context: str) -> tuple[str, str, str]:
-    """Return (suggested_target_term, category, suggested_aliases) for a candidate term."""
-    low = term.lower()
-    if low in _KNOWN_TECH_TERMS:
-        return _KNOWN_TECH_TERMS[low]
-
-    category = _infer_term_category(term, context)
-    is_ascii = all(ord(c) < 128 for c in term)
-
-    if is_ascii:
-        target = f"{term}（{category}专业术语）"
-        alias_list: list[str] = []
-        if term.isupper() and 2 <= len(term) <= 6:
-            alias_list.append(" ".join(term))
-            alias_list.append(low)
-        else:
-            camel_split = " ".join(_CAMEL_SPLIT_RE.findall(term)).lower()
-            if camel_split and camel_split != low:
-                alias_list.append(camel_split)
-            if low != term:
-                alias_list.append(low)
-            if "-" in term or "/" in term:
-                alias_list.append(re.sub(r"[-/]", " ", term).lower())
-        aliases = ",".join(dict.fromkeys(a for a in alias_list if a and a != term))
-    else:
-        target = term
-        aliases = ""
-        if len(term) >= 4:
-            aliases = term[:2] + " " + term[2:]
-    return target, category, aliases
-
-
-def _extract_sample_context(text: str, term: str, max_len: int = 110) -> str:
-    m = _build_term_pattern(term).search(text)
-    if not m:
-        return re.sub(r"\s+", " ", text[:max_len]).strip()
-    pos = m.start()
-    # Expand to sentence boundaries when nearby
-    left_bound = max(0, pos - 60)
-    right_bound = min(len(text), m.end() + 60)
-    for sep in ("。", "！", "？", "\n", ".", "!", "?"):
-        idx = text.rfind(sep, left_bound, pos)
-        if idx != -1:
-            left_bound = idx + 1
-            break
-    for sep in ("。", "！", "？", "\n", ".", "!", "?"):
-        idx = text.find(sep, m.end(), right_bound)
-        if idx != -1:
-            right_bound = idx + 1
-            break
-    excerpt = re.sub(r"\s+", " ", text[left_bound:right_bound]).strip()
-    if len(excerpt) > max_len:
-        excerpt = excerpt[:max_len].rstrip() + "..."
-    return excerpt
-
-
-def suggest_glossary_terms(
-    db: Session,
-    meeting_id: Optional[int] = None,
-    text: Optional[str] = None,
-    organization_id: Optional[int] = None,
-    limit: int = 15,
-) -> dict[str, Any]:
-    """Mine candidate technical acronyms, CamelCase names, and Chinese domain phrases not yet in GlossaryTerm."""
-    collected_parts: list[str] = []
-    effective_org_id = organization_id
-
-    if meeting_id is not None:
-        meeting = (
-            db.query(Meeting)
-            .options(joinedload(Meeting.minutes))
-            .filter(Meeting.id == meeting_id)
-            .first()
-        )
-        if meeting is not None:
-            if effective_org_id is None:
-                effective_org_id = meeting.organization_id
-            segments = (
-                db.query(TranscriptSegment)
-                .filter(TranscriptSegment.meeting_id == meeting_id)
-                .order_by(TranscriptSegment.seq_no.asc(), TranscriptSegment.id.asc())
-                .all()
-            )
-            for seg in segments:
-                seg_txt = (seg.cleaned_text or seg.text or "").strip()
-                if seg_txt:
-                    collected_parts.append(seg_txt)
-            if not collected_parts and meeting.minutes:
-                if meeting.minutes.summary:
-                    collected_parts.append(meeting.minutes.summary)
-                if meeting.minutes.markdown_content:
-                    collected_parts.append(meeting.minutes.markdown_content)
-            if not collected_parts and meeting.title:
-                collected_parts.append(meeting.title)
-
-    if text and text.strip():
-        collected_parts.append(text.strip())
-
-    analyzed_text = _normalize_text("\n".join(collected_parts)).strip()
-    if not analyzed_text:
-        return {
-            "meeting_id": meeting_id,
-            "analyzed_chars": 0,
-            "suggestions": [],
-        }
-
-    # Build exclusion set from existing GlossaryTerm entries & Participant names
-    existing_lower: set[str] = set()
-    existing_terms = db.query(GlossaryTerm).all()
-    for gt in existing_terms:
-        if gt.source_term:
-            existing_lower.add(_normalize_text(gt.source_term).strip().lower())
-        if gt.target_term:
-            existing_lower.add(_normalize_text(gt.target_term).strip().lower())
-        for al in _split_aliases(gt.aliases):
-            existing_lower.add(_normalize_text(al).strip().lower())
-
-    participant_names: set[str] = set()
-    for p in db.query(Participant).all():
-        if p.name:
-            participant_names.add(_normalize_text(p.name).strip().lower())
-        for al in _split_aliases(p.aliases):
-            participant_names.add(_normalize_text(al).strip().lower())
-
-    # Track candidate frequencies & best casing
-    counts: Counter[str] = Counter()
-    display_form: dict[str, str] = {}
-    is_english_map: dict[str, bool] = {}
-
-    def _record(candidate: str, is_en: bool) -> None:
-        cand = candidate.strip()
-        if not cand or len(cand) < 2:
-            return
-        low = cand.lower()
-        if low in existing_lower or low in participant_names:
-            return
-        if is_en:
-            if low in _SUGGEST_EN_EXCLUDED or _VERSION_OR_UNIT_RE.match(cand):
-                return
-            # Reject single generic lowercase/title words unless in known tech dictionary or multi-word
-            if " " not in cand and not any(ch.isupper() for ch in cand[1:]) and not cand.isupper():
-                if not any(sym in cand for sym in ("-", "/")) and not any(ch.isdigit() for ch in cand):
-                    if low not in _KNOWN_TECH_TERMS:
-                        return
-        else:
-            if len(cand) < 3 or len(cand) > 10:
-                return
-        counts[low] += 1
-        is_english_map[low] = is_en
-        # Keep the cleanest display casing (prefer mixed/upper case over all-lowercase)
-        prev = display_form.get(low)
-        if prev is None or (sum(1 for c in cand if c.isupper()) > sum(1 for c in prev if c.isupper())):
-            display_form[low] = cand
-
-    # 1. Scan English acronyms, CamelCase, hyphenated compounds, and known tech phrases
-    occupied_spans: list[tuple[int, int]] = []
-    for pat in _EN_TERM_PATTERNS:
-        for m in pat.finditer(analyzed_text):
-            s, e = m.start(), m.end()
-            # Avoid double-counting subparts of already captured multi-word / compound phrases
-            if any(s >= os and e <= oe for os, oe in occupied_spans):
-                continue
-            token_str = m.group(0).strip()
-            low = token_str.lower()
-            # Multi-word phrase: only keep if it's a known tech phrase or ends with tech noun
-            if " " in token_str:
-                if low not in _KNOWN_TECH_TERMS and not any(
-                    low.endswith(sfx)
-                    for sfx in (
-                        "learning", "batching", "graph", "database", "mesh", "trust",
-                        "breaker", "limiting", "tuning", "attention", "cache", "imaging",
-                        "architecture", "protocol", "engine", "pipeline", "search", "agent",
-                    )
-                ):
-                    continue
-            occupied_spans.append((s, e))
-            _record(token_str, is_en=True)
-
-    # Also catch explicitly known lowercase tech terms (e.g., "grpc", "vllm", "oauth2", "kubernetes")
-    for known_key in _KNOWN_TECH_TERMS:
-        if known_key in existing_lower or known_key in counts:
-            continue
-        if known_key in analyzed_text.lower():
-            matches = list(_build_term_pattern(known_key).finditer(analyzed_text))
-            if matches:
-                canonical = matches[0].group(0)
-                for _ in matches:
-                    _record(canonical, is_en=True)
-
-    # 2. Scan Chinese domain compound phrases
-    for m in _ZH_DOMAIN_RE.finditer(analyzed_text):
-        raw_zh = m.group(0)
-        cleaned_zh = _ZH_LEADING_TRIM_RE.sub("", raw_zh).strip()
-        if len(cleaned_zh) >= 3 and cleaned_zh.lower() not in existing_lower:
-            _record(cleaned_zh, is_en=False)
-
-    # Rank candidates: prioritize known tech terms, English acronyms/CamelCase, and higher frequency
-    ranked: list[tuple[float, str]] = []
-    for low, freq in counts.items():
-        term = display_form[low]
-        is_en = is_english_map[low]
-        score = float(freq) * 2.5
-        if low in _KNOWN_TECH_TERMS:
-            score += 6.0
-        if is_en:
-            score += 2.5
-            if term.isupper() or any(ch.isupper() for ch in term[1:]):
-                score += 1.5
-        else:
-            # Prefer crisp 3-6 char Chinese domain terms
-            if 3 <= len(term) <= 6:
-                score += 1.2
-        ranked.append((score, low))
-
-    ranked.sort(key=lambda kv: (-kv[0], -counts[kv[1]], display_form[kv[1]]))
-
-    suggestions: list[dict[str, Any]] = []
-    for _, low in ranked[: max(1, min(limit, 50))]:
-        term = display_form[low]
-        sample_ctx = _extract_sample_context(analyzed_text, term)
-        target, category, aliases = _generate_term_metadata(term, sample_ctx)
-        suggestions.append(
-            {
-                "source_term": term,
-                "suggested_target_term": target,
-                "category": category,
-                "frequency": counts[low],
-                "sample_context": sample_ctx,
-                "suggested_aliases": aliases,
-            }
-        )
-
-    return {
-        "meeting_id": meeting_id,
-        "analyzed_chars": len(analyzed_text),
-        "suggestions": suggestions,
-    }

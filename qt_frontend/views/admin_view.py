@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -77,6 +79,11 @@ from qt_frontend.ui_utils import (
     WorkerPool,
     confirm_dialog,
     format_error,
+    freeze_table,
+    make_cell_button,
+    make_cell_checkbox,
+    make_cell_icon_button,
+    make_crud_cell,
     toast_error,
     toast_info,
     toast_success,
@@ -84,364 +91,15 @@ from qt_frontend.ui_utils import (
 )
 from qt_frontend.widgets.charts import DonutChartWidget, HorizontalBarsWidget
 
-
-class _OrgEditDialog(MessageBoxBase):
-    def __init__(self, orgs: list[dict[str, Any]], org: dict[str, Any] | None = None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel("编辑组织机构" if org else "新增组织机构", self))
-        form = QFormLayout()
-        self.name_edit = LineEdit(self)
-        self.code_edit = LineEdit(self)
-        self.parent_combo = ComboBox(self)
-        self.parent_combo.addItem("顶级组织（无上级）", userData=None)
-        cur_id = int(org["id"]) if org else None
-        for o in orgs:
-            if int(o["id"]) != cur_id:
-                self.parent_combo.addItem(str(o.get("name") or ""), userData=int(o["id"]))
-        self.desc_edit = PlainTextEdit(self)
-        self.desc_edit.setFixedHeight(74)
-        form.addRow("组织名称 *", self.name_edit)
-        form.addRow("组织编码 *", self.code_edit)
-        form.addRow("上级组织", self.parent_combo)
-        form.addRow("组织简介", self.desc_edit)
-        self.viewLayout.addLayout(form)
-        if org:
-            self.name_edit.setText(str(org.get("name") or ""))
-            self.code_edit.setText(str(org.get("code") or ""))
-            for i in range(self.parent_combo.count()):
-                if self.parent_combo.itemData(i) == org.get("parent_id"):
-                    self.parent_combo.setCurrentIndex(i)
-                    break
-            self.desc_edit.setPlainText(str(org.get("description") or ""))
-        self.yesButton.setText("保存")
-        self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(480)
-        apply_dialog_qss(self.widget)
-
-    def validate(self) -> bool:
-        return bool(self.name_edit.text().strip() and self.code_edit.text().strip())
-
-    def get_payload(self) -> dict[str, Any]:
-        return {
-            "name": self.name_edit.text().strip(),
-            "code": self.code_edit.text().strip(),
-            "parent_id": self.parent_combo.currentData(),
-            "description": self.desc_edit.toPlainText().strip(),
-        }
-
-
-class _RoomEditDialog(MessageBoxBase):
-    def __init__(self, orgs: list[dict[str, Any]], room: dict[str, Any] | None = None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel("编辑会议室" if room else "新增会议室", self))
-        form = QFormLayout()
-        self.name_edit = LineEdit(self)
-        self.loc_edit = LineEdit(self)
-        self.cap_spin = SpinBox(self)
-        self.cap_spin.setRange(1, 500)
-        self.cap_spin.setValue(12)
-        self.equip_edit = LineEdit(self)
-        self.status_combo = ComboBox(self)
-        for c, l in (("available", "可用"), ("occupied", "使用中"), ("maintenance", "维护中")):
-            self.status_combo.addItem(l, userData=c)
-        self.org_combo = ComboBox(self)
-        self.org_combo.addItem("公共共享", userData=None)
-        for o in orgs:
-            self.org_combo.addItem(str(o.get("name") or ""), userData=int(o["id"]))
-        form.addRow("会议室名称 *", self.name_edit)
-        form.addRow("所在位置", self.loc_edit)
-        form.addRow("容纳人数", self.cap_spin)
-        form.addRow("硬件设备", self.equip_edit)
-        form.addRow("当前状态", self.status_combo)
-        form.addRow("所属组织", self.org_combo)
-        self.viewLayout.addLayout(form)
-        if room:
-            self.name_edit.setText(str(room.get("name") or ""))
-            self.loc_edit.setText(str(room.get("location") or ""))
-            self.cap_spin.setValue(int(room.get("capacity") or 10))
-            self.equip_edit.setText(str(room.get("equipment") or ""))
-            for cb, val in ((self.status_combo, room.get("status")), (self.org_combo, room.get("organization_id"))):
-                for i in range(cb.count()):
-                    if cb.itemData(i) == val:
-                        cb.setCurrentIndex(i)
-                        break
-        self.yesButton.setText("保存")
-        self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(480)
-        apply_dialog_qss(self.widget)
-
-    def validate(self) -> bool:
-        return bool(self.name_edit.text().strip())
-
-    def get_payload(self) -> dict[str, Any]:
-        return {
-            "name": self.name_edit.text().strip(),
-            "location": self.loc_edit.text().strip(),
-            "capacity": int(self.cap_spin.value()),
-            "equipment": self.equip_edit.text().strip(),
-            "status": self.status_combo.currentData() or "available",
-            "organization_id": self.org_combo.currentData(),
-        }
-
-
-class _ParticipantEditDialog(MessageBoxBase):
-    def __init__(self, orgs: list[dict[str, Any]], p: dict[str, Any] | None = None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel("编辑参会人员" if p else "新增参会人员", self))
-        form = QFormLayout()
-        self.name_edit = LineEdit(self)
-        self.email_edit = LineEdit(self)
-        self.role_edit = LineEdit(self)
-        self.dept_edit = LineEdit(self)
-        self.aliases_edit = LineEdit(self)
-        self.exp_edit = LineEdit(self)
-        self.org_combo = ComboBox(self)
-        self.org_combo.addItem("不限定组织", userData=None)
-        for o in orgs:
-            self.org_combo.addItem(str(o.get("name") or ""), userData=int(o["id"]))
-        form.addRow("姓名 *", self.name_edit)
-        form.addRow("邮箱", self.email_edit)
-        form.addRow("角色/职级", self.role_edit)
-        form.addRow("部门", self.dept_edit)
-        form.addRow("称呼别名", self.aliases_edit)
-        form.addRow("擅长领域", self.exp_edit)
-        form.addRow("所属组织", self.org_combo)
-        self.viewLayout.addLayout(form)
-        if p:
-            self.name_edit.setText(str(p.get("name") or ""))
-            self.email_edit.setText(str(p.get("email") or ""))
-            self.role_edit.setText(str(p.get("role_title") or ""))
-            self.dept_edit.setText(str(p.get("department") or ""))
-            self.aliases_edit.setText(str(p.get("aliases") or ""))
-            self.exp_edit.setText(str(p.get("expertise") or ""))
-            for i in range(self.org_combo.count()):
-                if self.org_combo.itemData(i) == p.get("organization_id"):
-                    self.org_combo.setCurrentIndex(i)
-                    break
-        self.yesButton.setText("保存")
-        self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(480)
-        apply_dialog_qss(self.widget)
-
-    def validate(self) -> bool:
-        return bool(self.name_edit.text().strip())
-
-    def get_payload(self) -> dict[str, Any]:
-        return {
-            "name": self.name_edit.text().strip(),
-            "email": self.email_edit.text().strip(),
-            "role_title": self.role_edit.text().strip(),
-            "department": self.dept_edit.text().strip(),
-            "aliases": self.aliases_edit.text().strip(),
-            "expertise": self.exp_edit.text().strip(),
-            "organization_id": self.org_combo.currentData(),
-        }
-
-
-class _MinutesReviewDialog(MessageBoxBase):
-    def __init__(self, doc: dict[str, Any], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel(f"纪要审阅与发布 — {doc.get('title', '')}", self))
-        row = QHBoxLayout()
-        row.addWidget(CaptionLabel("流转状态：", self))
-        self.status_combo = ComboBox(self)
-        for c, l in MINUTES_STATUS_LABELS.items():
-            self.status_combo.addItem(l, userData=c)
-        for i in range(self.status_combo.count()):
-            if self.status_combo.itemData(i) == doc.get("status"):
-                self.status_combo.setCurrentIndex(i)
-                break
-        row.addWidget(self.status_combo)
-        row.addStretch(1)
-        row.addWidget(CaptionLabel(f"当前版本 v{doc.get('current_version', 1)}", self))
-        self.viewLayout.addLayout(row)
-
-        browser = QTextBrowser(self)
-        browser.setObjectName("MarkdownViewer")
-        browser.setMinimumHeight(340)
-        browser.setHtml(render_markdown_html(str(doc.get("markdown_content") or "")))
-        self.viewLayout.addWidget(browser)
-
-        self.yesButton.setText("更新状态")
-        self.cancelButton.setText("关闭")
-        self.widget.setMinimumWidth(680)
-        apply_dialog_qss(self.widget)
-
-    def selected_status(self) -> str:
-        return str(self.status_combo.currentData() or "draft")
-
-
-class _AdminActionEditDialog(MessageBoxBase):
-    def __init__(self, meetings: list[dict[str, Any]], item: dict[str, Any] | None = None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel("编辑待办事项" if item else "新增待办事项", self))
-        form = QFormLayout()
-        self.meeting_combo = ComboBox(self)
-        for m in meetings:
-            self.meeting_combo.addItem(str(m.get("title") or f"会议 #{m['id']}"), userData=int(m["id"]))
-        self.title_edit = LineEdit(self)
-        self.desc_edit = PlainTextEdit(self)
-        self.desc_edit.setFixedHeight(74)
-        self.assignee_edit = LineEdit(self)
-        self.due_edit = LineEdit(self)
-        self.due_edit.setPlaceholderText("YYYY-MM-DD")
-        self.prio_combo = ComboBox(self)
-        for c, l in PRIORITY_LABELS.items():
-            self.prio_combo.addItem(l, userData=c)
-        self.st_combo = ComboBox(self)
-        for c, l in ACTION_STATUS_LABELS.items():
-            self.st_combo.addItem(l, userData=c)
-        form.addRow("所属会议", self.meeting_combo)
-        form.addRow("事项标题 *", self.title_edit)
-        form.addRow("详细说明", self.desc_edit)
-        form.addRow("负责人", self.assignee_edit)
-        form.addRow("截止日期", self.due_edit)
-        form.addRow("优先级", self.prio_combo)
-        form.addRow("状态", self.st_combo)
-        self.viewLayout.addLayout(form)
-        if item:
-            self.meeting_combo.setEnabled(False)
-            self.title_edit.setText(str(item.get("title") or ""))
-            self.desc_edit.setPlainText(str(item.get("description") or ""))
-            self.assignee_edit.setText(str(item.get("assignee_name") or ""))
-            self.due_edit.setText(str(item.get("due_date") or ""))
-            for cb, v in (
-                (self.meeting_combo, item.get("meeting_id")),
-                (self.prio_combo, item.get("priority")),
-                (self.st_combo, item.get("status")),
-            ):
-                for i in range(cb.count()):
-                    if cb.itemData(i) == v:
-                        cb.setCurrentIndex(i)
-                        break
-        self.yesButton.setText("保存")
-        self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(520)
-        apply_dialog_qss(self.widget)
-
-    def validate(self) -> bool:
-        return bool(self.title_edit.text().strip() and self.meeting_combo.currentData() is not None)
-
-    def get_payload(self) -> dict[str, Any]:
-        return {
-            "meeting_id": int(self.meeting_combo.currentData()),
-            "title": self.title_edit.text().strip(),
-            "description": self.desc_edit.toPlainText().strip(),
-            "assignee_name": self.assignee_edit.text().strip(),
-            "due_date": self.due_edit.text().strip() or None,
-            "priority": self.prio_combo.currentData() or "medium",
-            "status": self.st_combo.currentData() or "pending_confirm",
-        }
-
-
-class _AgentDefinitionsDialog(QDialog):
-    """Inspect the backend's actual bilingual templates and registered schemas."""
-
-    def __init__(self, prompts, tools, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("提示词与工具")
-        self._prompts, self._tools = prompts, tools
-        self._is_tool = False
-        apply_surface_qss(self)
-        screen = self.screen().availableGeometry()
-        self.resize(min(800, screen.width() - 24), min(632, screen.height() - 48))
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 18)
-        layout.setSpacing(10)
-        head = QHBoxLayout()
-        head.addWidget(SubtitleLabel("提示词与工具", self))
-        head.addStretch(1)
-        self.mode = SegmentedWidget(self)
-        self.mode.addItem("prompts", f"提示词 ({len(prompts)})", lambda: self._list(False))
-        self.mode.addItem("tools", f"工具 ({len(tools)})", lambda: self._list(True))
-        self.mode.setCurrentItem("prompts")
-        head.addWidget(self.mode)
-        layout.addLayout(head)
-        hint = CaptionLabel("以下为后端注册的定义。要看某场会议实际执行了哪些步骤，请返回审计列表查看「轨迹」。", self)
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        row = QHBoxLayout()
-        self.choose = ComboBox(self)
-        self.choose.setMinimumWidth(300)
-        self.lang = ComboBox(self)
-        self.lang.addItems(["中文", "English"])
-        row.addWidget(self.choose, 1)
-        row.addWidget(self.lang)
-        layout.addLayout(row)
-        self.viewer = QTextBrowser(self)
-        self.viewer.setObjectName("MarkdownViewer")
-        layout.addWidget(self.viewer, 1)
-        self.choose.currentIndexChanged.connect(self._display)
-        self.lang.currentIndexChanged.connect(self._display)
-        done = PrimaryPushButton("返回审计", self)
-        done.clicked.connect(self.accept)
-        layout.addWidget(done, 0, Qt.AlignmentFlag.AlignRight)
-        self._list(False)
-
-    def _list(self, tools: bool) -> None:
-        self._is_tool = tools
-        self.lang.setVisible(not tools)
-        self.choose.blockSignals(True)
-        self.choose.clear()
-        for i, entry in enumerate(self._tools if tools else self._prompts, 1):
-            self.choose.addItem(f"{i:02d}    {entry['name']}")
-        self.choose.blockSignals(False)
-        self._display()
-
-    def _display(self, *_args) -> None:
-        index = self.choose.currentIndex()
-        if index < 0:
-            self.viewer.clear()
-            return
-        if self._is_tool:
-            tool = self._tools[index]
-            self.viewer.setPlainText(tool["description"] + "\n\n参数定义\n\n" +
-                                     json.dumps(tool.get("parameters", {}), indent=2, ensure_ascii=False))
-        else:
-            prompt = self._prompts[index]
-            suffix = "_en" if self.lang.currentIndex() == 1 else ""
-            content = (
-                f"**{prompt['description']}**\n\n"
-                f"输入字段　{'、'.join(prompt.get('variables') or [])}\n\n"
-                f"输出格式　{prompt.get('output_format', '文本')}\n\n"
-                "### 系统提示词\n\n" + prompt.get("system" + suffix, prompt["system"]) +
-                "\n\n### 用户提示词模板\n\n" + prompt.get("user" + suffix, prompt["user"])
-            )
-            self.viewer.setHtml(render_markdown_html(content))
-
-
-class _AgentRunDetailDialog(MessageBoxBase):
-    def __init__(self, run: dict[str, Any], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        task = AGENT_TASK_LABELS.get(str(run.get("task_type") or ""), str(run.get("task_type") or ""))
-        self.viewLayout.addWidget(SubtitleLabel(f"Agent 执行详情 — {task}", self))
-        self.viewLayout.addWidget(
-            CaptionLabel(
-                f"状态：{run.get('status')} · 会议：{run.get('meeting_title') or '全局'} · 时间：{format_datetime(run.get('created_at'))}",
-                self,
-            )
-        )
-        traces = run.get("tool_traces") or safe_json_list(run.get("tool_traces_json"))
-        md_lines = [
-            f"### 输入摘要\n\n{run.get('input_summary') or '—'}",
-            f"### 输出摘要\n\n{run.get('output_summary') or '—'}",
-            f"### 工具调用轨迹 ({len(traces)} 步)",
-        ]
-        for idx, tr in enumerate(traces, 1):
-            md_lines.append(
-                f"{idx}. **{tr.get('label') or tr.get('tool') or tr.get('step') or 'step'}** — 状态：`{tr.get('status', 'ok')}`"
-                + (f" ({tr.get('duration_ms')} ms)" if tr.get("duration_ms") is not None else "")
-                + (f"\n   - {tr.get('summary') or tr.get('detail')}" if (tr.get("summary") or tr.get("detail")) else "")
-            )
-        viewer = QTextBrowser(self)
-        viewer.setObjectName("MarkdownViewer")
-        viewer.setMinimumHeight(300)
-        viewer.setHtml(render_markdown_html("\n\n".join(md_lines)))
-        self.viewLayout.addWidget(viewer)
-        self.yesButton.setText("关闭")
-        self.cancelButton.setVisible(False)
-        self.widget.setMinimumWidth(620)
-        apply_dialog_qss(self.widget)
+from qt_frontend.dialogs.admin_dialogs import (
+    _AdminActionEditDialog,
+    _AgentDefinitionsDialog,
+    _AgentRunDetailDialog,
+    _MinutesReviewDialog,
+    _OrgEditDialog,
+    _ParticipantEditDialog,
+    _RoomEditDialog,
+)
 
 
 class AdminInterface(QWidget):
@@ -467,7 +125,14 @@ class AdminInterface(QWidget):
         self._settings: dict[str, Any] = {}
         self._analytics: dict[str, Any] = {}
         self._health: dict[str, Any] = {}
-        self._action_checks: list[tuple[int, CheckBox]] = []
+        self._action_checks: list[tuple[int, QCheckBox]] = []
+        self._fetch_id = 0
+        self._loaded_once = False
+        self._loaded_mutation_seq: int | None = None
+        self._last_loaded_at = 0.0
+        self._in_flight_mutation_seq: int | None = None
+        self._dirty_tabs: set[int] = set()
+        self._rendered_snapshots: dict[int, Any] = {}
 
         container = self
         root = QVBoxLayout(container)
@@ -582,6 +247,7 @@ class AdminInterface(QWidget):
         self._build_runs_tab()
         self._build_settings_tab()
         self.stack.addWidget(charts)
+        self.stack.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.stack, 1)
 
     # ---- Helper to build standard CRUD table tabs ----
@@ -906,7 +572,7 @@ class AdminInterface(QWidget):
         b_dir.clicked.connect(self._open_data_dir)
         b_bak = PushButton(FIF.SAVE_COPY, "一键热备 SQLite 数据库 (WAL 安全)", right)
         b_bak.clicked.connect(self._backup_sqlite_db)
-        b_rst = PushButton(FIF.SYNC, "初始化 / 重置默认演示数据", right)
+        b_rst = PushButton(FIF.SYNC, "初始化 / 重置默认示例数据", right)
         b_rst.clicked.connect(self._reset_demo_data)
         r_lay.addWidget(b_dir)
         r_lay.addWidget(b_bak)
@@ -924,8 +590,44 @@ class AdminInterface(QWidget):
     # =========================================================================
     # Refresh & Render All Modules
     # =========================================================================
+    def refresh_if_stale(self, ttl_sec: float = 15.0) -> None:
+        cur_seq = self._client.mutation_seq
+        if (
+            self._loaded_once
+            and self._loaded_mutation_seq == cur_seq
+            and (time.monotonic() - self._last_loaded_at) < ttl_sec
+        ):
+            return
+        if self._in_flight_mutation_seq is not None and self._in_flight_mutation_seq == cur_seq:
+            return
+        self.refresh_data()
+
+    def _on_tab_changed(self, idx: int) -> None:
+        self._render_tab_if_dirty(idx)
+
+    def _render_tab_if_dirty(self, idx: int) -> None:
+        if idx not in self._dirty_tabs:
+            return
+        renderers = {
+            0: self._render_orgs,
+            1: self._render_rooms,
+            2: self._render_parts,
+            3: self._render_meetings,
+            4: self._render_minutes,
+            5: self._render_actions,
+            6: self._render_runs,
+        }
+        fn = renderers.get(idx)
+        if fn is not None:
+            self._dirty_tabs.discard(idx)
+            fn(False)
+
     def refresh_data(self) -> None:
         self.refresh_btn.setEnabled(False)
+        self._fetch_id += 1
+        request_id = self._fetch_id
+        req_seq = self._client.mutation_seq
+        self._in_flight_mutation_seq = req_seq
 
         def _fetch():
             return (
@@ -944,6 +646,8 @@ class AdminInterface(QWidget):
             )
 
         def _ok(res) -> None:
+            if request_id != self._fetch_id:
+                return
             (
                 health,
                 dash,
@@ -958,6 +662,9 @@ class AdminInterface(QWidget):
                 tpls,
                 settings,
             ) = res
+            self._loaded_once = True
+            self._loaded_mutation_seq = req_seq
+            self._last_loaded_at = time.monotonic()
             self._health = health or {}
             self._analytics = analytics or {}
             self._orgs = orgs
@@ -982,20 +689,25 @@ class AdminInterface(QWidget):
             )
 
             self._render_charts()
-            self._render_orgs(False)
-            self._render_rooms(False)
-            self._render_parts(False)
-            self._render_meetings(False)
-            self._render_minutes(False)
-            self._render_actions(False)
-            self._render_runs(False)
             self._render_settings()
+            self._dirty_tabs = {0, 1, 2, 3, 4, 5, 6}
+            self._render_tab_if_dirty(self.stack.currentIndex())
+
+        def _err(e) -> None:
+            if request_id != self._fetch_id:
+                return
+            toast_error(self, "刷新后台数据失败", format_error(e))
+
+        def _done() -> None:
+            if request_id == self._fetch_id:
+                self._in_flight_mutation_seq = None
+                self.refresh_btn.setEnabled(True)
 
         self._workers.run(
             _fetch,
             on_ok=_ok,
-            on_err=lambda e: toast_error(self, "刷新后台数据失败", format_error(e)),
-            on_finally=lambda: self.refresh_btn.setEnabled(True),
+            on_err=_err,
+            on_finally=_done,
         )
 
     def _render_charts(self) -> None:
@@ -1056,6 +768,13 @@ class AdminInterface(QWidget):
         self.action_bars.update()
         self.activity_bars.update()
 
+    def reapply_theme(self) -> None:
+        self._rendered_snapshots.clear()
+        self._dirty_tabs = {0, 1, 2, 3, 4, 5, 6}
+        self.repaint_charts()
+        if self._loaded_once:
+            self._render_tab_if_dirty(self.stack.currentIndex())
+
     # ---- Table Renderers ----
     def _render_orgs(self, reset: bool) -> None:
         q = self.org_search.text().strip().lower()
@@ -1063,35 +782,60 @@ class AdminInterface(QWidget):
         rows = [o for o in self._orgs if not q or q in str(o.get("name") or "").lower() or q in str(o.get("code") or "").lower()]
         self.org_pager.set_total(len(rows), reset_page=reset)
         page = self.org_pager.slice_items(rows)
-        self.org_table.setRowCount(0)
-        self.org_table.setRowCount(len(page))
-        for i, o in enumerate(page):
-            self.org_table.setRowHeight(i, 40)
-            self.org_table.setItem(i, 0, QTableWidgetItem(str(o.get("name") or "")))
-            self.org_table.setItem(i, 1, QTableWidgetItem(str(o.get("code") or "")))
-            pid = o.get("parent_id")
-            self.org_table.setItem(i, 2, QTableWidgetItem(id_map.get(int(pid), "顶级组织") if pid else "顶级组织"))
-            self.org_table.setItem(i, 3, QTableWidgetItem(str(o.get("description") or "")[:48]))
-            self.org_table.setItem(i, 4, QTableWidgetItem(format_datetime(o.get("created_at"))))
-            self.org_table.setCellWidget(i, 5, self._crud_btns(lambda _=False, x=o: self._edit_org(x), lambda _=False, x=o: self._del_org(x)))
+        snap = (
+            isDarkTheme(),
+            tuple(
+                (o.get("id"), o.get("name"), o.get("code"), o.get("parent_id"),
+                 id_map.get(int(o["parent_id"]), "顶级组织") if o.get("parent_id") else "顶级组织",
+                 o.get("description"), o.get("created_at"))
+                for o in page
+            ),
+        )
+        if self._rendered_snapshots.get(0) == snap:
+            return
+        self._rendered_snapshots[0] = snap
+        with freeze_table(self.org_table):
+            self.org_table.setRowCount(0)
+            self.org_table.setRowCount(len(page))
+            for i, o in enumerate(page):
+                self.org_table.setRowHeight(i, 40)
+                self.org_table.setItem(i, 0, QTableWidgetItem(str(o.get("name") or "")))
+                self.org_table.setItem(i, 1, QTableWidgetItem(str(o.get("code") or "")))
+                pid = o.get("parent_id")
+                self.org_table.setItem(i, 2, QTableWidgetItem(id_map.get(int(pid), "顶级组织") if pid else "顶级组织"))
+                self.org_table.setItem(i, 3, QTableWidgetItem(str(o.get("description") or "")[:48]))
+                self.org_table.setItem(i, 4, QTableWidgetItem(format_datetime(o.get("created_at"))))
+                self.org_table.setCellWidget(i, 5, make_crud_cell(lambda _=False, x=o: self._edit_org(x), lambda _=False, x=o: self._del_org(x), self.org_table))
 
     def _render_rooms(self, reset: bool) -> None:
         q = self.room_search.text().strip().lower()
         rows = [r for r in self._rooms if not q or q in str(r.get("name") or "").lower() or q in str(r.get("location") or "").lower()]
         self.room_pager.set_total(len(rows), reset_page=reset)
         page = self.room_pager.slice_items(rows)
-        self.room_table.setRowCount(0)
-        self.room_table.setRowCount(len(page))
+        snap = (
+            isDarkTheme(),
+            tuple(
+                (r.get("id"), r.get("name"), r.get("location"), r.get("capacity"),
+                 r.get("equipment"), r.get("status"), r.get("organization_name"))
+                for r in page
+            ),
+        )
+        if self._rendered_snapshots.get(1) == snap:
+            return
+        self._rendered_snapshots[1] = snap
         st_map = {"available": "可用", "occupied": "使用中", "maintenance": "维护中"}
-        for i, r in enumerate(page):
-            self.room_table.setRowHeight(i, 40)
-            self.room_table.setItem(i, 0, QTableWidgetItem(str(r.get("name") or "")))
-            self.room_table.setItem(i, 1, QTableWidgetItem(str(r.get("location") or "—")))
-            self.room_table.setItem(i, 2, QTableWidgetItem(f"{r.get('capacity', 10)} 人"))
-            self.room_table.setItem(i, 3, QTableWidgetItem(str(r.get("equipment") or "—")[:34]))
-            self.room_table.setItem(i, 4, QTableWidgetItem(st_map.get(str(r.get("status")), str(r.get("status")))))
-            self.room_table.setItem(i, 5, QTableWidgetItem(str(r.get("organization_name") or "公共")))
-            self.room_table.setCellWidget(i, 6, self._crud_btns(lambda _=False, x=r: self._edit_room(x), lambda _=False, x=r: self._del_room(x)))
+        with freeze_table(self.room_table):
+            self.room_table.setRowCount(0)
+            self.room_table.setRowCount(len(page))
+            for i, r in enumerate(page):
+                self.room_table.setRowHeight(i, 40)
+                self.room_table.setItem(i, 0, QTableWidgetItem(str(r.get("name") or "")))
+                self.room_table.setItem(i, 1, QTableWidgetItem(str(r.get("location") or "—")))
+                self.room_table.setItem(i, 2, QTableWidgetItem(f"{r.get('capacity', 10)} 人"))
+                self.room_table.setItem(i, 3, QTableWidgetItem(str(r.get("equipment") or "—")[:34]))
+                self.room_table.setItem(i, 4, QTableWidgetItem(st_map.get(str(r.get("status")), str(r.get("status")))))
+                self.room_table.setItem(i, 5, QTableWidgetItem(str(r.get("organization_name") or "公共")))
+                self.room_table.setCellWidget(i, 6, make_crud_cell(lambda _=False, x=r: self._edit_room(x), lambda _=False, x=r: self._del_room(x), self.room_table))
 
     def _render_parts(self, reset: bool) -> None:
         q = self.part_search.text().strip().lower()
@@ -1101,51 +845,75 @@ class AdminInterface(QWidget):
         ]
         self.part_pager.set_total(len(rows), reset_page=reset)
         page = self.part_pager.slice_items(rows)
-        self.part_table.setRowCount(0)
-        self.part_table.setRowCount(len(page))
-        for i, p in enumerate(page):
-            self.part_table.setRowHeight(i, 40)
-            self.part_table.setItem(i, 0, QTableWidgetItem(str(p.get("name") or "")))
-            self.part_table.setItem(i, 1, QTableWidgetItem(str(p.get("email") or "—")))
-            self.part_table.setItem(i, 2, QTableWidgetItem(str(p.get("role_title") or "—")))
-            self.part_table.setItem(i, 3, QTableWidgetItem(str(p.get("department") or "—")))
-            self.part_table.setItem(i, 4, QTableWidgetItem(str(p.get("organization_name") or "—")))
-            self.part_table.setItem(i, 5, QTableWidgetItem(str(p.get("expertise") or "—")[:34]))
-            self.part_table.setCellWidget(i, 6, self._crud_btns(lambda _=False, x=p: self._edit_part(x), lambda _=False, x=p: self._del_part(x)))
+        snap = (
+            isDarkTheme(),
+            tuple(
+                (p.get("id"), p.get("name"), p.get("email"), p.get("role_title"),
+                 p.get("department"), p.get("organization_name"), p.get("expertise"))
+                for p in page
+            ),
+        )
+        if self._rendered_snapshots.get(2) == snap:
+            return
+        self._rendered_snapshots[2] = snap
+        with freeze_table(self.part_table):
+            self.part_table.setRowCount(0)
+            self.part_table.setRowCount(len(page))
+            for i, p in enumerate(page):
+                self.part_table.setRowHeight(i, 40)
+                self.part_table.setItem(i, 0, QTableWidgetItem(str(p.get("name") or "")))
+                self.part_table.setItem(i, 1, QTableWidgetItem(str(p.get("email") or "—")))
+                self.part_table.setItem(i, 2, QTableWidgetItem(str(p.get("role_title") or "—")))
+                self.part_table.setItem(i, 3, QTableWidgetItem(str(p.get("department") or "—")))
+                self.part_table.setItem(i, 4, QTableWidgetItem(str(p.get("organization_name") or "—")))
+                self.part_table.setItem(i, 5, QTableWidgetItem(str(p.get("expertise") or "—")[:34]))
+                self.part_table.setCellWidget(i, 6, make_crud_cell(lambda _=False, x=p: self._edit_part(x), lambda _=False, x=p: self._del_part(x), self.part_table))
 
     def _render_meetings(self, reset: bool) -> None:
         q = self.mtg_search.text().strip().lower()
         rows = [m for m in self._meetings if not q or q in str(m.get("title") or "").lower() or q in str(m.get("room_name") or "").lower()]
         self.mtg_pager.set_total(len(rows), reset_page=reset)
         page = self.mtg_pager.slice_items(rows)
-        self.mtg_table.setRowCount(0)
-        self.mtg_table.setRowCount(len(page))
-        for i, m in enumerate(page):
-            self.mtg_table.setRowHeight(i, 42)
-            mid = int(m["id"])
-            self.mtg_table.setItem(i, 0, QTableWidgetItem(str(m.get("title") or "")))
-            self.mtg_table.setItem(i, 1, QTableWidgetItem(SCENE_LABELS.get(str(m.get("scene_type")), "")))
-            self.mtg_table.setItem(i, 2, QTableWidgetItem(MEETING_STATUS_LABELS.get(str(m.get("status")), "")))
-            self.mtg_table.setItem(i, 3, QTableWidgetItem(" / ".join(x for x in [m.get("organization_name"), m.get("room_name")] if x) or "—"))
-            self.mtg_table.setItem(i, 4, QTableWidgetItem(format_datetime(m.get("scheduled_start"))))
-            self.mtg_table.setItem(i, 5, QTableWidgetItem(f"{m.get('transcript_count', 0)}句 / {m.get('action_item_count', 0)}待办"))
+        snap = (
+            isDarkTheme(),
+            tuple(
+                (m.get("id"), m.get("title"), m.get("scene_type"), m.get("status"),
+                 m.get("organization_name"), m.get("room_name"), m.get("scheduled_start"),
+                 m.get("transcript_count"), m.get("action_item_count"))
+                for m in page
+            ),
+        )
+        if self._rendered_snapshots.get(3) == snap:
+            return
+        self._rendered_snapshots[3] = snap
+        with freeze_table(self.mtg_table):
+            self.mtg_table.setRowCount(0)
+            self.mtg_table.setRowCount(len(page))
+            for i, m in enumerate(page):
+                self.mtg_table.setRowHeight(i, 42)
+                mid = int(m["id"])
+                self.mtg_table.setItem(i, 0, QTableWidgetItem(str(m.get("title") or "")))
+                self.mtg_table.setItem(i, 1, QTableWidgetItem(SCENE_LABELS.get(str(m.get("scene_type")), "")))
+                self.mtg_table.setItem(i, 2, QTableWidgetItem(MEETING_STATUS_LABELS.get(str(m.get("status")), "")))
+                self.mtg_table.setItem(i, 3, QTableWidgetItem(" / ".join(x for x in [m.get("organization_name"), m.get("room_name")] if x) or "—"))
+                self.mtg_table.setItem(i, 4, QTableWidgetItem(format_datetime(m.get("scheduled_start"))))
+                self.mtg_table.setItem(i, 5, QTableWidgetItem(f"{m.get('transcript_count', 0)}句 / {m.get('action_item_count', 0)}待办"))
 
-            box = QWidget()
-            box.setObjectName("TableCellWrap")
-            bl = QHBoxLayout(box)
-            bl.setContentsMargins(4, 2, 4, 2)
-            bl.setSpacing(4)
-            go = PushButton("工作台", box)
-            go.setFixedHeight(26)
-            go.clicked.connect(lambda _=False, x=mid: self.open_meeting_requested.emit(x))
-            be = TransparentToolButton(FIF.EDIT, box)
-            be.clicked.connect(lambda _=False, x=mid: self._edit_meeting(x))
-            bd = TransparentToolButton(FIF.DELETE, box)
-            bd.clicked.connect(lambda _=False, x=mid, t=str(m.get("title") or ""): self._del_meeting(x, t))
-            bl.addWidget(go)
-            bl.addWidget(be)
-            bl.addWidget(bd)
-            self.mtg_table.setCellWidget(i, 6, box)
+                box = QWidget(self.mtg_table)
+                box.setObjectName("TableCellWrap")
+                bl = QHBoxLayout(box)
+                bl.setContentsMargins(4, 2, 4, 2)
+                bl.setSpacing(4)
+                go = make_cell_button("工作台", box, height=26)
+                go.clicked.connect(lambda _=False, x=mid: self.open_meeting_requested.emit(x))
+                be = make_cell_icon_button(FIF.EDIT, box, tooltip="编辑")
+                be.clicked.connect(lambda _=False, x=mid: self._edit_meeting(x))
+                bd = make_cell_icon_button(FIF.DELETE, box, tooltip="删除")
+                bd.clicked.connect(lambda _=False, x=mid, t=str(m.get("title") or ""): self._del_meeting(x, t))
+                bl.addWidget(go)
+                bl.addWidget(be)
+                bl.addWidget(bd)
+                self.mtg_table.setCellWidget(i, 6, box)
 
     def _render_minutes(self, reset: bool) -> None:
         q = self.min_search.text().strip().lower()
@@ -1157,32 +925,42 @@ class AdminInterface(QWidget):
         ]
         self.min_pager.set_total(len(rows), reset_page=reset)
         page = self.min_pager.slice_items(rows)
-        self.min_table.setRowCount(0)
-        self.min_table.setRowCount(len(page))
-        for i, m in enumerate(page):
-            self.min_table.setRowHeight(i, 42)
-            self.min_table.setItem(i, 0, QTableWidgetItem(str(m.get("title") or "")))
-            self.min_table.setItem(i, 1, QTableWidgetItem(str(m.get("meeting_title") or f"会议 #{m.get('meeting_id')}")))
-            self.min_table.setItem(i, 2, QTableWidgetItem(f"v{m.get('current_version', 1)}"))
-            self.min_table.setItem(i, 3, QTableWidgetItem(MINUTES_STATUS_LABELS.get(str(m.get("status")), str(m.get("status")))))
-            self.min_table.setItem(i, 4, QTableWidgetItem(format_datetime(m.get("updated_at"))))
-            box = QWidget()
-            box.setObjectName("TableCellWrap")
-            bl = QHBoxLayout(box)
-            bl.setContentsMargins(4, 2, 4, 2)
-            bl.setSpacing(4)
-            rev = PushButton("审阅", box)
-            rev.setFixedHeight(26)
-            rev.clicked.connect(lambda _=False, x=m: self._review_minutes(x))
-            arch = PushButton("入库", box)
-            arch.setFixedHeight(26)
-            arch.clicked.connect(lambda _=False, mid=int(m["meeting_id"]): self._archive_minutes(mid))
-            bd = TransparentToolButton(FIF.DELETE, box)
-            bd.clicked.connect(lambda _=False, x=m: self._del_minutes(x))
-            bl.addWidget(rev)
-            bl.addWidget(arch)
-            bl.addWidget(bd)
-            self.min_table.setCellWidget(i, 5, box)
+        snap = (
+            isDarkTheme(),
+            tuple(
+                (m.get("id"), m.get("meeting_id"), m.get("title"), m.get("meeting_title"),
+                 m.get("current_version"), m.get("status"), m.get("updated_at"))
+                for m in page
+            ),
+        )
+        if self._rendered_snapshots.get(4) == snap:
+            return
+        self._rendered_snapshots[4] = snap
+        with freeze_table(self.min_table):
+            self.min_table.setRowCount(0)
+            self.min_table.setRowCount(len(page))
+            for i, m in enumerate(page):
+                self.min_table.setRowHeight(i, 42)
+                self.min_table.setItem(i, 0, QTableWidgetItem(str(m.get("title") or "")))
+                self.min_table.setItem(i, 1, QTableWidgetItem(str(m.get("meeting_title") or f"会议 #{m.get('meeting_id')}")))
+                self.min_table.setItem(i, 2, QTableWidgetItem(f"v{m.get('current_version', 1)}"))
+                self.min_table.setItem(i, 3, QTableWidgetItem(MINUTES_STATUS_LABELS.get(str(m.get("status")), str(m.get("status")))))
+                self.min_table.setItem(i, 4, QTableWidgetItem(format_datetime(m.get("updated_at"))))
+                box = QWidget(self.min_table)
+                box.setObjectName("TableCellWrap")
+                bl = QHBoxLayout(box)
+                bl.setContentsMargins(4, 2, 4, 2)
+                bl.setSpacing(4)
+                rev = make_cell_button("审阅", box, height=26)
+                rev.clicked.connect(lambda _=False, x=m: self._review_minutes(x))
+                arch = make_cell_button("入库", box, height=26)
+                arch.clicked.connect(lambda _=False, mid=int(m["meeting_id"]): self._archive_minutes(mid))
+                bd = make_cell_icon_button(FIF.DELETE, box, tooltip="删除")
+                bd.clicked.connect(lambda _=False, x=m: self._del_minutes(x))
+                bl.addWidget(rev)
+                bl.addWidget(arch)
+                bl.addWidget(bd)
+                self.min_table.setCellWidget(i, 5, box)
 
     def _render_actions(self, reset: bool) -> None:
         q = self.act_search.text().strip().lower()
@@ -1194,27 +972,39 @@ class AdminInterface(QWidget):
         ]
         self.act_pager.set_total(len(rows), reset_page=reset)
         page = self.act_pager.slice_items(rows)
+        snap = (
+            isDarkTheme(),
+            tuple(
+                (a.get("id"), a.get("title"), a.get("meeting_title"), a.get("meeting_id"),
+                 a.get("assignee_name"), a.get("priority"), a.get("status"), a.get("due_date"))
+                for a in page
+            ),
+        )
+        if self._rendered_snapshots.get(5) == snap:
+            return
+        self._rendered_snapshots[5] = snap
         self._action_checks = []
-        self.act_table.setRowCount(0)
-        self.act_table.setRowCount(len(page))
-        for i, a in enumerate(page):
-            self.act_table.setRowHeight(i, 40)
-            aid = int(a["id"])
-            chk = CheckBox("", self.act_table)
-            cb = QWidget()
-            cb.setObjectName("TableCellWrap")
-            cl = QHBoxLayout(cb)
-            cl.setContentsMargins(8, 0, 0, 0)
-            cl.addWidget(chk)
-            self._action_checks.append((aid, chk))
-            self.act_table.setCellWidget(i, 0, cb)
-            self.act_table.setItem(i, 1, QTableWidgetItem(str(a.get("title") or "")))
-            self.act_table.setItem(i, 2, QTableWidgetItem(str(a.get("meeting_title") or f"会议 #{a.get('meeting_id')}")))
-            self.act_table.setItem(i, 3, QTableWidgetItem(str(a.get("assignee_name") or "未指派")))
-            self.act_table.setItem(i, 4, QTableWidgetItem(PRIORITY_LABELS.get(str(a.get("priority")), "")))
-            self.act_table.setItem(i, 5, QTableWidgetItem(ACTION_STATUS_LABELS.get(str(a.get("status")), "")))
-            self.act_table.setItem(i, 6, QTableWidgetItem(str(a.get("due_date") or "—")))
-            self.act_table.setCellWidget(i, 7, self._crud_btns(lambda _=False, x=a: self._edit_action(x), lambda _=False, x=a: self._del_action(x)))
+        with freeze_table(self.act_table):
+            self.act_table.setRowCount(0)
+            self.act_table.setRowCount(len(page))
+            for i, a in enumerate(page):
+                self.act_table.setRowHeight(i, 40)
+                aid = int(a["id"])
+                cb = QWidget(self.act_table)
+                cb.setObjectName("TableCellWrap")
+                chk = make_cell_checkbox(cb)
+                cl = QHBoxLayout(cb)
+                cl.setContentsMargins(8, 0, 0, 0)
+                cl.addWidget(chk)
+                self._action_checks.append((aid, chk))
+                self.act_table.setCellWidget(i, 0, cb)
+                self.act_table.setItem(i, 1, QTableWidgetItem(str(a.get("title") or "")))
+                self.act_table.setItem(i, 2, QTableWidgetItem(str(a.get("meeting_title") or f"会议 #{a.get('meeting_id')}")))
+                self.act_table.setItem(i, 3, QTableWidgetItem(str(a.get("assignee_name") or "未指派")))
+                self.act_table.setItem(i, 4, QTableWidgetItem(PRIORITY_LABELS.get(str(a.get("priority")), "")))
+                self.act_table.setItem(i, 5, QTableWidgetItem(ACTION_STATUS_LABELS.get(str(a.get("status")), "")))
+                self.act_table.setItem(i, 6, QTableWidgetItem(str(a.get("due_date") or "—")))
+                self.act_table.setCellWidget(i, 7, make_crud_cell(lambda _=False, x=a: self._edit_action(x), lambda _=False, x=a: self._del_action(x), self.act_table))
 
     def _render_runs(self, reset: bool) -> None:
         q = self.run_search.text().strip().lower()
@@ -1231,22 +1021,34 @@ class AdminInterface(QWidget):
         ]
         self.run_pager.set_total(len(rows), reset_page=reset)
         page = self.run_pager.slice_items(rows)
-        self.run_table.setRowCount(0)
-        self.run_table.setRowCount(len(page))
-        for i, r in enumerate(page):
-            self.run_table.setRowHeight(i, 40)
-            tt = str(r.get("task_type") or "")
-            self.run_table.setItem(i, 0, QTableWidgetItem(AGENT_TASK_LABELS.get(tt, tt)))
-            self.run_table.setItem(i, 1, QTableWidgetItem(str(r.get("meeting_title") or "全局")))
-            self.run_table.setItem(i, 2, QTableWidgetItem(str(r.get("status") or "")))
-            self.run_table.setItem(i, 3, QTableWidgetItem(str(r.get("output_summary") or "")[:64]))
-            traces = r.get("tool_traces") or safe_json_list(r.get("tool_traces_json"))
-            self.run_table.setItem(i, 4, QTableWidgetItem(f"{len(traces)} 步"))
-            self.run_table.setItem(i, 5, QTableWidgetItem(format_datetime(r.get("created_at"))))
-            btn = PushButton("轨迹", self.run_table)
-            btn.setFixedHeight(26)
-            btn.clicked.connect(lambda _=False, x=r: _AgentRunDetailDialog(x, self.window()).exec())
-            self.run_table.setCellWidget(i, 6, btn)
+        snap = (
+            isDarkTheme(),
+            tuple(
+                (r.get("id"), r.get("task_type"), r.get("meeting_title"), r.get("status"),
+                 r.get("output_summary"), len(r.get("tool_traces") or safe_json_list(r.get("tool_traces_json"))),
+                 r.get("created_at"))
+                for r in page
+            ),
+        )
+        if self._rendered_snapshots.get(6) == snap:
+            return
+        self._rendered_snapshots[6] = snap
+        with freeze_table(self.run_table):
+            self.run_table.setRowCount(0)
+            self.run_table.setRowCount(len(page))
+            for i, r in enumerate(page):
+                self.run_table.setRowHeight(i, 40)
+                tt = str(r.get("task_type") or "")
+                self.run_table.setItem(i, 0, QTableWidgetItem(AGENT_TASK_LABELS.get(tt, tt)))
+                self.run_table.setItem(i, 1, QTableWidgetItem(str(r.get("meeting_title") or "全局")))
+                self.run_table.setItem(i, 2, QTableWidgetItem(str(r.get("status") or "")))
+                self.run_table.setItem(i, 3, QTableWidgetItem(str(r.get("output_summary") or "")[:64]))
+                traces = r.get("tool_traces") or safe_json_list(r.get("tool_traces_json"))
+                self.run_table.setItem(i, 4, QTableWidgetItem(f"{len(traces)} 步"))
+                self.run_table.setItem(i, 5, QTableWidgetItem(format_datetime(r.get("created_at"))))
+                btn = make_cell_button("轨迹", self.run_table, height=26)
+                btn.clicked.connect(lambda _=False, x=r: _AgentRunDetailDialog(x, self.window()).exec())
+                self.run_table.setCellWidget(i, 6, btn)
 
     def _render_settings(self) -> None:
         s = self._settings
@@ -1302,19 +1104,7 @@ class AdminInterface(QWidget):
 
     @staticmethod
     def _crud_btns(on_edit, on_del) -> QWidget:
-        box = QWidget()
-        box.setObjectName("TableCellWrap")
-        lay = QHBoxLayout(box)
-        lay.setContentsMargins(4, 2, 4, 2)
-        lay.setSpacing(6)
-        be = TransparentToolButton(FIF.EDIT, box)
-        be.clicked.connect(on_edit)
-        bd = TransparentToolButton(FIF.DELETE, box)
-        bd.clicked.connect(on_del)
-        lay.addWidget(be)
-        lay.addWidget(bd)
-        lay.addStretch(1)
-        return box
+        return make_crud_cell(on_edit, on_del)
 
     # ---- CRUD Handlers ----
     def _edit_org(self, org: dict[str, Any] | None) -> None:
@@ -1545,6 +1335,9 @@ class AdminInterface(QWidget):
         dest, _ = QFileDialog.getSaveFileName(self, "热备 SQLite 数据库", f"meetingmind_backup_{stamp}.db", "SQLite DB (*.db)")
         if not dest:
             return
+        if Path(dest).resolve() == db.resolve():
+            toast_warning(self, "备份路径不能与当前数据库文件相同")
+            return
         try:
             src_conn = sqlite3.connect(str(db))
             dst_conn = sqlite3.connect(dest)
@@ -1555,21 +1348,24 @@ class AdminInterface(QWidget):
                 src_conn.close()
             toast_success(self, "数据库热备成功", Path(dest).name)
         except Exception:
-            shutil.copy2(db, dest)
-            toast_success(self, "数据库备份完成", Path(dest).name)
+            try:
+                shutil.copy2(db, dest)
+                toast_success(self, "数据库备份完成", Path(dest).name)
+            except Exception as exc:
+                toast_error(self, "数据库备份失败", str(exc))
 
     def _reset_demo_data(self) -> None:
         if not confirm_dialog(
             self,
-            "恢复默认演示数据",
-            "此操作将清空当前数据库并重建完整的企业会议、高校课堂与访谈演示库。确定继续吗？",
+            "恢复默认示例数据",
+            "此操作将清空当前工作区并重建默认的项目会议、课程培训与访谈示例数据。确定继续吗？",
             yes_text="确认重置",
         ):
             return
         self._workers.run(
             self._client.reset_demo_data,
             on_ok=lambda r: (
-                toast_success(self, "演示数据已重置", str(r.get("message") or "")),
+                toast_success(self, "示例数据已重置", str(r.get("message") or "")),
                 self.refresh_data(),
                 self.demo_reset_completed.emit(),
             ),

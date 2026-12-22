@@ -8,12 +8,12 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
 | 场景类型 (`scene_type`) | 典型应用 | 核心痛点 | 系统核心价值 |
 | --- | --- | --- | --- |
 | **企业会议 (`meeting`)** | 产品周会、技术架构评审、跨部门对齐 | 专业术语易错、决议与待办遗漏、历史纪要难追溯 | 术语表自动纠偏 + 历史纪要 RAG 联查 + 9 工具 Agent 一键出稿 + 版本 Diff + 待办闭环 |
-| **高校课堂 (`classroom`)** | 研究生专业课、学术报告、双语研讨课 | 中英混讲概念密集、课后笔记整理耗时、实验任务易漏 | 带时间戳实时双语同传 + 学术术语保留 + 课堂笔记模板 + 课后实验行动项抽取 |
-| **客户访谈 (`interview`)** | B2B 客户调研、投研电话会、需求访谈 | 数据合规要求私有化、客户原话需精准留痕、跟进邮件耗时 | SQLite 本地私有化存储 + 客户痛点结构化提炼 + 一键中英双语跟进邮件草稿 |
+| **课程培训 (`classroom`)** | 专业课程、内部培训、技术研讨与实验辅导 | 中英混讲概念密集、课后笔记整理耗时、实验任务易漏 | 带时间戳实时双语同传 + 学术术语保留 + 培训笔记模板 + 实验行动项抽取 |
+| **客户访谈 (`interview`)** | B2B 客户调研、需求沟通、技术终面评估 | 数据合规要求私有化、客户原话需精准留痕、跟进邮件耗时 | SQLite 本地私有化存储 + 客户痛点结构化提炼 + 一键中英双语跟进邮件草稿 |
 
 ### 1.2 核心功能需求（FR）
 1. **FR-1 语音转写与准实时同传（ASR & Realtime）**
-   - 支持音频文件上传（WAV/MP3/M4A/OGG/WEBM/FLAC），解析 WAV 时长与能量分段。内置 5 份 16 kHz 单声道 SAPI 合成样例，包括三段预置会议短录音、一次课堂测试会议和一段语音问题。预置会议的展示稿和短录音不逐句对应。
+   - 支持音频文件上传（WAV/MP3/M4A/OGG/WEBM/FLAC），解析 WAV 时长与能量分段。内置 5 份 16 kHz 单声道 SAPI 合成示例音频（三段预置会议短音频、一段快速体验音频与一段语音提问音频）。
    - 录音使用配置的本地 faster-whisper 或云端 OpenAI Whisper 识别服务；支持**准实时麦克风分片同传**（`POST /api/meetings/{id}/transcripts/live-chunk` + 静音门限跳过，不覆盖会议主录音）与独立语音提问转写（`POST /api/asr/transcribe-snippet`）。
    - 支持实时文本/语音片段推流（REST + WebSocket `/ws/meetings/{id}/transcript`）、人工逐句校对（含参会人关联、起止时间微调、批量替换说话人、合并相邻片段）、单段与纪要译文内联校对、音频时间戳联动回放及 SRT/TXT/JSON 字幕导出。
 2. **FR-2 统一会议知识库与混合 RAG 检索（Knowledge & Hybrid RAG）**
@@ -22,12 +22,12 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
    - 纯 Python 中英文混合分词 + 段落 overlap 智能切片 + **BM25 + TF-IDF 余弦向量混合打分**（可选 Embedding API 增强）。
    - 支持文档增删改查、文件上传入库、术语别名维护、智能术语挖掘、模板管理、统一检索调试与索引重建。
 3. **FR-3 大模型服务、提示词工程与纪要 Agent 编排（LLM & Agent）**
-   - 完整提示词库（口语转写整理 `TRANSCRIPT_ORGANIZE_PROMPT`、上下文术语纠偏 `TERMINOLOGY_CORRECTION_PROMPT`、摘要、章节、决议、待办、风险、双语翻译润色、SQL Agent、流式问答、邮件草稿），可在「Agent 审计 → 提示词与工具」查看模板。配置兼容服务后可使用文本大模型。默认离线演示使用规则提取、转写及知识检索和 SQL 查询，候选资料供人工核对。
+   - 完整提示词库（口语转写整理 `TRANSCRIPT_ORGANIZE_PROMPT`、上下文术语纠偏 `TERMINOLOGY_CORRECTION_PROMPT`、摘要、章节、决议、待办、风险、双语翻译润色、SQL Agent、流式问答、邮件草稿），可在「Agent 审计 → 提示词与工具」查看模板。配置兼容服务后可使用文本大模型。默认离线模式使用规则提取、转写及知识检索和 SQL 查询，候选资料供人工核对。
    - 封装 9 大标准 OpenAI Function-Calling 工具 Schema（`GET /api/agent/tools`），落库全链路调用轨迹（`AgentRunLog`）；流式语音问答在配置 LLM 时采用最多两轮真实 Function-Calling 循环（`chat_with_tools`）自主编排 `search_meeting_transcripts`、`retrieve_knowledge`、`meeting_sql_agent`，离线自动切换规则路由。
    - 纪要生成通过 `POST /api/agent/meetings/{id}/generate-minutes/stream` 推送真实 5 阶段 SSE 进度；纪要支持可视化结构化卡片双向同步编辑、多版本快照（`MinutesVersion`）、任意两版本 Unified Diff 对比与一键回滚。
    - 跟进邮件草稿支持定制语气/补充说明、在线编辑保存（`PUT`）、删除（`DELETE`）、标准 RFC 5322 `.eml` 导出（含纯文本 + HTML 多部分体）与 `mailto:` 客户端唤起。
 4. **FR-4 现代会议工作台（Frontend Workbench）**
-   - 会议大厅提供录音和文字两个示例入口。原生工作台分为录音与转写、纪要与版本、双语对照、确认待办。悬浮窗和工作台共用收音，问答采用语音转写加 SSE 流式回复。支持 F1 分步讲解，支持从待办回到原句核对。
+   - 会议大厅提供录音和文字两个快速体验入口。原生工作台分为录音与转写、纪要与版本、双语对照、确认待办。悬浮窗和工作台共用收音，问答采用语音转写加 SSE 流式回复。按 F1 打开使用指南，支持从待办回到原句核对。
 5. **FR-5 企业级后台管理（Admin Console）**
    - 仪表盘统计总览与多维图表分析，以及组织（含多跳循环父级防呆校验）、会议室（含排期冲突实时检测与 HTTP 409 强制保护）、参会人、会议、纪要（状态筛选与在线审校发布归档）、待办事项、**全局 Agent 运行审计（`GET /api/admin/agent-runs`）**、动态系统配置（LLM / Embedding / ASR 独立配置与三目标连通性检测、默认语言偏好）。桌面端将统计图表独立为一个标签，共 9 个标签。
 
@@ -284,20 +284,43 @@ erDiagram
 │   │   │   └── database.py                # SQLAlchemy 2.0 同步引擎与 Session 管理
 │   │   ├── models/entities.py             # 全部 15 张核心 ORM 数据表
 │   │   ├── schemas/api_schemas.py         # Pydantic v2 全套请求/响应契约（含 Analytics/DemoReset）
-│   │   ├── seed/seed_data.py              # 幂等升级演示数据（5组织/6会议室/12人/6模板/34术语/10文档/6场会议/3WAV）
-│   │   ├── prompts/templates.py           # 9 大场景结构化提示词库
+│   │   ├── seed/
+│   │   │   ├── audio_assets.py            # 示例 WAV 复用与 PCM 合成兜底
+│   │   │   ├── reference_catalog.py       # 5组织/6会议室/12人/6模板/32术语/10文档定义
+│   │   │   ├── sample_meetings.py         # 6场跨场景示例会议构造
+│   │   │   └── seed_data.py               # 幂等初始化入口
+│   │   ├── prompts/templates.py           # 11 个双语结构化提示词模板
 │   │   ├── services/
-│   │   │   ├── transcription_service.py   # 录音保存、重试、分段、统计与文本导入
+│   │   │   ├── audio_io.py                # 音频元信息解析与能量 VAD 分段
+│   │   │   ├── simulation_scripts.py      # 显式模拟对话脚本与轻量词表兜底
+│   │   │   ├── transcription_service.py   # 录音保存、重试、统计、导入与 WebSocket 广播
 │   │   │   ├── asr_service.py             # 本地与云端识别适配
 │   │   │   ├── offline_translation.py     # 本地 OPUS-MT 中英互译与结构保留
-│   │   │   ├── rag_service.py             # 中英文混合分词、切片、术语挖掘与 BM25+TF-IDF 混合检索
-│   │   │   ├── llm_service.py             # OpenAI兼容API + 离线确定性NLP双向翻译降级引擎
-│   │   │   └── agent_service.py           # 9大Agent工具编排、连通性检测、HTML报告导出与只读SQL沙箱
+│   │   │   ├── offline_lexicon.py         # 中英双向离线短语词典
+│   │   │   ├── offline_extractors.py      # 日期解析与规则式决议/风险/待办识别
+│   │   │   ├── glossary_miner.py          # 术语挖掘与元数据推荐
+│   │   │   ├── rag_service.py             # 中英文混合分词、切片与 BM25+TF-IDF 混合检索
+│   │   │   ├── llm_service.py             # OpenAI 兼容 API 与离线降级服务
+│   │   │   ├── minutes_content.py         # 纪要正文摘要定位与修订同步
+│   │   │   ├── agent/
+│   │   │   │   ├── sql_sandbox.py         # 只读 SQL 白名单校验、执行与示例库
+│   │   │   │   ├── tool_registry.py       # 9 工具 Schema 与连通性检测
+│   │   │   │   ├── report_export.py       # Markdown / HTML 报告渲染导出
+│   │   │   │   └── minutes_versions.py    # 纪要版本快照、Diff、回滚与归档
+│   │   │   └── agent_service.py           # Agent 流程编排与流式问答门面
 │   │   └── routers/
-│   │       ├── admin.py                   # 后台管理、分析看板、演示重置、会议、待办与系统设置路由
-│   │       ├── transcription.py           # 转写、统计、导入、示例WAV、导出与 WebSocket 路由
+│   │       ├── admin/
+│   │       │   ├── serializers.py         # 序列化、查询预加载与冲突校验辅助
+│   │       │   ├── system_routes.py       # 健康检查、仪表盘、分析、重置、审计与设置
+│   │       │   ├── resource_routes.py     # 组织、会议室与参会人 CRUD
+│   │       │   └── meeting_routes.py      # 会议、后台纪要与待办 CRUD
+│   │       ├── transcription.py           # 转写、统计、导入、导出与 WebSocket 路由
 │   │       ├── knowledge.py               # 知识库 CRUD、上传、术语挖掘与 RAG 检索路由
-│   │       └── agent.py                   # Agent 工具、连通性检测、报告导出、版本管理与 SSE 问答路由
-│   └── tests/                             # 全模块单元测试与端到端闭环联调测试
-└── frontend/                              # Vite + React 18 + TypeScript + Tailwind CSS 工作台（默认端口 15173）
+│   │       └── agent.py                   # Agent 工具、报告导出、版本管理与 SSE 问答路由
+│   └── tests/                             # 全模块单元测试与端到端联调测试
+├── qt_frontend/                           # PyQt6 + Windows 11 Fluent 原生桌面端
+│   ├── dialogs/                           # 抽离出的编辑弹窗、使用指南与语音问答弹窗
+│   ├── views/                             # 大厅、工作台、知识库与后台管理视图
+│   └── widgets/                           # 图表与悬浮字幕控件
+└── frontend/                              # Vite + React 18 + TypeScript + Tailwind Web 前端（默认端口 15173）
 ```

@@ -122,13 +122,13 @@ def test_hybrid_search_all_five_knowledge_sources(db_session: Session):
     # (a) Project doc retrieval (Chinese + English technical query)
     doc_hits = search_knowledge(
         db_session,
-        query="BM25 TF-IDF 混合检索 权重 0.55 术语纠偏架构",
+        query="WMS 波次拣货 ASN 到货预报 P95 死信队列",
         categories=["project_doc"],
         top_k=5,
     )
     assert len(doc_hits) >= 1
     assert doc_hits[0]["source_type"] == "project_doc"
-    assert "混合 RAG" in doc_hits[0]["title"]
+    assert "WMS" in doc_hits[0]["title"] or "仓储" in doc_hits[0]["title"]
     assert doc_hits[0]["score"] > 0
     assert doc_hits[0]["metadata"]["bm25_score"] > 0
     assert doc_hits[0]["metadata"]["tfidf_score"] > 0
@@ -137,19 +137,19 @@ def test_hybrid_search_all_five_knowledge_sources(db_session: Session):
     # (b) Historical minutes retrieval - KnowledgeDocument(historical_minutes)
     hist_kb_hits = search_knowledge(
         db_session,
-        query="v1.8 安全评审 SQLite system_settings 动态切换",
+        query="v3.3 华东仓 上线复盘 库存校准 幂等键",
         categories=["historical_minutes"],
         top_k=5,
     )
     assert len(hist_kb_hits) >= 1
     assert hist_kb_hits[0]["source_type"] == "historical_minutes"
     assert hist_kb_hits[0]["metadata"]["origin"] == "knowledge_document"
-    assert "v1.8" in hist_kb_hits[0]["title"]
+    assert "v3.3" in hist_kb_hits[0]["title"]
 
     # (c) Historical minutes retrieval - Published MinutesDocument provenance
     hist_min_hits = search_knowledge(
         db_session,
-        query="华信金融 POC 交付准出标准 Alpha 内测镜像 终版",
+        query="WMS v3.4 封板 幂等性回归 断网补传 终版",
         categories=["historical_minutes"],
         top_k=5,
     )
@@ -162,43 +162,43 @@ def test_hybrid_search_all_five_knowledge_sources(db_session: Session):
     # (d) Glossary retrieval via ASR misrecognized alias
     glossary_hits = search_knowledge(
         db_session,
-        query="海布瑞德拉格",
+        query="拉比特MQ",
         categories=["glossary"],
         top_k=5,
     )
     assert len(glossary_hits) >= 1
     assert glossary_hits[0]["source_type"] == "glossary"
-    assert glossary_hits[0]["metadata"]["source_term"] == "Hybrid RAG"
+    assert glossary_hits[0]["metadata"]["source_term"] == "RabbitMQ"
 
     # (e) Participant retrieval via English alias & expertise
     part_alias_hits = search_knowledge(
         db_session,
-        query="Sophia Chen",
+        query="Mina Li",
         categories=["participant"],
         top_k=3,
     )
     assert len(part_alias_hits) >= 1
-    assert part_alias_hits[0]["metadata"]["name"] == "陈思琪"
+    assert part_alias_hits[0]["metadata"]["name"] == "李敏"
 
     part_skill_hits = search_knowledge(
         db_session,
-        query="Whisper ASR 声纹说话人分离",
+        query="PDA手持终端 离线扫码补传",
         categories=["participant"],
         top_k=3,
     )
     assert len(part_skill_hits) >= 1
-    assert part_skill_hits[0]["metadata"]["name"] == "王昊然"
+    assert part_skill_hits[0]["metadata"]["name"] == "王鹏"
 
     # (f) Template retrieval
     tpl_hits = search_knowledge(
         db_session,
-        query="高校课堂 学术讲座 课后作业 教学讲义",
+        query="课程与技术培训 讲座 实验任务 讲义",
         categories=["template"],
         top_k=3,
     )
     assert len(tpl_hits) >= 1
     assert tpl_hits[0]["source_type"] == "template"
-    assert "高校课堂" in tpl_hits[0]["title"]
+    assert "课程" in tpl_hits[0]["title"]
 
 
 def test_unpublished_minutes_excluded_until_published(db_session: Session):
@@ -245,24 +245,24 @@ def test_unpublished_minutes_excluded_until_published(db_session: Session):
 
 def test_organization_scoping_and_parent_inheritance(db_session: Session):
     seed_demo_data(db_session)
-    org_hq = db_session.query(Organization).filter(Organization.code == "NEBULA-HQ").first()
-    org_ai = db_session.query(Organization).filter(Organization.code == "NEBULA-AI").first()
-    org_edu = db_session.query(Organization).filter(Organization.code == "FUTURE-LAB").first()
+    org_hq = db_session.query(Organization).filter(Organization.code == "LT-HQ").first()
+    org_rd = db_session.query(Organization).filter(Organization.code == "LT-RD").first()
+    org_train = db_session.query(Organization).filter(Organization.code == "ENG-TRAIN").first()
 
-    # Child org (NEBULA-AI) inherits parent HQ doc ("华信金融") but excludes sibling FUTURE-LAB doc ("课程大纲")
-    hits_ai_hq = search_knowledge(
-        db_session, query="华信金融 投研 私有化合规", organization_id=org_ai.id, top_k=5
+    # Child org (LT-RD) inherits parent HQ doc ("百川服饰") but excludes sibling ENG-TRAIN doc ("数据库系统实现")
+    hits_rd_hq = search_knowledge(
+        db_session, query="百川服饰 多币种对账 私有化部署", organization_id=org_rd.id, top_k=5
     )
-    assert any("华信金融" in h["title"] for h in hits_ai_hq)
+    assert any("百川服饰" in h["title"] for h in hits_rd_hq)
 
-    hits_ai_edu = search_knowledge(
+    hits_rd_train = search_knowledge(
         db_session,
-        query="PagedAttention 课程大纲 第6讲 陆嘉禾",
+        query="MVCC WAL 第4讲 杨建国 郑凯",
         categories=["project_doc", "participant"],
-        organization_id=org_ai.id,
+        organization_id=org_rd.id,
         top_k=5,
     )
-    assert all(h["metadata"].get("organization_id") != org_edu.id for h in hits_ai_edu)
+    assert all(h["metadata"].get("organization_id") != org_train.id for h in hits_rd_train)
 
     # Unrelated org isolation
     org_ext = Organization(name="外部独立伙伴", code="EXT-PARTNER", description="独立外部组织")
@@ -298,34 +298,34 @@ def test_organization_scoping_and_parent_inheritance(db_session: Session):
 # ---------------------------------------------------------------------------
 def test_find_glossary_matches_aliases_and_word_boundaries(db_session: Session):
     seed_demo_data(db_session)
-    org_ai = db_session.query(Organization).filter(Organization.code == "NEBULA-AI").first()
+    org_rd = db_session.query(Organization).filter(Organization.code == "LT-RD").first()
 
     asr_text = (
-        "今天我们开米廷曼德周会，重点评审海布瑞德拉格与BM二五的召回率，"
-        "后端使用法斯特API和西口莱特，下周启动华信皮欧西验证。"
+        "今天核对仓储系统进度，重点排查拉比特MQ回调与库存编码校验，"
+        "同时确认威布胡克重推和下周百川试点验证，记得跑优A T用例。"
     )
-    matches = find_glossary_matches(db_session, asr_text, organization_id=org_ai.id)
+    matches = find_glossary_matches(db_session, asr_text, organization_id=org_rd.id)
     by_source = {m["source_term"]: m for m in matches}
 
-    assert "MeetingMind" in by_source  # inherited from parent org_hq
-    assert by_source["MeetingMind"]["matched_text"] == "米廷曼德"
-    assert by_source["MeetingMind"]["needs_correction"] is True
+    assert "WMS" in by_source
+    assert by_source["WMS"]["matched_text"] == "仓储系统"
+    assert by_source["WMS"]["needs_correction"] is True
 
-    assert "Hybrid RAG" in by_source
-    assert by_source["Hybrid RAG"]["matched_text"] == "海布瑞德拉格"
-    assert by_source["Hybrid RAG"]["match_type"] == "alias"
+    assert "RabbitMQ" in by_source
+    assert by_source["RabbitMQ"]["matched_text"] == "拉比特MQ"
+    assert by_source["RabbitMQ"]["match_type"] == "alias"
 
-    assert "BM25" in by_source
-    assert by_source["BM25"]["matched_text"] == "BM二五"
+    assert "SKU" in by_source
+    assert by_source["SKU"]["matched_text"] == "库存编码"
 
-    assert "FastAPI" in by_source
-    assert by_source["FastAPI"]["matched_text"] == "法斯特API"
+    assert "Webhook" in by_source
+    assert by_source["Webhook"]["matched_text"] == "威布胡克"
 
-    assert "SQLite" in by_source
-    assert by_source["SQLite"]["matched_text"] == "西口莱特"
+    assert "UAT" in by_source
+    assert by_source["UAT"]["matched_text"] == "优A T"
 
     assert "POC" in by_source  # inherited from parent org_hq
-    assert by_source["POC"]["matched_text"] == "皮欧西"
+    assert by_source["POC"]["matched_text"] == "试点验证"
 
     # Word boundary guard: 'epoch', 'pocket', 'evade', 'island' must NOT trigger POC / VAD / SLA
     false_pos_text = "The epoch pocket evades island metrics with steady baseline."
@@ -341,7 +341,7 @@ def test_get_meeting_rag_context_structured_output(db_session: Session):
     ctx = get_meeting_rag_context(
         db_session,
         meeting_id=meeting.id,
-        query_text="海布瑞德拉格 BM25 召回率 华信金融 POC 风险点",
+        query_text="仓储系统 拉比特MQ 波斯特SQL 百川服饰 POC 风险点",
         top_k=10,
     )
     assert ctx["meeting_id"] == meeting.id
@@ -353,11 +353,11 @@ def test_get_meeting_rag_context_structured_output(db_session: Session):
     assert len(ctx["glossary"]) >= 1
     assert len(ctx["participants"]) >= 1
     assert len(ctx["templates"]) >= 1
-    assert any(m["source_term"] == "Hybrid RAG" for m in ctx["glossary_matches"])
+    assert any(m["source_term"] == "WMS" for m in ctx["glossary_matches"])
     assert "### 项目资料与参考文档" in ctx["context_text"]
 
     # Non-existent meeting_id degrades gracefully
-    fallback_ctx = get_meeting_rag_context(db_session, meeting_id=999999, query_text="Hybrid RAG")
+    fallback_ctx = get_meeting_rag_context(db_session, meeting_id=999999, query_text="WMS")
     assert fallback_ctx["meeting_id"] == 999999
     assert len(fallback_ctx["hits"]) >= 1
 
@@ -500,7 +500,7 @@ def test_knowledge_documents_crud_and_file_uploads(seeded_client: TestClient):
     assert md_search.json()["hits"][0]["source_id"] == up_md_data["id"]
 
     # Upload .csv file
-    csv_bytes = "模块,负责人,SLA目标\n实时字幕网关,王昊然,延迟小于350ms\n纪要Agent流水线,陈思琪,离线零报错\n".encode("utf-8")
+    csv_bytes = "模块,负责人,SLA目标\n实时字幕网关,王鹏,延迟小于350ms\n纪要Agent流水线,李敏,离线零报错\n".encode("utf-8")
     up_csv = seeded_client.post(
         "/api/knowledge/documents/upload",
         files={"file": ("sla_matrix.csv", csv_bytes, "text/csv")},
@@ -683,12 +683,12 @@ def test_knowledge_stats_insights_fields(seeded_client: TestClient):
 
 
 def test_glossary_term_mining_from_text_and_meeting(seeded_client: TestClient):
-    # 1. Mine candidate terms from direct technical text (should exclude existing FastAPI / Hybrid RAG)
+    # 1. Mine candidate terms from direct technical text (should exclude existing WMS / PostgreSQL / OAuth2 / Prometheus)
     sample_text = (
         "本次架构评审决定将内部微服务通信统一迁移至 gRPC 与 mTLS 双向认证，"
-        "API 网关采用 OAuth2 鉴权并接入 Prometheus 监控与 OpenTelemetry 链路追踪。"
-        "模型侧使用 Transformer 推理配合 vLLM 连续批处理，并评估零信任架构和声纹平滑算法。"
-        "原有 FastAPI 与 Hybrid RAG 保持兼容。gRPC 延迟目标低于 15ms。"
+        "事件流接入 Kafka 并使用 OpenTelemetry 链路追踪和 Elasticsearch 检索。"
+        "原有 WMS、PostgreSQL、OAuth2 与 Prometheus 保持兼容。gRPC 延迟目标低于 15ms。"
+        "同时补齐多仓协同与库存对账告警。"
     )
     res = seeded_client.post(
         "/api/knowledge/glossary/suggest",
@@ -703,11 +703,13 @@ def test_glossary_term_mining_from_text_and_meeting(seeded_client: TestClient):
 
     found_terms = {s["source_term"].lower(): s for s in suggestions}
     # Existing glossary terms must be excluded
-    assert "fastapi" not in found_terms
-    assert "hybrid rag" not in found_terms
+    assert "wms" not in found_terms
+    assert "postgresql" not in found_terms
+    assert "oauth2" not in found_terms
+    assert "prometheus" not in found_terms
 
     # New acronyms / CamelCase / Chinese domain phrases must be surfaced with rich metadata
-    for expected in ("grpc", "oauth2", "transformer", "mtls", "prometheus"):
+    for expected in ("grpc", "mtls", "kafka", "opentelemetry"):
         assert expected in found_terms, f"Expected '{expected}' in {list(found_terms.keys())}"
         item = found_terms[expected]
         assert item["suggested_target_term"]
@@ -807,7 +809,7 @@ def test_rag_search_full_content_preview_and_meeting_id_provenance(seeded_client
     pub_search = seeded_client.post(
         "/api/knowledge/search",
         json={
-            "query": "华信金融 POC 交付准出标准 Alpha 内测镜像 终版",
+            "query": "WMS v3.4 封板 幂等性回归 断网补传 终版",
             "categories": ["historical_minutes"],
             "top_k": 5,
         },

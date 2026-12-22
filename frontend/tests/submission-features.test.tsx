@@ -73,7 +73,7 @@ it('EmailDraftModal 支持自定义补充说明生成、保存编辑与删除草
           onClose={vi.fn()}
           meetingId={7}
           meetingTitle="架构评审例会"
-          participants={[{ id: 1, name: '林致远', email: 'lin@example.com' }]}
+          participants={[{ id: 1, name: '张磊', email: 'lei@example.com' }]}
         />
       </ConfirmProvider>
     </ToastProvider>
@@ -123,7 +123,7 @@ it('BilingualView 支持单段译文内联校对并调用 updateTranscript 保�
       id: 101,
       meeting_id: 9,
       seq_no: 1,
-      speaker_name: '林致远',
+      speaker_name: '张磊',
       start_time: 0,
       end_time: 5,
       text: '我们采用混合检索架构提升召回率。',
@@ -172,7 +172,7 @@ it('MinutesEditor 支持可视化结构化卡片编辑与一键归档至知识�
     sections_json: JSON.stringify([
       { title: '架构升级', timestamp: '00:10', summary: '核心架构结论', points: ['采用 BM25 + 向量混合检索'] },
     ]),
-    decisions_json: JSON.stringify([{ decision: '周五前完成联调', owner: '林致远', timestamp: '00:40' }]),
+    decisions_json: JSON.stringify([{ decision: '周五前完成联调', owner: '张磊', timestamp: '00:40' }]),
     risks_json: JSON.stringify([]),
     markdown_content: '# Q4 架构评审纪要\n\n## 执行摘要\n讨论了混合 RAG 与准实时同传方案。\n',
     status: 'draft',

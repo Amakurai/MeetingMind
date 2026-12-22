@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -26,6 +27,7 @@ from qfluentwidgets import (
     TableWidget,
     TitleLabel,
     TransparentToolButton,
+    isDarkTheme,
 )
 
 from qt_frontend.api_client import ApiError, BackendClient
@@ -45,6 +47,9 @@ from qt_frontend.ui_utils import (
     WorkerPool,
     confirm_dialog,
     format_error,
+    freeze_table,
+    make_cell_button,
+    make_cell_icon_button,
     toast_error,
     toast_success,
     toast_warning,
@@ -67,6 +72,11 @@ class MeetingsInterface(QWidget):
         self._status_filter = ""
         self._fetch_id = 0
         self._settings: dict[str, Any] = {}
+        self._loaded_once = False
+        self._loaded_mutation_seq: int | None = None
+        self._last_loaded_at = 0.0
+        self._in_flight_mutation_seq: int | None = None
+        self._last_render_snapshot: Any = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
@@ -97,8 +107,8 @@ class MeetingsInterface(QWidget):
         row.setSpacing(10)
         copy = QVBoxLayout()
         copy.setSpacing(5)
-        copy.addWidget(StrongBodyLabel("试一场会议  ·  双语字幕课堂测试", example))
-        self.example_note = CaptionLabel("用 20 秒合成录音或示例文字新建会议，体验从转写到确认待办的流程。", example)
+        copy.addWidget(StrongBodyLabel("快速体验  ·  示例会议流程", example))
+        self.example_note = CaptionLabel("用 25 秒示例录音或示例文本新建会议，快速体验转写、纪要、翻译与待办确认。", example)
         self.example_note.setWordWrap(True)
         copy.addWidget(self.example_note)
         row.addLayout(copy, 1)
@@ -130,7 +140,7 @@ class MeetingsInterface(QWidget):
         self.scene_seg = SegmentedWidget(self)
         self.scene_seg.addItem("all", "全部场景", lambda: self._set_scene(""))
         self.scene_seg.addItem("meeting", "项目会议", lambda: self._set_scene("meeting"))
-        self.scene_seg.addItem("classroom", "高校课堂", lambda: self._set_scene("classroom"))
+        self.scene_seg.addItem("classroom", "课程培训", lambda: self._set_scene("classroom"))
         self.scene_seg.addItem("interview", "客户访谈", lambda: self._set_scene("interview"))
         self.scene_seg.setCurrentItem("all")
 
@@ -200,7 +210,7 @@ class MeetingsInterface(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        # Keep the title and the entry button in view on classroom projectors.
+        # Hide secondary columns on compact windows so title and primary actions stay visible.
         if hasattr(self, "table"):
             self.table.setColumnHidden(4, self.width() < 1330)
             self.table.setColumnHidden(3, self.width() < 1140)
@@ -208,10 +218,24 @@ class MeetingsInterface(QWidget):
             self.table.setColumnHidden(5, self.width() < 850)
             self.ledger.setVisible(self.height() >= 600)
 
+    def refresh_if_stale(self, ttl_sec: float = 15.0) -> None:
+        cur_seq = self._client.mutation_seq
+        if (
+            self._loaded_once
+            and self._loaded_mutation_seq == cur_seq
+            and (time.monotonic() - self._last_loaded_at) < ttl_sec
+        ):
+            return
+        if self._in_flight_mutation_seq is not None and self._in_flight_mutation_seq == cur_seq:
+            return
+        self.refresh_data()
+
     def refresh_data(self) -> None:
         self.refresh_btn.setEnabled(False)
         self._fetch_id += 1
         request_id = self._fetch_id
+        req_seq = self._client.mutation_seq
+        self._in_flight_mutation_seq = req_seq
         scene, status = self._scene_filter, self._status_filter
 
         def _fetch():
@@ -225,13 +249,16 @@ class MeetingsInterface(QWidget):
         def _ok(res) -> None:
             if request_id != self._fetch_id:
                 return
+            self._loaded_once = True
+            self._loaded_mutation_seq = req_seq
+            self._last_loaded_at = time.monotonic()
             dash, meetings, self._settings = res
             self.engine_label.setText(engine_description(self._settings))
             ready = asr_available(self._settings) and sample_recording().is_file()
             self.sample_audio_btn.setEnabled(ready)
-            self.sample_audio_btn.setToolTip("用当前识别服务处理 20 秒合成录音" if ready else "需要示例录音和可用的语音识别服务")
+            self.sample_audio_btn.setToolTip("用当前识别服务处理 25 秒示例录音" if ready else "需要示例录音和可用的语音识别服务")
             self.example_note.setText(
-                "用 20 秒合成录音或示例文字新建会议。按 F1 查看操作和讲解示例。"
+                "用 25 秒示例录音或示例文本新建会议，快速体验转写、纪要、翻译与待办确认。"
                 if ready else "语音识别或示例音频不可用。用示例文字可直接体验纪要生成和待办确认。"
             )
             total_m = int(dash.get("meetings", 0) or 0)
@@ -252,11 +279,21 @@ class MeetingsInterface(QWidget):
             self._meetings = meetings
             self._apply_table_filter()
 
+        def _err(e) -> None:
+            if request_id != self._fetch_id:
+                return
+            toast_error(self, "加载会议列表失败", format_error(e))
+
+        def _done() -> None:
+            if request_id == self._fetch_id:
+                self._in_flight_mutation_seq = None
+                self.refresh_btn.setEnabled(True)
+
         self._workers.run(
             _fetch,
             on_ok=_ok,
-            on_err=lambda e: toast_error(self, "加载会议列表失败", format_error(e)),
-            on_finally=lambda: self.refresh_btn.setEnabled(True),
+            on_err=_err,
+            on_finally=_done,
         )
 
     def _set_scene(self, scene: str) -> None:
@@ -288,75 +325,90 @@ class MeetingsInterface(QWidget):
         self.no_result.setText("没有匹配的会议，请调整筛选条件。" if self._meetings or self._scene_filter or self._status_filter
                                else "还没有会议。可以新建会议，也可以用上方示例开始。")
         self.no_result.setVisible(not rows)
+        snapshot = (
+            isDarkTheme(),
+            tuple(
+                (
+                    m.get("id"), m.get("title"), m.get("scene_type"), m.get("status"),
+                    m.get("language"), m.get("target_language"), m.get("organization_name"),
+                    m.get("room_name"), m.get("host_name"), m.get("scheduled_start"),
+                    m.get("created_at"), m.get("transcript_count"), m.get("action_item_count"),
+                    m.get("has_minutes"), m.get("audio_file_path"), m.get("audio_duration_sec"),
+                )
+                for m in rows
+            ),
+        )
+        if snapshot == self._last_render_snapshot:
+            return
+        self._last_render_snapshot = snapshot
         # Reset to 0 rows first so Qt cleanly destroys previous cellWidgets (prevents ghost badges on theme switch)
-        self.table.setRowCount(0)
-        self.table.setRowCount(len(rows))
-        for idx, m in enumerate(rows):
-            self.table.setRowHeight(idx, 48)
-            mid = int(m["id"])
+        with freeze_table(self.table):
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(rows))
+            for idx, m in enumerate(rows):
+                self.table.setRowHeight(idx, 48)
+                mid = int(m["id"])
 
-            title_item = QTableWidgetItem(str(m.get("title") or ""))
-            title_item.setData(Qt.ItemDataRole.UserRole, mid)
-            title_item.setToolTip(
-                str(m.get("title") or "") + (f"\n主持人：{m['host_name']}" if m.get("host_name") else "")
-            )
-            self.table.setItem(idx, 0, title_item)
+                title_item = QTableWidgetItem(str(m.get("title") or ""))
+                title_item.setData(Qt.ItemDataRole.UserRole, mid)
+                title_item.setToolTip(
+                    str(m.get("title") or "") + (f"\n主持人：{m['host_name']}" if m.get("host_name") else "")
+                )
+                self.table.setItem(idx, 0, title_item)
 
-            scene = str(m.get("scene_type") or "meeting")
-            self.table.setCellWidget(
-                idx, 1, self._wrap_cell(make_tag(SCENE_LABELS.get(scene, scene), "accent" if scene == "meeting" else "neutral"))
-            )
+                scene = str(m.get("scene_type") or "meeting")
+                self.table.setCellWidget(
+                    idx, 1, self._wrap_cell(make_tag(SCENE_LABELS.get(scene, scene), "accent" if scene == "meeting" else "neutral"))
+                )
 
-            st = str(m.get("status") or "scheduled")
-            tone = {"completed": "success", "in_progress": "accent", "archived": "neutral"}.get(st, "warning")
-            self.table.setCellWidget(idx, 2, self._wrap_cell(make_tag(MEETING_STATUS_LABELS.get(st, st), tone)))
+                st = str(m.get("status") or "scheduled")
+                tone = {"completed": "success", "in_progress": "accent", "archived": "neutral"}.get(st, "warning")
+                self.table.setCellWidget(idx, 2, self._wrap_cell(make_tag(MEETING_STATUS_LABELS.get(st, st), tone)))
 
-            src_code = str(m.get("language") or "zh").upper()
-            tgt_code = str(m.get("target_language") or "en").upper()
-            lang_item = QTableWidgetItem(f"{src_code} → {tgt_code}")
-            lang_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(idx, 3, lang_item)
+                src_code = str(m.get("language") or "zh").upper()
+                tgt_code = str(m.get("target_language") or "en").upper()
+                lang_item = QTableWidgetItem(f"{src_code} → {tgt_code}")
+                lang_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(idx, 3, lang_item)
 
-            org_room = " / ".join(x for x in [m.get("organization_name"), m.get("room_name")] if x) or "未指定"
-            self.table.setItem(idx, 4, QTableWidgetItem(org_room))
+                org_room = " / ".join(x for x in [m.get("organization_name"), m.get("room_name")] if x) or "未指定"
+                self.table.setItem(idx, 4, QTableWidgetItem(org_room))
 
-            time_item = QTableWidgetItem(format_datetime(m.get("scheduled_start") or m.get("created_at")))
-            time_item.setToolTip("排期时间" if m.get("scheduled_start") else "创建时间")
-            self.table.setItem(idx, 5, time_item)
+                time_item = QTableWidgetItem(format_datetime(m.get("scheduled_start") or m.get("created_at")))
+                time_item.setToolTip("排期时间" if m.get("scheduled_start") else "创建时间")
+                self.table.setItem(idx, 5, time_item)
 
-            t_cnt = int(m.get("transcript_count") or 0)
-            a_cnt = int(m.get("action_item_count") or 0)
-            has_min = "有纪要" if m.get("has_minutes") else "无纪要"
-            dur = format_seconds(m.get("audio_duration_sec")) if m.get("audio_file_path") else ""
-            meta = f"{t_cnt} 句 · {has_min} · {a_cnt} 待办" + (f" · {dur}" if dur else "")
-            progress = f"已生成 · {a_cnt} 项" if m.get("has_minutes") else (
-                f"转写 {t_cnt} 句" if t_cnt else ("已存录音" if m.get("audio_file_path") else "待录入")
-            )
-            progress_item = QTableWidgetItem(progress)
-            progress_item.setToolTip(meta)
-            self.table.setItem(idx, 6, progress_item)
+                t_cnt = int(m.get("transcript_count") or 0)
+                a_cnt = int(m.get("action_item_count") or 0)
+                has_min = "有纪要" if m.get("has_minutes") else "无纪要"
+                dur = format_seconds(m.get("audio_duration_sec")) if m.get("audio_file_path") else ""
+                meta = f"{t_cnt} 句 · {has_min} · {a_cnt} 待办" + (f" · {dur}" if dur else "")
+                progress = f"已生成 · {a_cnt} 项" if m.get("has_minutes") else (
+                    f"转写 {t_cnt} 句" if t_cnt else ("已存录音" if m.get("audio_file_path") else "待录入")
+                )
+                progress_item = QTableWidgetItem(progress)
+                progress_item.setToolTip(meta)
+                self.table.setItem(idx, 6, progress_item)
 
-            # Action buttons cell
-            act = QWidget(self.table)
-            act.setObjectName("TableCellWrap")
-            act_lay = QHBoxLayout(act)
-            act_lay.setContentsMargins(6, 4, 6, 4)
-            act_lay.setSpacing(4)
-            open_btn = PushButton("进入", act)
-            open_btn.setFixedHeight(28)
-            open_btn.clicked.connect(lambda _=False, x=mid: self.meeting_selected.emit(x))
-            edit_btn = TransparentToolButton(FIF.EDIT, act)
-            edit_btn.setToolTip("编辑会议信息")
-            edit_btn.clicked.connect(lambda _=False, x=mid: self.open_edit_dialog(x))
-            del_btn = TransparentToolButton(FIF.DELETE, act)
-            del_btn.setToolTip("删除会议")
-            del_btn.clicked.connect(lambda _=False, x=mid, t=str(m.get("title") or ""): self._delete_meeting(x, t))
-            act_lay.addWidget(open_btn)
-            act_lay.addWidget(edit_btn)
-            act_lay.addWidget(del_btn)
-            self.table.setCellWidget(idx, 7, act)
+                # Action buttons cell
+                act = QWidget(self.table)
+                act.setObjectName("TableCellWrap")
+                act_lay = QHBoxLayout(act)
+                act_lay.setContentsMargins(6, 4, 6, 4)
+                act_lay.setSpacing(4)
+                open_btn = make_cell_button("进入", act, height=28)
+                open_btn.clicked.connect(lambda _=False, x=mid: self.meeting_selected.emit(x))
+                edit_btn = make_cell_icon_button(FIF.EDIT, act, tooltip="编辑会议信息")
+                edit_btn.clicked.connect(lambda _=False, x=mid: self.open_edit_dialog(x))
+                del_btn = make_cell_icon_button(FIF.DELETE, act, tooltip="删除会议")
+                del_btn.clicked.connect(lambda _=False, x=mid, t=str(m.get("title") or ""): self._delete_meeting(x, t))
+                act_lay.addWidget(open_btn)
+                act_lay.addWidget(edit_btn)
+                act_lay.addWidget(del_btn)
+                self.table.setCellWidget(idx, 7, act)
 
     def reapply_theme(self) -> None:
+        self._last_render_snapshot = None
         if self._filtered:
             self._render_page()
 

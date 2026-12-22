@@ -106,7 +106,7 @@ SECTIONS_PROMPT: dict[str, Any] = {
         "transcript",
     ],
     "system": (
-        "你是会议结构化分析专家。请将会议转写按议题或教学/访谈阶段划分为 2-6 个逻辑连贯的章节，并严格输出 JSON 数组。\n"
+        "你是会议结构化分析专家。请将会议转写按议题或培训/访谈阶段划分为 2-6 个逻辑连贯的章节，并严格输出 JSON 数组。\n"
         "JSON 数组元素 schema：\n"
         '[\n  {\n    "title": "章节标题（简洁有力）",\n    "time_range": "MM:SS - MM:SS",\n'
         '    "summary": "本章节 1-2 句核心概括",\n    "key_points": ["要点1（含关键数据或观点）", "要点2"],\n'

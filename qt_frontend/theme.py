@@ -10,7 +10,7 @@ from typing import Any
 
 from markdown_it import MarkdownIt
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtGui import QColor, QFont, QIcon
 from PyQt6.QtWidgets import QFrame, QLabel, QWidget
 from qfluentwidgets import Theme, isDarkTheme, setTheme, setThemeColor
 
@@ -22,7 +22,7 @@ _MD = MarkdownIt("commonmark", {"breaks": True, "html": False}).enable("table").
 
 SCENE_LABELS: dict[str, str] = {
     "meeting": "项目会议",
-    "classroom": "高校课堂",
+    "classroom": "课程培训",
     "interview": "客户访谈",
 }
 
@@ -92,6 +92,28 @@ AGENT_TASK_LABELS: dict[str, str] = {
 # Restrained Win11 editorial palette for charts (Graphite, Slate Teal, Warm Amber, Slate Blue)
 CHART_PALETTE_LIGHT = ["#0F766E", "#2563EB", "#D97706", "#475569", "#0891B2"]
 CHART_PALETTE_DARK = ["#2DD4BF", "#60A5FA", "#FBBF24", "#94A3B8", "#22D3EE"]
+
+
+_ICON_CACHE: dict[tuple[Any, bool, int], QIcon] = {}
+
+
+def cached_fluent_icon(icon: Any, size: int = 15) -> QIcon:
+    """Cache HiDPI rasterized Fluent icons per (icon, theme, size) to avoid SVG re-parsing on paint."""
+    dark = isDarkTheme()
+    key = (icon, dark, size)
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    theme = Theme.DARK if dark else Theme.LIGHT
+    qicon = icon.icon(theme) if hasattr(icon, "icon") else QIcon(icon)
+    pm = qicon.pixmap(size * 2, size * 2)
+    if not pm.isNull():
+        pm.setDevicePixelRatio(2.0)
+        res = QIcon(pm)
+    else:
+        res = qicon
+    _ICON_CACHE[key] = res
+    return res
 
 
 def init_fluent_theme(dark: bool = False) -> None:
@@ -299,6 +321,114 @@ def _common_widget_qss(t: dict[str, str]) -> str:
             width: 0px;
             border: none;
         }}
+        QLabel#SemanticTag {{
+            border-radius: 6px;
+            padding: 1px 9px;
+            font-size: 11px;
+            font-weight: 600;
+            background-color: {t["code_bg"]};
+            color: {t["text_secondary"]};
+            border: 1px solid {t["border"]};
+        }}
+        QLabel#SemanticTag[tagTone="neutral"] {{
+            background-color: {t["code_bg"]};
+            color: {t["text_secondary"]};
+            border: 1px solid {t["border"]};
+        }}
+        QLabel#SemanticTag[tagTone="accent"] {{
+            background-color: {t["accent_bg"]};
+            color: {t["accent"]};
+            border: 1px solid {t["accent_border"]};
+        }}
+        QLabel#SemanticTag[tagTone="success"] {{
+            background-color: {t["ok_bg"]};
+            color: {t["ok"]};
+            border: 1px solid {t["ok_border"]};
+        }}
+        QLabel#SemanticTag[tagTone="warning"] {{
+            background-color: {t["warn_bg"]};
+            color: {t["warn"]};
+            border: 1px solid {t["warn_border"]};
+        }}
+        QLabel#SemanticTag[tagTone="danger"] {{
+            background-color: {t["danger_bg"]};
+            color: {t["danger"]};
+            border: 1px solid {t["danger_border"]};
+        }}
+        QPushButton#CellActionBtn {{
+            background-color: {t["surface"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            border-radius: 5px;
+            padding: 2px 10px;
+            font-size: 12px;
+        }}
+        QPushButton#CellActionBtn:hover {{
+            background-color: {t["accent_bg"]};
+            border-color: {t["accent_border"]};
+        }}
+        QPushButton#CellActionBtn:pressed {{
+            background-color: {t["row_selected"]};
+        }}
+        QPushButton#CellActionBtn:disabled {{
+            color: {t["text_muted"]};
+            background-color: {t["surface_alt"]};
+        }}
+        QToolButton#CellIconBtn {{
+            background: transparent;
+            border: none;
+            border-radius: 6px;
+            padding: 4px;
+        }}
+        QToolButton#CellIconBtn:hover {{
+            background-color: {t["row_hover"]};
+        }}
+        QToolButton#CellIconBtn:pressed {{
+            background-color: {t["row_selected"]};
+        }}
+        QCheckBox#CellCheckBox {{
+            spacing: 0px;
+            background: transparent;
+        }}
+        QCheckBox#CellCheckBox::indicator {{
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            border: 1px solid {t["text_muted"]};
+            background-color: {t["surface"]};
+        }}
+        QCheckBox#CellCheckBox::indicator:hover {{
+            border-color: {t["accent"]};
+        }}
+        QCheckBox#CellCheckBox::indicator:checked {{
+            background-color: {t["accent"]};
+            border-color: {t["accent"]};
+        }}
+        QComboBox#CellCombo {{
+            background-color: {t["surface"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            border-radius: 5px;
+            padding: 2px 8px;
+            min-height: 24px;
+        }}
+        QComboBox#CellCombo:hover {{
+            border-color: {t["accent"]};
+        }}
+        QComboBox#CellCombo::drop-down {{
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 20px;
+            border: none;
+        }}
+        QComboBox#CellCombo QAbstractItemView {{
+            background-color: {t["surface"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            selection-background-color: {t["row_selected"]};
+            selection-color: {t["text"]};
+            outline: none;
+        }}
     """
 
 
@@ -419,23 +549,13 @@ def apply_surface_qss(root: QWidget) -> None:
 
 
 def make_tag(text: str, tone: str = "neutral") -> QLabel:
-    """Create a crisp Win11 semantic badge with balanced contrast in both Light & Dark themes."""
-    t = palette_tokens()
-    styles = {
-        "neutral": (t["code_bg"], t["text_secondary"], t["border"]),
-        "accent": (t["accent_bg"], t["accent"], t["accent_border"]),
-        "success": (t["ok_bg"], t["ok"], t["ok_border"]),
-        "warning": (t["warn_bg"], t["warn"], t["warn_border"]),
-        "danger": (t["danger_bg"], t["danger"], t["danger_border"]),
-    }
-    bg, fg, bd = styles.get(tone, styles["neutral"])
+    """Create a crisp Win11 semantic badge styled via shared QSS (no per-badge inline stylesheet)."""
+    safe_tone = tone if tone in ("neutral", "accent", "success", "warning", "danger") else "neutral"
     lbl = QLabel(text)
+    lbl.setObjectName("SemanticTag")
+    lbl.setProperty("tagTone", safe_tone)
     lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
     lbl.setFixedHeight(24)
-    lbl.setStyleSheet(
-        f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
-        "border-radius: 6px; padding: 1px 9px; font-size: 11px; font-weight: 600;"
-    )
     return lbl
 
 

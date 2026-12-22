@@ -1,8 +1,8 @@
-"""Generate synthetic Mandarin & English 16kHz mono PCM WAV recordings for seeded meetings.
+"""Generate synthetic Mandarin & English 16kHz mono PCM WAV recordings for sample meetings.
 
 Uses Windows built-in offline SAPI speech synthesis (Microsoft Huihui Desktop for zh-CN,
-Microsoft Zira Desktop for en-US) so pre-seeded meetings contain synthesized speech
-that can be played back and transcribed by Whisper / cloud ASR instead of electronic tones.
+Microsoft Zira Desktop for en-US) so sample meetings contain spoken audio that can be
+played back and transcribed by local Whisper or cloud ASR.
 """
 
 from __future__ import annotations
@@ -25,23 +25,26 @@ SCRIPTS: list[dict[str, str]] = [
         "text": "请帮我查询一下这次会议有哪些待办事项，分别由谁负责？",
     },
     {
-        "filename": "demo_lesson.wav",
+        "filename": "demo_sample_meeting.wav",
         "voice_hint": "huihui",
         "lang_hint": "804",
         "text": (
-            "大家好，今天讨论会议大脑的课堂测试。我们决定，先在教室试用双语字幕。"
-            "当前的风险是网络不稳定。请王老师在周五前提交测试报告。请李老师在周四前准备备用录音。"
+            "大家好，今天确认仓储系统的新版扫码入库上线安排。"
+            "我们决定，本周先在华东仓上线新版扫码入库。"
+            "当前的风险是旧款扫码枪偶尔断网。"
+            "请张经理在周五前提交接口测试报告。"
+            "请王主管在周四前准备离线扫码方案。"
         ),
     },
     {
         "filename": "demo_meeting_weekly.wav",
         "voice_hint": "huihui",
-        "lang_hint": "804",  # zh-CN LCID hex
+        "lang_hint": "804",
         "text": (
-            "大家好，今天召开星云智研智能会议系统迭代周会。"
-            "目前语音转写、混合知识库检索与结构化纪要生成模块均已完成核心联调，"
-            "我们正式决议本周五前完成端到端回归压测，并将私有化离线降级能力作为上线准出必过项。"
-            "请研发与测试同学在周四下班前提交验收报告。"
+            "大家早，今天召开仓储与订单系统三点四版本迭代周会。"
+            "目前后端消息队列回执消费和波次拣货接口已经完成联调，并补齐了幂等键校验。"
+            "我们正式决议把幂等回归和断网补传列为上线必过项，本周五下午六点封板。"
+            "请测试与终端负责人在周四下班前提交冒烟测试报告。"
         ),
     },
     {
@@ -49,21 +52,21 @@ SCRIPTS: list[dict[str, str]] = [
         "voice_hint": "huihui",
         "lang_hint": "804",
         "text": (
-            "同学们好，本节课我们重点讲解大语言模型注意力机制与显存带宽瓶颈优化。"
-            "传统注意力计算受限于显存带宽，通过分块加载与算子融合可以显著降低显存访问开销并保持零精度损失。"
-            "请全体同学在本周日前完成实验评测脚本并提交对比分析报告。"
+            "各位好，本节实训重点梳理数据库多版本并发控制和预写日志在崩溃恢复中的作用。"
+            "并发更新同一批库存记录时，统一加锁顺序可以显著降低死锁概率。"
+            "请大家在本周五前完成双会话死锁复现实验并提交排查报告。"
         ),
     },
     {
-        "filename": "demo_meeting_medai_en.wav",
+        "filename": "demo_meeting_eu_ops_en.wav",
         "voice_hint": "zira",
-        "lang_hint": "409",  # en-US LCID hex
+        "lang_hint": "409",
         "text": (
-            "Good morning everyone. Today we are reviewing the multi-center clinical validation "
-            "of our medical imaging foundation model for tumor detection and lesion segmentation. "
-            "Our benchmark shows high diagnostic sensitivity while keeping false positive rates low. "
-            "We formally decided to deploy federated learning inside the hospital intranet for strict patient privacy compliance. "
-            "Please finalize the validation report by Friday."
+            "Good morning everyone from Rotterdam and Frankfurt. "
+            "Inbound volume rose fourteen percent this week, and carrier SLA held steady at ninety six point four percent. "
+            "Three DDP containers experienced customs clearance delays because supplier VAT invoices missed updated HS codes. "
+            "We formally decided to enforce automated VAT invoice validation before sending EDI ASN messages starting next Monday. "
+            "Please finalize the delay root cause analysis report by Friday."
         ),
     },
 ]

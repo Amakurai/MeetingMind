@@ -3,7 +3,7 @@
     MeetingMind 启动脚本（默认启动原生 PyQt6 Windows 11 Fluent 桌面客户端；支持 -Exe 运行打包程序，或 -Webview/-Browser/-Dev 启动 Web 模式）。
 .EXAMPLE
     .\start.ps1                   # 源码一键启动原生 PyQt6 Fluent 桌面窗口（无需 Node.js）
-    .\start.ps1 -Exe              # 直接运行已构建的 dist\MeetingMind.exe
+    .\start.ps1 -Exe              # 直接运行已构建的独立桌面程序（优先完整离线版）
     .\start.ps1 -Portable         # 便携数据目录模式启动
     .\start.ps1 -Webview          # 旧版 WebView2 壳层启动 React 前端
     .\start.ps1 -Browser          # Edge/Chrome 独立应用窗口 + 系统托盘模式
@@ -60,8 +60,8 @@ function Test-PortInUse {
 # ------------------------------------------------------------
 if ($Exe) {
     $candidates = @(
-        (Join-Path $ProjectRoot "dist\MeetingMind.exe"),
-        (Join-Path $ProjectRoot "dist\MeetingMind\MeetingMind.exe")
+        (Join-Path $ProjectRoot "dist\MeetingMind\MeetingMind.exe"),
+        (Join-Path $ProjectRoot "dist\MeetingMind.exe")
     )
     $exePath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $exePath) {

@@ -9,7 +9,7 @@ from typing import Any
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
-from qt_frontend.dialogs.demo_guide import DemoGuide, SAMPLE_SUMMARY, STEPS
+from qt_frontend.dialogs.help_guide import GUIDE_SECTIONS, HelpGuideDialog, SAMPLE_SUMMARY
 from qt_frontend.dialogs.voice_qa_dialog import VoiceQADialog
 from qt_frontend.main_window import MeetingMindMainWindow
 from qt_frontend.meeting_flow import is_reference
@@ -29,7 +29,7 @@ def check_demo(base: str) -> dict[str, Any]:
         until = time.monotonic() + timeout
         while not test():
             if time.monotonic() > until:
-                raise RuntimeError(f"Demo check timed out at {stage}")
+                raise RuntimeError(f"Self-check timed out at {stage}")
             app.processEvents()
             time.sleep(0.02)
         app.processEvents()
@@ -39,16 +39,16 @@ def check_demo(base: str) -> dict[str, Any]:
 
     def require(ok, label):
         if not ok:
-            raise RuntimeError(f"Demo check failed at {label}")
+            raise RuntimeError(f"Self-check failed at {label}")
 
     try:
         window.show()
         wait(lambda: lobby.table.rowCount() > 0, "lobby")
         require(lobby.sample_audio_btn.isEnabled(), "offline speech model")
-        guide = DemoGuide(window._guide_step(), window)
-        require(guide.select.count() == len(STEPS) and guide.select.currentIndex() == 0, "guide")
+        guide = HelpGuideDialog(window._guide_step(), window)
+        require(guide.select.count() == len(GUIDE_SECTIONS) and guide.select.currentIndex() == 0, "guide")
         guide.select.setCurrentIndex(3)
-        require(not guide.copy_btn.isHidden(), "summary hint")
+        require(guide.prev.isEnabled() and guide.next.isEnabled(), "guide navigation")
         guide.close()
         prompts, tools = client.get_agent_definitions()
         require({"summary", "sections", "decisions", "risks", "action_items", "translation_polish"}
@@ -68,7 +68,7 @@ def check_demo(base: str) -> dict[str, Any]:
         steps = traces.get("tool_traces") or json.loads(traces["tool_traces_json"])
         refs = steps[2]["detail"]["citations"]
         corrections = steps[1]["detail"]["changes"]
-        require(refs and corrections and "MeetingMind" in wb.evidence_browser.toPlainText(), "RAG and terms")
+        require(refs and corrections and "WMS" in wb.evidence_browser.toPlainText(), "RAG and terms")
         decisions = json.loads(wb._minutes["decisions_json"])
         risks = json.loads(wb._minutes["risks_json"])
         require(decisions and risks and len(wb._action_items) == 2, "decisions, risks and actions")
@@ -92,7 +92,7 @@ def check_demo(base: str) -> dict[str, Any]:
         wait(lambda: qa._history and qa.send_btn.isEnabled(), "voice question and streaming answer", 120)
         answer = qa._current_card.answer_text
         rows = qa._current_card._sql_data["rows"]
-        require(len(rows) == 2 and "王老师" in answer and "李老师" in answer, "meeting-specific SQL")
+        require(len(rows) == 2 and "张经理" in answer and "王主管" in answer, "meeting-specific SQL")
         qa.close()
         wb.next_btn.click()
         require(wb.stack.currentIndex() == 3 and len(wb._act_checks) == 2, "action checks")
@@ -112,7 +112,7 @@ def check_demo(base: str) -> dict[str, Any]:
         draft = client.generate_email_draft(mid, {"language": "zh"})
         require(summary in draft["body_markdown"], "email draft")
         return {
-            "native_window": True, "guide_steps": len(STEPS), "sample_transcript_segments": count,
+            "native_window": True, "guide_steps": len(GUIDE_SECTIONS), "sample_transcript_segments": count,
             "prompt_templates": len(prompts), "tool_definitions": len(tools),
             "steps": [s["tool"] for s in steps], "knowledge_hits": len(refs),
             "term_changes": len(corrections), "decisions": len(decisions), "risks": len(risks),

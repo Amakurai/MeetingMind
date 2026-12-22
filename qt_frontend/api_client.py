@@ -12,6 +12,11 @@ from urllib.parse import urlencode
 import httpx
 from PyQt6.QtCore import QThread, pyqtSignal
 
+try:
+    from websockets.sync.client import connect as _ws_connect
+except Exception:  # pragma: no cover
+    _ws_connect = None
+
 
 class ApiError(RuntimeError):
     """Structured HTTP API error preserving status code and detail."""
@@ -79,8 +84,20 @@ class BackendClient:
         self._lock = threading.Lock()
         self._client = httpx.Client(
             timeout=httpx.Timeout(120.0, connect=10.0),
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
             trust_env=False,
         )
+        self._mutation_seq = 0
+
+    @property
+    def mutation_seq(self) -> int:
+        with self._lock:
+            return self._mutation_seq
+
+    def mark_mutated(self) -> int:
+        with self._lock:
+            self._mutation_seq += 1
+            return self._mutation_seq
 
     def close(self) -> None:
         with self._lock:
@@ -115,8 +132,18 @@ class BackendClient:
         if timeout is not None:
             req_kwargs["timeout"] = timeout
 
-        with httpx.Client(timeout=timeout or 120.0, trust_env=False) as client:
-            resp = client.request(method, url, **req_kwargs)
+        client = self._client
+        if client.is_closed:
+            with httpx.Client(timeout=timeout or 120.0, trust_env=False) as tmp:
+                resp = tmp.request(method, url, **req_kwargs)
+        else:
+            try:
+                resp = client.request(method, url, **req_kwargs)
+            except RuntimeError:
+                if not client.is_closed:
+                    raise
+                with httpx.Client(timeout=timeout or 120.0, trust_env=False) as tmp:
+                    resp = tmp.request(method, url, **req_kwargs)
 
         if resp.status_code >= 400:
             detail: Any = None
@@ -125,6 +152,13 @@ class BackendClient:
             except Exception:
                 pass
             raise ApiError(resp.status_code, _extract_error_message(resp), detail)
+
+        if method.upper() in ("POST", "PUT", "PATCH", "DELETE") and path not in (
+            "/knowledge/search",
+            "/agent/test-connection",
+            "/knowledge/glossary/suggest",
+        ):
+            self.mark_mutated()
 
         if raw_bytes:
             return resp.content
@@ -793,7 +827,9 @@ class TranscriptWsWorker(QThread):
         self._stop_event.set()
 
     def run(self) -> None:
-        from websockets.sync.client import connect
+        connect = _ws_connect
+        if connect is None:
+            from websockets.sync.client import connect
 
         while not self._stop_event.is_set():
             try:

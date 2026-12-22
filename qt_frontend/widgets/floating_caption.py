@@ -42,6 +42,7 @@ class FloatingCaptionWindow(QWidget):
         self._live_active = False
         self._started_here = False
         self._connected = False
+        self._closing = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -187,13 +188,23 @@ class FloatingCaptionWindow(QWidget):
         self._ws_worker.start()
 
     def _on_ws_status(self, ok: bool) -> None:
+        if self._closing or self._ws_worker is None:
+            return
         self._connected = ok
-        self.dot_label.setStyleSheet(f"color: {'#10B981' if ok else '#F59E0B'}; font-size: 11px;")
-        if not self._live_active:
-            self.status_label.setText("字幕已连接" if ok else "正在重连…")
+        try:
+            self.dot_label.setStyleSheet(f"color: {'#10B981' if ok else '#F59E0B'}; font-size: 11px;")
+            if not self._live_active:
+                self.status_label.setText("字幕已连接" if ok else "正在重连…")
+        except RuntimeError:
+            pass
 
     def _on_ws_segment(self, seg: dict[str, Any], _replace: bool) -> None:
-        self.update_caption(seg)
+        if self._closing or self._ws_worker is None:
+            return
+        try:
+            self.update_caption(seg)
+        except RuntimeError:
+            pass
 
     def toggle_live_mic(self) -> None:
         # The workbench owns the single recorder and the ordered upload queue.
@@ -250,10 +261,16 @@ class FloatingCaptionWindow(QWidget):
         self._drag_pos = None
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._closing = True
         if self._started_here and self._live_active:
             self.live_toggle_requested.emit()
         if self._ws_worker is not None:
             ws, self._ws_worker = self._ws_worker, None
+            try:
+                ws.segment_received.disconnect()
+                ws.connection_changed.disconnect()
+            except Exception:
+                pass
             ws.stop()
             if not ws.wait(200):
                 from PyQt6.QtWidgets import QApplication

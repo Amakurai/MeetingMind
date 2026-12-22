@@ -6,6 +6,7 @@ and directory (`MEETINGMIND_BUILD_MODE=onedir` -> dist/MeetingMind/MeetingMind.e
 """
 
 import os
+import tempfile
 from pathlib import Path
 
 from PyInstaller.utils.hooks import (
@@ -28,7 +29,9 @@ if BUILD_MODE not in {"onefile", "onedir", "both"}:
 # Data files bundled into sys._MEIPASS
 datas = []
 if os.environ.get("MEETINGMIND_BUILD_DEMO") == "1":
-    datas.append((str(PROJECT_ROOT / "docs" / "MeetingMind-Demo.txt"), "."))
+    marker_path = Path(tempfile.gettempdir()) / "MeetingMind-Sandbox.marker"
+    marker_path.write_text("sandbox\n", encoding="utf-8")
+    datas.append((str(marker_path), "."))
 if (FRONTEND_DIST_DIR / "index.html").is_file():
     datas.append((str(FRONTEND_DIST_DIR), "frontend_dist"))
 
@@ -56,19 +59,37 @@ hiddenimports = [
     "app.schemas.api_schemas",
     "app.routers",
     "app.routers.admin",
+    "app.routers.admin.serializers",
+    "app.routers.admin.system_routes",
+    "app.routers.admin.resource_routes",
+    "app.routers.admin.meeting_routes",
     "app.routers.transcription",
     "app.routers.knowledge",
     "app.routers.agent",
     "app.services",
     "app.services.asr_service",
+    "app.services.audio_io",
     "app.services.offline_translation",
+    "app.services.offline_lexicon",
+    "app.services.offline_extractors",
+    "app.services.simulation_scripts",
     "app.services.transcription_service",
+    "app.services.glossary_miner",
     "app.services.rag_service",
+    "app.services.agent",
+    "app.services.agent.sql_sandbox",
+    "app.services.agent.tool_registry",
+    "app.services.agent.report_export",
+    "app.services.agent.minutes_versions",
     "app.services.agent_service",
     "app.services.llm_service",
+    "app.services.minutes_content",
     "app.prompts",
     "app.prompts.templates",
     "app.seed",
+    "app.seed.audio_assets",
+    "app.seed.reference_catalog",
+    "app.seed.sample_meetings",
     "app.seed.seed_data",
     # Uvicorn dynamic plugins
     "uvicorn.logging",
@@ -115,10 +136,18 @@ hiddenimports = [
     "qt_frontend.audio_helper",
     "qt_frontend.ui_utils",
     "qt_frontend.main_window",
+    "qt_frontend.meeting_flow",
+    "qt_frontend.minutes_editor",
+    "qt_frontend.demo_check",
     "qt_frontend.widgets",
     "qt_frontend.widgets.charts",
     "qt_frontend.widgets.floating_caption",
     "qt_frontend.dialogs",
+    "qt_frontend.dialogs.help_guide",
+    "qt_frontend.dialogs.demo_guide",
+    "qt_frontend.dialogs.workbench_dialogs",
+    "qt_frontend.dialogs.admin_dialogs",
+    "qt_frontend.dialogs.knowledge_dialogs",
     "qt_frontend.dialogs.meeting_dialog",
     "qt_frontend.dialogs.voice_qa_dialog",
     "qt_frontend.dialogs.email_draft_dialog",

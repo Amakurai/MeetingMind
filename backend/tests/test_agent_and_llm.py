@@ -70,7 +70,7 @@ def _parse_sse_stream(raw_body: str) -> list[tuple[str, Any]]:
 
 def _create_fresh_meeting_with_raw_transcripts(db: Session) -> int:
     """Create a fresh meeting with raw spoken transcripts containing fillers, ASR typos, decisions, risks & tasks."""
-    org = db.query(Organization).first()
+    org = db.query(Organization).filter(Organization.code == "LT-RD").first() or db.query(Organization).first()
     org_id = org.id if org else None
     tpl = db.query(MeetingTemplate).filter(MeetingTemplate.scene_type == "meeting").first()
     participants = db.query(Participant).limit(3).all()
@@ -97,9 +97,9 @@ def _create_fresh_meeting_with_raw_transcripts(db: Session) -> int:
             )
         )
 
-    sp1 = participants[0].name if len(participants) > 0 else "林致远"
-    sp2 = participants[1].name if len(participants) > 1 else "陈思琪"
-    sp3 = participants[2].name if len(participants) > 2 else "王昊然"
+    sp1 = participants[0].name if len(participants) > 0 else "张磊"
+    sp2 = participants[1].name if len(participants) > 1 else "李敏"
+    sp3 = participants[2].name if len(participants) > 2 else "王鹏"
 
     # Intentionally include adjacent short fragment (seq 1 + 2), fillers, and ASR homophone typos
     segs = [
@@ -119,7 +119,7 @@ def _create_fresh_meeting_with_raw_transcripts(db: Session) -> int:
             speaker_name=sp1,
             start_time=4.8,
             end_time=18.0,
-            text="就是说，今天我们评审米廷曼德的海布瑞德拉格与法斯特API联调进度",
+            text="就是说，今天我们评审仓储系统和拉比特MQ的接口联调进度",
             language="zh",
             source="realtime",
         ),
@@ -129,7 +129,7 @@ def _create_fresh_meeting_with_raw_transcripts(db: Session) -> int:
             speaker_name=sp2,
             start_time=20.0,
             end_time=45.0,
-            text="那个，知识库模块基于西口莱特和BM二五已经跑通，召回率达到93%。我们正式决定把术语纠偏作为纪要生成必选步骤。",
+            text="那个，库存编码和威布胡克回调已经跑通，P95压到210毫秒。我们正式决定把幂等键校验作为上线必选步骤。",
             language="zh",
             source="realtime",
         ),
@@ -139,7 +139,7 @@ def _create_fresh_meeting_with_raw_transcripts(db: Session) -> int:
             speaker_name=sp3,
             start_time=46.0,
             end_time=75.0,
-            text="威斯珀和本地VAD已上线，但存在一个明显风险：多人重叠发言时说话人分离容易串人，需要本周三前补充声纹平滑方案。",
+            text="优A T用例和扫码枪已就绪，但存在一个明显风险：旧款扫码枪偶尔断网，需要本周三前补充离线补传实测报告。",
             language="zh",
             source="realtime",
         ),
@@ -149,7 +149,7 @@ def _create_fresh_meeting_with_raw_transcripts(db: Session) -> int:
             speaker_name=sp1,
             start_time=76.0,
             end_time=105.0,
-            text=f"好，正式拍板：请{sp2}本周五前完成皮欧西离线降级压测报告；请{sp3}明天提交实时字幕延迟优化方案。",
+            text=f"好，正式拍板：请{sp2}本周五前完成试点验证压测报告；请{sp3}明天提交扫码枪重连优化方案。",
             language="zh",
             source="realtime",
         ),
@@ -240,9 +240,9 @@ def test_llm_service_graceful_fallback_on_unreachable_api(
         meeting_title="网络故障降级测试会",
         scene_type="meeting",
         segments=[
-            {"speaker_name": "林致远", "start_time": 0.0, "end_time": 12.0, "text": "我们决定启用离线降级引擎确保演示零报错。"}
+            {"speaker_name": "张磊", "start_time": 0.0, "end_time": 12.0, "text": "我们决定启用离线降级引擎确保内网环境稳定运行。"}
         ],
-        participants=["林致远"],
+        participants=["张磊"],
     )
     assert "网络故障降级测试会" in summary
     assert len(summary) > 20
@@ -352,18 +352,18 @@ def test_full_agent_tools_pipeline_and_versioning(
     term_data = term_resp.json()
     assert term_data["corrected_count"] >= 5
     corrected_terms = {d["source_term"] for d in term_data["corrections"]}
-    assert {"MeetingMind", "Hybrid RAG", "FastAPI", "SQLite", "Whisper", "POC"}.issubset(corrected_terms)
+    assert {"WMS", "RabbitMQ", "SKU", "Webhook", "UAT", "POC"}.issubset(corrected_terms)
     all_cleaned = " ".join(s["cleaned_text"] or "" for s in term_data["segments"])
-    assert "Hybrid RAG" in all_cleaned
-    assert "FastAPI" in all_cleaned
-    assert "SQLite" in all_cleaned
-    assert "海布瑞德拉格" not in all_cleaned
+    assert "WMS" in all_cleaned
+    assert "RabbitMQ" in all_cleaned
+    assert "Webhook" in all_cleaned
+    assert "拉比特MQ" not in all_cleaned
 
     # Tool 4: Retrieve Knowledge (via live rag_service integration)
     session = test_db_env["session_factory"]()
     try:
         rag_res = agent_service.retrieve_knowledge(
-            session, meeting_id, query_text="Hybrid RAG SQLite POC 术语纠偏", top_k=6
+            session, meeting_id, query_text="WMS RabbitMQ POC 幂等键", top_k=6
         )
         assert rag_res["total_hits"] >= 1
         assert rag_res["context_text"]
@@ -420,7 +420,7 @@ def test_full_agent_tools_pipeline_and_versioning(
             "markdown_content": v2_md,
             "status": "reviewed",
             "change_note": "补充发布冻结节点",
-            "created_by": "林致远",
+            "created_by": "张磊",
         },
     )
     assert put_resp.status_code == 200
@@ -468,7 +468,7 @@ def test_full_agent_tools_pipeline_and_versioning(
     assert tr_data["translated_count"] == 4
     assert all(s["translated_text"] for s in tr_data["segments"])
     assert tr_data["translated_markdown"]
-    assert "Hybrid RAG" in tr_data["translated_markdown"]
+    assert "WMS" in tr_data["translated_markdown"]
 
     # Tool 9: Follow-Up Email Drafts (zh / en / bilingual)
     for lang in ("zh", "en", "bilingual"):
@@ -681,30 +681,32 @@ def test_bilingual_offline_translation_en_to_zh_and_zh_to_en(
 ) -> None:
     svc = LLMService()
 
-    # EN -> ZH: Medical imaging foundation model scenario
-    en_med = (
-        "Welcome everyone to the medical imaging foundation model review. "
-        "Our benchmark shows high diagnostic accuracy on 3D CT scan tumor segmentation, "
-        "and we decided to ensure HIPAA compliance and data anonymization before hospital deployment."
+    # EN -> ZH: Overseas warehouse & customs ops scenario
+    en_ops = (
+        "Welcome everyone to the Rotterdam hub review. "
+        "We need to ensure customs clearance delay is resolved with VAT invoice validation and ASN automation, "
+        "and we decided to monitor carrier SLA and proof of delivery before next Monday."
     )
-    zh_med = svc.translate_text(db_session, en_med, source_language="en", target_language="zh")
-    assert "医学影像大模型" in zh_med
-    assert "诊断准确率" in zh_med
-    assert "肿瘤分割" in zh_med
-    assert "数据脱敏" in zh_med
-    assert "HIPAA 合规" in zh_med
+    zh_ops = svc.translate_text(db_session, en_ops, source_language="en", target_language="zh")
+    assert "鹿特丹仓" in zh_ops
+    assert "清关延迟" in zh_ops
+    assert "增值税发票校验" in zh_ops
+    assert "到货预报自动化" in zh_ops
+    assert "签收证明" in zh_ops
 
-    # ZH -> EN: High-concurrency distributed gateway & interview scenario
-    zh_gw = "今天我们重点评审高并发分布式网关架构，采用限流熔断、灰度发布与链路追踪保障高可用，强烈推荐录用该候选人。"
+    # ZH -> EN: Warehouse integration, deployment & interview scenario
+    zh_gw = "今天我们重点对齐仓储系统波次拣货方案，采用蓝绿发布与死信队列保障高可用，强烈推荐录用该候选人。"
     en_gw = svc.translate_text(db_session, zh_gw, source_language="zh", target_language="en")
-    assert "high-concurrency distributed gateway" in en_gw.lower()
-    assert "canary deployment" in en_gw.lower()
+    assert "wms" in en_gw.lower()
+    assert "wave picking" in en_gw.lower()
+    assert "blue-green deployment" in en_gw.lower()
+    assert "dead-letter queue" in en_gw.lower()
     assert "strong hire recommendation" in en_gw.lower()
 
     # Quick translate helper usable by realtime ASR
     quick = agent_service.quick_translate_text(
-        db_session, "我们决定下周一启动联邦学习多中心临床验证", source_language="zh", target_language="en"
+        db_session, "我们决定下周一启动多币种对账和内网部署验证", source_language="zh", target_language="en"
     )
-    assert "federated learning" in quick.lower()
-    assert "multi-center clinical validation" in quick.lower()
+    assert "multi-currency reconciliation" in quick.lower()
+    assert "intranet deployment" in quick.lower()
 

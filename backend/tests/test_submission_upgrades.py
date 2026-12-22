@@ -1,4 +1,4 @@
-"""Comprehensive integration tests for all 15 submission-grade MeetingMind upgrades."""
+"""Comprehensive integration tests for live audio, tool calling, PDF/DOCX ingest, and exports."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def test_demo_speech_wavs_are_valid_spoken_pcm() -> None:
     expected_files = [
         "demo_meeting_weekly.wav",
         "demo_meeting_classroom.wav",
-        "demo_meeting_medai_en.wav",
+        "demo_meeting_eu_ops_en.wav",
     ]
     for name in expected_files:
         wav_path = uploads_dir / name
@@ -128,14 +128,14 @@ def test_live_audio_chunk_and_voice_snippet_endpoints(
     resp = client.post(
         f"/api/meetings/{meeting_id}/transcripts/live-chunk",
         files={"file": ("chunk1.wav", voiced_wav, "audio/wav")},
-        data={"speaker_name": "林致远", "language": "zh", "auto_translate": "true"},
+        data={"speaker_name": "张磊", "language": "zh", "auto_translate": "true"},
     )
     assert resp.status_code == 200, resp.text
     payload = resp.json()
     assert payload["status"] == "transcribed"
     assert len(payload["segments"]) == 1
     assert payload["segments"][0]["source"] == "live_mic"
-    assert payload["segments"][0]["speaker_name"] == "林致远"
+    assert payload["segments"][0]["speaker_name"] == "张磊"
     assert "测试准实时语音同传分片识别" in payload["segments"][0]["text"]
 
     # Main meeting recording path must remain untouched.
@@ -149,7 +149,7 @@ def test_live_audio_chunk_and_voice_snippet_endpoints(
     silent_resp = client.post(
         f"/api/meetings/{meeting_id}/transcripts/live-chunk",
         files={"file": ("silence.wav", silent_wav, "audio/wav")},
-        data={"speaker_name": "林致远", "language": "zh"},
+        data={"speaker_name": "张磊", "language": "zh"},
     )
     assert silent_resp.status_code == 200, silent_resp.text
     silent_data = silent_resp.json()
@@ -189,12 +189,12 @@ def test_batch_speaker_replace_and_merge_next(client: TestClient) -> None:
 
     batch_resp = client.post(
         f"/api/meetings/{meeting_id}/transcripts/batch-speaker",
-        json={"from_speaker": "说话人A", "to_speaker": "林致远"},
+        json={"from_speaker": "说话人A", "to_speaker": "张磊"},
     )
     assert batch_resp.status_code == 200, batch_resp.text
     batch_data = batch_resp.json()
     assert batch_data["updated_count"] == 2
-    assert all(seg["speaker_name"] == "林致远" for seg in batch_data["segments"])
+    assert all(seg["speaker_name"] == "张磊" for seg in batch_data["segments"])
 
     merge_resp = client.post(f"/api/meetings/{meeting_id}/transcripts/{seg1_id}/merge-next")
     assert merge_resp.status_code == 200, merge_resp.text

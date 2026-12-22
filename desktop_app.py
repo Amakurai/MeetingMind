@@ -873,7 +873,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MeetingMind 独立桌面应用启动器")
     parser.add_argument(
         "--demo", action="store_true",
-        help="演示模式使用单独的数据目录和本地默认配置，首次启动载入示例会议",
+        help="使用隔离的沙箱数据目录与本地默认配置启动（首次自动载入示例数据）",
     )
     parser.add_argument(
         "--portable",
@@ -919,7 +919,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="启用调试日志与 WebView 开发者工具",
     )
     parser.add_argument("--smoke-audio", type=Path, help="在全新的自检目录中验证本地语音识别和纪要生成")
-    parser.add_argument("--smoke-demo", action="store_true", help="在空目录中验证隐藏的原生窗口、示例录音和语音问答")
+    parser.add_argument("--smoke-demo", action="store_true", help="在空目录中运行隐藏原生窗口端到端自检")
     parser.add_argument("--smoke-language", default="zh", help="自检音频语种，默认 zh")
     args = parser.parse_args(argv)
     if args.smoke_audio is not None and not (args.smoke_test and args.data_dir):
@@ -975,10 +975,10 @@ def main(argv: list[str] | None = None) -> int:
             if str(backend_dir) not in sys.path:
                 sys.path.insert(0, str(backend_dir))
 
-        demo = args.demo or (is_frozen() and (get_bundle_dir() / "MeetingMind-Demo.txt").is_file())
+        demo = args.demo or (is_frozen() and (get_bundle_dir() / "MeetingMind-Sandbox.marker").is_file())
         if demo:
-            # An unpacked demonstration must never connect to the user's normal
-            # database or inherit a cloud provider from the launching terminal.
+            # Sandbox mode must never connect to the user's normal database
+            # or inherit a cloud provider from the launching terminal.
             os.environ["MEETINGMIND_DEMO"] = "1"
             for name in ("DATABASE_URL", "LLM_API_KEY", "OPENAI_API_KEY", "ASR_API_KEY", "EMBEDDING_API_KEY",
                          "MEETINGMIND_SKIP_SEED", "ASR_MODEL", "ASR_BASE_URL", "LLM_BASE_URL",
@@ -991,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.pop("MEETINGMIND_TRANSLATION_DIR", None)
             if not args.data_dir and not args.portable:
                 local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-                args.data_dir = str(local / "MeetingMindDemo" / "workspace")
+                args.data_dir = str(local / "MeetingMind" / "sandbox")
 
         if args.smoke_audio is not None:
             if not args.smoke_audio.is_file():

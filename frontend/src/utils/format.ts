@@ -67,7 +67,7 @@ export function parseTimestampToSeconds(raw: string | number | null | undefined)
 
 export const SCENE_META: Record<string, { label: string; color: string; bg: string; border: string }> = {
   meeting: { label: '项目会议', color: 'text-indigo-700', bg: 'bg-indigo-50', border: 'border-indigo-200' },
-  classroom: { label: '高校课堂', color: 'text-emerald-700', bg: 'bg-emerald-50', border: 'border-emerald-200' },
+  classroom: { label: '课程培训', color: 'text-emerald-700', bg: 'bg-emerald-50', border: 'border-emerald-200' },
   interview: { label: '客户访谈', color: 'text-amber-700', bg: 'bg-amber-50', border: 'border-amber-200' },
 };
 

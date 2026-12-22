@@ -431,7 +431,7 @@ def test_admin_minutes_crud_and_versioning(client: TestClient, db_session: Sessi
 def test_action_items_crud_and_batch_confirm(client: TestClient) -> None:
     p = client.post(
         "/api/admin/participants",
-        json={"name": "周明轩", "email": "zhou@example.com"},
+        json={"name": "孙静", "email": "jing@example.com"},
     ).json()
     mid = client.post(
         "/api/meetings",
@@ -445,7 +445,7 @@ def test_action_items_crud_and_batch_confirm(client: TestClient) -> None:
             "meeting_id": mid,
             "title": "完成接口联调",
             "description": "核对全部字段",
-            "assignee_name": "周明轩",
+            "assignee_name": "孙静",
             "due_date": "2026-12-01",
             "priority": "high",
             "status": "pending_confirm",
@@ -462,7 +462,7 @@ def test_action_items_crud_and_batch_confirm(client: TestClient) -> None:
         json={
             "meeting_id": mid,
             "title": "补充压力测试报告",
-            "assignee_name": "陈思琪",
+            "assignee_name": "李敏",
             "priority": "urgent",
             "status": "pending_confirm",
         },
@@ -473,7 +473,7 @@ def test_action_items_crud_and_batch_confirm(client: TestClient) -> None:
     # Filter queries
     r_filt = client.get(
         "/api/action-items",
-        params={"meeting_id": mid, "priority": "high", "assignee_name": "周明轩", "q": "联调"},
+        params={"meeting_id": mid, "priority": "high", "assignee_name": "孙静", "q": "联调"},
     )
     assert r_filt.status_code == 200
     assert len(r_filt.json()) == 1

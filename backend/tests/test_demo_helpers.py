@@ -1,4 +1,4 @@
-"""Regression cases for the native demo and the card editor."""
+"""Regression cases for the native meeting flow and the card editor."""
 
 import json
 import sys
@@ -79,16 +79,16 @@ def test_demo_check_requires_a_disposable_workspace(tmp_path):
         parse_args(["--smoke-demo"])
 
 
-def test_rehearsal_steps_and_copy_control(qtbot):
-    from qt_frontend.dialogs.demo_guide import DemoGuide, STEPS
+def test_user_guide_sections_and_navigation(qtbot):
+    from qt_frontend.dialogs.help_guide import GUIDE_SECTIONS, HelpGuideDialog
 
-    guide = DemoGuide(2)
+    guide = HelpGuideDialog(2)
     qtbot.addWidget(guide)
-    assert guide.heading.text() == STEPS[2][1]
-    assert guide.copy_btn.isHidden()
-    guide.next.click()
-    assert not guide.copy_btn.isHidden()
-    guide.select.setCurrentIndex(len(STEPS) - 1)
-    assert not guide.next.isEnabled() and guide.copy_btn.isHidden()
-    assert "提示词与工具" in guide.action.text()
+    assert guide.heading.text() == GUIDE_SECTIONS[2][1]
+    assert guide.prev.isEnabled() and guide.next.isEnabled()
+    guide.select.setCurrentIndex(0)
+    assert not guide.prev.isEnabled() and guide.next.isEnabled()
+    guide.select.setCurrentIndex(len(GUIDE_SECTIONS) - 1)
+    assert not guide.next.isEnabled() and guide.prev.isEnabled()
+    assert "F1" in guide.action.text()
     guide.close()

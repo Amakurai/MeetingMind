@@ -19,7 +19,7 @@ from qfluentwidgets import (
 
 from qt_frontend.api_client import BackendClient
 from qt_frontend.dialogs.command_palette import CommandPaletteDialog
-from qt_frontend.dialogs.demo_guide import DemoGuide
+from qt_frontend.dialogs.help_guide import HelpGuideDialog
 from qt_frontend.theme import apply_stacked_surface, apply_surface_qss, init_fluent_theme
 from qt_frontend.ui_utils import confirm_dialog, toast_info, toast_warning
 from qt_frontend.views.admin_view import AdminInterface
@@ -51,10 +51,11 @@ class MeetingMindMainWindow(FluentWindow):
     def __init__(self, backend_url: str, *, dark: bool = False, auto_load: bool = True) -> None:
         init_fluent_theme(dark=dark)
         super().__init__()
+        self.stackedWidget.setAnimationEnabled(False)
         self._backend_url = backend_url.rstrip("/")
         self.client = BackendClient(self._backend_url)
 
-        suffix = "（独立演示区）" if os.environ.get("MEETINGMIND_DEMO") == "1" else ""
+        suffix = "（沙箱模式）" if os.environ.get("MEETINGMIND_DEMO") == "1" else ""
         self.setWindowTitle("MeetingMind — 智能会议纪要与同传工作台" + suffix)
         icon = _resolve_app_icon()
         if not icon.isNull():
@@ -94,10 +95,10 @@ class MeetingMindMainWindow(FluentWindow):
         # Bottom utility items (Command Palette + Theme Toggle)
         self.navigationInterface.addSeparator(NavigationItemPosition.BOTTOM)
         self.navigationInterface.addItem(
-            routeKey="demoGuide",
+            routeKey="helpGuide",
             icon=FIF.HELP,
-            text="演示讲解 (F1)",
-            onClick=self.open_demo_guide,
+            text="使用指南 (F1)",
+            onClick=self.open_help_guide,
             selectable=False,
             position=NavigationItemPosition.BOTTOM,
         )
@@ -132,7 +133,7 @@ class MeetingMindMainWindow(FluentWindow):
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
         # Global keyboard shortcuts
-        QShortcut(QKeySequence("F1"), self, activated=self.open_demo_guide)
+        QShortcut(QKeySequence("F1"), self, activated=self.open_help_guide)
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self.open_command_palette)
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self._shortcut_new_meeting)
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switchTo(self.meetings_view))
@@ -157,22 +158,26 @@ class MeetingMindMainWindow(FluentWindow):
         apply_stacked_surface(self.stackedWidget)
         for view in (self.meetings_view, self.workbench_view, self.knowledge_view, self.admin_view):
             apply_surface_qss(view)
-        # Re-render dynamic tags, Markdown viewers, and QPainter charts in the active theme
+        # Re-render dynamic tags, cached icons, Markdown viewers, and QPainter charts in the active theme
         if hasattr(self.meetings_view, "reapply_theme"):
             self.meetings_view.reapply_theme()
         if hasattr(self.workbench_view, "reapply_theme"):
             self.workbench_view.reapply_theme()
-        if hasattr(self.admin_view, "repaint_charts"):
+        if hasattr(self.knowledge_view, "reapply_theme"):
+            self.knowledge_view.reapply_theme()
+        if hasattr(self.admin_view, "reapply_theme"):
+            self.admin_view.reapply_theme()
+        elif hasattr(self.admin_view, "repaint_charts"):
             self.admin_view.repaint_charts()
 
     def _on_page_changed(self, _idx: int) -> None:
         cur = self.stackedWidget.currentWidget()
         if cur is self.meetings_view:
-            self.meetings_view.refresh_data()
+            self.meetings_view.refresh_if_stale()
         elif cur is self.knowledge_view:
-            self.knowledge_view.refresh_data()
+            self.knowledge_view.refresh_if_stale()
         elif cur is self.admin_view:
-            self.admin_view.refresh_data()
+            self.admin_view.refresh_if_stale()
 
     def _go_to_meetings(self) -> None:
         self.switchTo(self.meetings_view)
@@ -181,8 +186,7 @@ class MeetingMindMainWindow(FluentWindow):
         self.meetings_view.refresh_data()
         self.knowledge_view.refresh_data()
         if self.workbench_view._meeting_id is not None:
-            self.workbench_view._clear_editor_transient_state()
-            self.workbench_view.load_meeting(self.workbench_view._meeting_id)
+            self.workbench_view.reset_to_empty()
 
     def _open_sample(self, kind: str) -> None:
         if not self.workbench_view.can_change_meeting():
@@ -213,30 +217,32 @@ class MeetingMindMainWindow(FluentWindow):
     def _guide_step(self) -> int:
         page = self.stackedWidget.currentWidget()
         if page is self.knowledge_view:
-            return 8
+            return 6
         if page is self.admin_view:
-            return 9
+            return 7
         wb = self.workbench_view
         if page is not wb or not wb._meeting:
             return 0
         if wb._recording() or not wb._segments:
-            return 7
+            return 1
         if wb.stack.currentIndex() == 2:
-            if wb._minutes_dirty or wb.min_stack.currentIndex() == 1:
+            if wb._minutes_dirty or wb.min_stack.currentIndex() == 1 or int((wb._minutes or {}).get("current_version", 0)) >= 2:
                 return 3
-            if int((wb._minutes or {}).get("current_version", 0)) >= 2:
-                return 4
             return 2 if wb._minutes else 1
         if wb.stack.currentIndex() == 3:
-            return 6 if wb._next_action == "email" else 5
+            return 5
         if wb.stack.currentIndex() == 1:
             return 4
         return 1
 
-    def open_demo_guide(self) -> None:
-        guide = DemoGuide(self._guide_step(), self)
+    def open_help_guide(self) -> None:
+        guide = HelpGuideDialog(self._guide_step(), self)
         guide.exec()
         guide.deleteLater()
+
+    def open_demo_guide(self) -> None:
+        """Backward-compatible alias for open_help_guide."""
+        self.open_help_guide()
 
     def open_command_palette(self) -> None:
         dlg = CommandPaletteDialog(self.client, self)
