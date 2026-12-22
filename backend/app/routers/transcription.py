@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 import app.core.database as app_database
 from app.core.config import get_bundled_demo_wavs_dir, settings, utc_now
 from app.core.database import get_db
+from app.core.web_origin import is_origin_allowed, local_allowed_ports
 from app.models.entities import Meeting, TranscriptSegment
 from app.schemas.api_schemas import (
     TranscriptSegmentCreate,
@@ -50,7 +51,7 @@ from app.services.transcription_service import (
     list_meeting_transcripts,
     merge_segment_with_next,
     normalize_audio_extension,
-    resolve_audio_file_path,
+    resolve_playable_audio_path,
     simulate_realtime_stream,
     transcribe_audio_snippet,
     transcribe_live_audio_chunk,
@@ -425,10 +426,8 @@ async def retranscribe_current_audio(
             raise AudioConflict("当前录音已变更，请刷新后重新确认。")
         if expected_updated_at is not None and expected_updated_at != meeting.updated_at:
             raise AudioConflict("确认期间会议内容已更改，原文字稿已保留，请刷新后重新确认。")
-        path = resolve_audio_file_path(meeting.audio_file_path)
-        if path is None or path.resolve().parent not in {
-            get_uploads_dir().resolve(), get_bundled_demo_wavs_dir().resolve(),
-        }:
+        path = resolve_playable_audio_path(meeting.audio_file_path)
+        if path is None:
             raise HTTPException(status_code=404, detail="当前会议没有可用于识别的录音。")
         return transcribe_uploaded_audio(
             db, meeting, path.name, path, retry=True, replace_existing=replace_existing,
@@ -723,8 +722,8 @@ def get_meeting_audio(
     db: Session = Depends(get_db),
 ) -> FileResponse:
     meeting = _require_meeting(db, meeting_id)
-    audio_path = resolve_audio_file_path(meeting.audio_file_path)
-    if audio_path is None or not audio_path.is_file():
+    audio_path = resolve_playable_audio_path(meeting.audio_file_path)
+    if audio_path is None:
         raise HTTPException(status_code=404, detail=f"会议 ID={meeting_id} 尚未上传录音文件")
 
     media_type = AUDIO_MEDIA_TYPES.get(audio_path.suffix.lower(), "application/octet-stream")
@@ -744,6 +743,16 @@ async def websocket_meeting_transcript(
     websocket: WebSocket,
     meeting_id: int,
 ) -> None:
+    origin = websocket.headers.get("origin")
+    if origin and not is_origin_allowed(
+        origin,
+        websocket.headers.get("host"),
+        allowed_origins=settings.cors_origins,
+        local_ports=local_allowed_ports(settings.backend_port, settings.frontend_port),
+    ):
+        await websocket.close(code=4403, reason="Origin not allowed")
+        return
+
     def _meeting_exists() -> bool:
         with _open_ws_db(websocket) as db:
             return get_meeting_or_none(db, meeting_id) is not None

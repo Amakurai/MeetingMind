@@ -438,8 +438,18 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
             return (
               <div
                 key={m.id}
+                role="button"
+                tabIndex={0}
+                aria-label={`进入会议：${m.title}`}
                 onClick={() => onSelectMeeting(m.id)}
-                className="group bg-white rounded-2xl border border-slate-200/80 hover:border-indigo-300 p-5 shadow-soft hover:shadow-card transition-all cursor-pointer flex flex-col justify-between gap-4"
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectMeeting(m.id);
+                  }
+                }}
+                className="group bg-white rounded-2xl border border-slate-200/80 hover:border-indigo-300 p-5 shadow-soft hover:shadow-card transition-all cursor-pointer flex flex-col justify-between gap-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 focus-visible:ring-offset-2"
               >
                 <div className="space-y-3">
                   <div className="flex items-start justify-between gap-2">
@@ -462,9 +472,11 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
                       )}
                     </div>
                     <button
+                      type="button"
                       onClick={(e) => handleDelete(e, m)}
-                      className="p-1.5 rounded-lg text-slate-300 hover:text-rose-600 hover:bg-rose-50 opacity-0 group-hover:opacity-100 transition-all"
+                      className="p-1.5 rounded-lg text-slate-300 hover:text-rose-600 hover:bg-rose-50 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-rose-500/40 transition-all"
                       title="删除会议"
+                      aria-label={`删除会议：${m.title}`}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>

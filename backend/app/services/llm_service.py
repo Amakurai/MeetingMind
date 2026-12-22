@@ -491,6 +491,11 @@ class LLMService:
         text = (raw_text or "").strip()
         if not cfg.is_configured or len(text) < 4:
             return None
+        # The prompt window is 1500 chars. Rewriting a longer utterance from a
+        # truncated prompt would silently drop its tail, so keep the complete
+        # rule-cleaned text instead (callers fall back when this returns None).
+        if len(text) > 1500:
+            return None
         sys_p, usr_p = render_prompt(
             TRANSCRIPT_ORGANIZE_PROMPT,
             language=language or "zh",
@@ -523,6 +528,8 @@ class LLMService:
         cfg = llm_config if llm_config is not None else get_llm_config(db)
         clean_text = (text or "").strip()
         if not cfg.is_configured or not clean_text or not glossary_terms:
+            return None
+        if len(clean_text) > 1500:
             return None
         glossary_lines = []
         for g in glossary_terms[:60]:
@@ -590,24 +597,28 @@ class LLMService:
         llm_config: LLMConfig | None = None,
     ) -> str:
         transcript_text = self._format_transcript_lines(segments)
-        sys_p, usr_p = render_prompt(
-            SUMMARY_PROMPT,
-            language=language,
-            meeting_title=meeting_title,
-            scene_type=scene_type,
-            participants="、".join(participants) if participants else "未指定",
-            template_instructions=template_instructions or "标准结构化纪要",
-            rag_context=rag_context[:1800] if rag_context else "无额外知识库上下文",
-            transcript=transcript_text[:6000],
-        )
-        llm_out = self.chat_completion_sync(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            db=db,
-            temperature=0.2,
-            llm_config=llm_config,
-        )
-        if llm_out:
-            return llm_out
+        summaries: list[str] = []
+        for batch in self._transcript_batches(transcript_text):
+            sys_p, usr_p = render_prompt(
+                SUMMARY_PROMPT,
+                language=language,
+                meeting_title=meeting_title,
+                scene_type=scene_type,
+                participants="、".join(participants) if participants else "未指定",
+                template_instructions=template_instructions or "标准结构化纪要",
+                rag_context=rag_context[:1800] if rag_context else "无额外知识库上下文",
+                transcript=batch,
+            )
+            llm_out = self.chat_completion_sync(
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                db=db,
+                temperature=0.2,
+                llm_config=llm_config,
+            )
+            if llm_out and llm_out.strip():
+                summaries.append(llm_out.strip())
+        if summaries:
+            return "\n\n".join(summaries)
 
         return self._offline_generate_summary(
             meeting_title=meeting_title,
@@ -633,42 +644,48 @@ class LLMService:
     ) -> list[dict[str, Any]]:
         transcript_text = self._format_transcript_lines(segments)
         tpl_str = json.dumps(template_sections or [], ensure_ascii=False)
-        sys_p, usr_p = render_prompt(
-            SECTIONS_PROMPT,
-            language=language,
-            meeting_title=meeting_title,
-            scene_type=scene_type,
-            template_sections=tpl_str,
-            rag_context=rag_context[:1500] if rag_context else "无",
-            transcript=transcript_text[:6000],
-        )
-        llm_out = self.chat_completion_sync(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            db=db,
-            temperature=0.2,
-            llm_config=llm_config,
-        )
-        parsed = extract_json_payload(llm_out or "")
-        if isinstance(parsed, list) and parsed:
-            normalized = []
-            for idx, item in enumerate(parsed):
+        normalized_all: list[dict[str, Any]] = []
+        seen_sections: set[tuple[str, str, tuple[str, ...]]] = set()
+        for batch in self._transcript_batches(transcript_text):
+            sys_p, usr_p = render_prompt(
+                SECTIONS_PROMPT,
+                language=language,
+                meeting_title=meeting_title,
+                scene_type=scene_type,
+                template_sections=tpl_str,
+                rag_context=rag_context[:1500] if rag_context else "无",
+                transcript=batch,
+            )
+            llm_out = self.chat_completion_sync(
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                db=db,
+                temperature=0.2,
+                llm_config=llm_config,
+            )
+            parsed = extract_json_payload(llm_out or "")
+            if not isinstance(parsed, list):
+                continue
+            for item in parsed:
                 if not isinstance(item, dict):
                     continue
                 pts = item.get("points") or item.get("key_points") or item.get("bullets") or []
                 if isinstance(pts, str):
                     pts = [pts]
                 ts = item.get("timestamp") or item.get("time_range") or ""
-                normalized.append(
-                    {
-                        "title": str(item.get("title") or f"章节 {idx + 1}"),
-                        "timestamp": str(ts),
-                        "summary": str(item.get("summary") or ""),
-                        "points": [str(p) for p in pts if str(p).strip()],
-                        "speakers": [str(s) for s in (item.get("speakers") or [])],
-                    }
-                )
-            if normalized:
-                return normalized
+                section = {
+                    "title": str(item.get("title") or f"章节 {len(normalized_all) + 1}"),
+                    "timestamp": str(ts),
+                    "summary": str(item.get("summary") or ""),
+                    "points": [str(p) for p in pts if str(p).strip()],
+                    "speakers": [str(s) for s in (item.get("speakers") or [])],
+                }
+                key = (section["title"], section["summary"], tuple(section["points"]))
+                if key in seen_sections:
+                    continue
+                seen_sections.add(key)
+                normalized_all.append(section)
+        if normalized_all:
+            return normalized_all
 
         return self._offline_generate_sections(
             scene_type=scene_type,
@@ -687,38 +704,46 @@ class LLMService:
         llm_config: LLMConfig | None = None,
     ) -> list[dict[str, Any]]:
         transcript_text = self._format_transcript_lines(segments)
-        sys_p, usr_p = render_prompt(
-            DECISIONS_PROMPT,
-            language=language,
-            meeting_title=meeting_title,
-            rag_context=rag_context[:1200] if rag_context else "无",
-            transcript=transcript_text[:6000],
-        )
-        llm_out = self.chat_completion_sync(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            db=db,
-            temperature=0.1,
-            llm_config=llm_config,
-        )
-        parsed = extract_json_payload(llm_out or "")
-        if isinstance(parsed, list) and parsed:
-            out: list[dict[str, Any]] = []
+        out: list[dict[str, Any]] = []
+        seen_decisions: set[str] = set()
+        for batch in self._transcript_batches(transcript_text):
+            sys_p, usr_p = render_prompt(
+                DECISIONS_PROMPT,
+                language=language,
+                meeting_title=meeting_title,
+                rag_context=rag_context[:1200] if rag_context else "无",
+                transcript=batch,
+            )
+            llm_out = self.chat_completion_sync(
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                db=db,
+                temperature=0.1,
+                llm_config=llm_config,
+            )
+            parsed = extract_json_payload(llm_out or "")
+            if not isinstance(parsed, list):
+                continue
             for item in parsed:
                 if isinstance(item, str) and item.strip():
-                    out.append({"decision": item.strip(), "owner": "", "rationale": "", "timestamp": ""})
+                    candidate = {"decision": item.strip(), "owner": "", "rationale": "", "timestamp": ""}
                 elif isinstance(item, dict):
                     dec = str(item.get("decision") or item.get("content") or item.get("title") or "").strip()
-                    if dec:
-                        out.append(
-                            {
-                                "decision": dec,
-                                "owner": str(item.get("owner") or ""),
-                                "rationale": str(item.get("rationale") or ""),
-                                "timestamp": str(item.get("timestamp") or ""),
-                            }
-                        )
-            if out:
-                return out
+                    if not dec:
+                        continue
+                    candidate = {
+                        "decision": dec,
+                        "owner": str(item.get("owner") or ""),
+                        "rationale": str(item.get("rationale") or ""),
+                        "timestamp": str(item.get("timestamp") or ""),
+                    }
+                else:
+                    continue
+                dedupe_key = " ".join(candidate["decision"].split()).casefold()
+                if dedupe_key not in seen_decisions:
+                    seen_decisions.add(dedupe_key)
+                    out.append(candidate)
+        if out:
+            return out
 
         return self._offline_extract_decisions(segments)
 
@@ -732,41 +757,50 @@ class LLMService:
         llm_config: LLMConfig | None = None,
     ) -> list[dict[str, Any]]:
         transcript_text = self._format_transcript_lines(segments)
-        sys_p, usr_p = render_prompt(
-            RISKS_PROMPT,
-            language=language,
-            meeting_title=meeting_title,
-            rag_context=rag_context[:1200] if rag_context else "无",
-            transcript=transcript_text[:6000],
-        )
-        llm_out = self.chat_completion_sync(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            db=db,
-            temperature=0.1,
-            llm_config=llm_config,
-        )
-        parsed = extract_json_payload(llm_out or "")
-        if isinstance(parsed, list) and parsed:
-            out: list[dict[str, Any]] = []
+        out: list[dict[str, Any]] = []
+        seen_risks: set[str] = set()
+        for batch in self._transcript_batches(transcript_text):
+            sys_p, usr_p = render_prompt(
+                RISKS_PROMPT,
+                language=language,
+                meeting_title=meeting_title,
+                rag_context=rag_context[:1200] if rag_context else "无",
+                transcript=batch,
+            )
+            llm_out = self.chat_completion_sync(
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                db=db,
+                temperature=0.1,
+                llm_config=llm_config,
+            )
+            parsed = extract_json_payload(llm_out or "")
+            if not isinstance(parsed, list):
+                continue
             for item in parsed:
                 if isinstance(item, str) and item.strip():
-                    out.append(
-                        {"risk": item.strip(), "severity": "medium", "mitigation": "", "owner": "", "timestamp": ""}
-                    )
+                    candidate = {
+                        "risk": item.strip(), "severity": "medium", "mitigation": "",
+                        "owner": "", "timestamp": "",
+                    }
                 elif isinstance(item, dict):
                     rk = str(item.get("risk") or item.get("content") or item.get("title") or "").strip()
-                    if rk:
-                        out.append(
-                            {
-                                "risk": rk,
-                                "severity": str(item.get("severity") or "medium"),
-                                "mitigation": str(item.get("mitigation") or ""),
-                                "owner": str(item.get("owner") or ""),
-                                "timestamp": str(item.get("timestamp") or ""),
-                            }
-                        )
-            if out:
-                return out
+                    if not rk:
+                        continue
+                    candidate = {
+                        "risk": rk,
+                        "severity": str(item.get("severity") or "medium"),
+                        "mitigation": str(item.get("mitigation") or ""),
+                        "owner": str(item.get("owner") or ""),
+                        "timestamp": str(item.get("timestamp") or ""),
+                    }
+                else:
+                    continue
+                dedupe_key = " ".join(candidate["risk"].split()).casefold()
+                if dedupe_key not in seen_risks:
+                    seen_risks.add(dedupe_key)
+                    out.append(candidate)
+        if out:
+            return out
 
         return self._offline_extract_risks(segments)
 
@@ -782,23 +816,26 @@ class LLMService:
     ) -> list[dict[str, Any]]:
         transcript_text = self._format_transcript_lines(segments)
         p_names = [p.get("name", "") for p in participants if p.get("name")]
-        sys_p, usr_p = render_prompt(
-            ACTION_ITEMS_PROMPT,
-            language=language,
-            meeting_title=meeting_title,
-            meeting_date=(meeting_date or utc_now()).strftime("%Y-%m-%d"),
-            participants="、".join(p_names) if p_names else "未指定",
-            transcript=transcript_text[:6000],
-        )
-        llm_out = self.chat_completion_sync(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            db=db,
-            temperature=0.1,
-            llm_config=llm_config,
-        )
-        parsed = extract_json_payload(llm_out or "")
-        if isinstance(parsed, list) and parsed:
-            results: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
+        seen_tasks: set[tuple[str, str]] = set()
+        for batch in self._transcript_batches(transcript_text):
+            sys_p, usr_p = render_prompt(
+                ACTION_ITEMS_PROMPT,
+                language=language,
+                meeting_title=meeting_title,
+                meeting_date=(meeting_date or utc_now()).strftime("%Y-%m-%d"),
+                participants="、".join(p_names) if p_names else "未指定",
+                transcript=batch,
+            )
+            llm_out = self.chat_completion_sync(
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                db=db,
+                temperature=0.1,
+                llm_config=llm_config,
+            )
+            parsed = extract_json_payload(llm_out or "")
+            if not isinstance(parsed, list):
+                continue
             for item in parsed:
                 if not isinstance(item, dict):
                     continue
@@ -812,19 +849,21 @@ class LLMService:
                 priority = str(item.get("priority") or "medium").lower()
                 if priority not in {"low", "medium", "high", "urgent"}:
                     priority = "medium"
-                results.append(
-                    {
-                        "title": title[:280],
-                        "description": str(item.get("description") or title),
-                        "assignee_name": matched_p["name"] if matched_p else (assignee_name or "待分配"),
-                        "assignee_id": matched_p["id"] if matched_p else None,
-                        "due_date": item.get("due_date") or parse_due_date(title, meeting_date),
-                        "priority": priority,
-                        "source_timestamp": ts_float,
-                    }
-                )
-            if results:
-                return results
+                task = {
+                    "title": title[:280],
+                    "description": str(item.get("description") or title),
+                    "assignee_name": matched_p["name"] if matched_p else (assignee_name or "待分配"),
+                    "assignee_id": matched_p["id"] if matched_p else None,
+                    "due_date": item.get("due_date") or parse_due_date(title, meeting_date),
+                    "priority": priority,
+                    "source_timestamp": ts_float,
+                }
+                dedupe_key = (" ".join(task["title"].split()).casefold(), task["assignee_name"].casefold())
+                if dedupe_key not in seen_tasks:
+                    seen_tasks.add(dedupe_key)
+                    results.append(task)
+        if results:
+            return results
 
         return self._offline_extract_action_items(segments, participants, meeting_date)
 
@@ -1157,18 +1196,66 @@ class LLMService:
     def _match_participant(
         name_hint: str, participants: list[dict[str, Any]]
     ) -> Optional[dict[str, Any]]:
-        if not name_hint:
+        if not name_hint or not name_hint.strip():
             return None
-        hint = name_hint.strip().lower()
+        hint = name_hint.strip().casefold()
+
+        def _candidates(p: dict[str, Any]) -> list[str]:
+            name = str(p.get("name") or "").strip()
+            raw_aliases = re.split(r"[,，/|;；]", str(p.get("aliases") or ""))
+            return [v.casefold() for v in [name, *(a.strip() for a in raw_aliases)] if v.strip()]
+
+        def _contains(haystack: str, needle: str) -> bool:
+            # ASCII names need token boundaries ("Li" must not match "Alice");
+            # CJK names have no separators, so an unambiguous substring is allowed.
+            if needle.isascii():
+                return re.search(
+                    rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack
+                ) is not None
+            return needle in haystack
+
+        # Prefer an exact name/alias match regardless of participant ordering.
         for p in participants:
-            pname = str(p.get("name") or "").strip()
-            if pname and (hint == pname.lower() or pname.lower() in hint or hint in pname.lower()):
+            if hint in _candidates(p):
                 return p
-            aliases = [a.strip() for a in re.split(r"[,，/|;；]", str(p.get("aliases") or "")) if a.strip()]
-            for al in aliases:
-                if hint == al.lower() or al.lower() in hint:
-                    return p
+
+        # Accept a partial match only when exactly one participant fits.
+        matches: list[dict[str, Any]] = []
+        for p in participants:
+            for cand in _candidates(p):
+                if len(cand) >= 2 and len(hint) >= 2 and (
+                    _contains(hint, cand) or _contains(cand, hint)
+                ):
+                    matches.append(p)
+                    break
+        if matches and all(m is matches[0] for m in matches):
+            return matches[0]
         return None
+
+    @staticmethod
+    def _transcript_batches(text: str, limit: int = 6000) -> list[str]:
+        """Split formatted transcript on line boundaries so long meetings are not truncated."""
+        if len(text) <= limit:
+            return [text]
+        batches: list[str] = []
+        current: list[str] = []
+        current_len = 0
+        for raw_line in text.splitlines(keepends=True):
+            line = raw_line
+            while len(line) > limit:
+                if current:
+                    batches.append("".join(current))
+                    current, current_len = [], 0
+                batches.append(line[:limit])
+                line = line[limit:]
+            if current and current_len + len(line) > limit:
+                batches.append("".join(current))
+                current, current_len = [], 0
+            current.append(line)
+            current_len += len(line)
+        if current:
+            batches.append("".join(current))
+        return [b for b in batches if b.strip()] or [text[:limit]]
 
     def _offline_generate_summary(
         self,

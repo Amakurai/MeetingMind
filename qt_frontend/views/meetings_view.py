@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -61,12 +62,14 @@ class MeetingsInterface(QWidget):
 
     meeting_selected = pyqtSignal(int)
     sample_requested = pyqtSignal(str)
+    meeting_deleted = pyqtSignal(int)
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("meetingsInterface")
         self._client = client
         self._workers = WorkerPool()
+        self.delete_guard: Callable[[int], bool] | None = None
         self._meetings: list[dict[str, Any]] = []
         self._scene_filter = ""
         self._status_filter = ""
@@ -528,6 +531,8 @@ class MeetingsInterface(QWidget):
         self._workers.run(self._client.update_meeting, meeting_id, payload, on_ok=_ok, on_err=_err)
 
     def _delete_meeting(self, meeting_id: int, title: str) -> None:
+        if self.delete_guard is not None and not self.delete_guard(meeting_id):
+            return
         if not confirm_dialog(
             self,
             "删除会议",
@@ -535,10 +540,16 @@ class MeetingsInterface(QWidget):
             yes_text="删除",
         ):
             return
+
+        def _deleted(_: Any) -> None:
+            toast_success(self, "已删除会议", title)
+            self.meeting_deleted.emit(int(meeting_id))
+            self.refresh_data()
+
         self._workers.run(
             self._client.delete_meeting,
             meeting_id,
-            on_ok=lambda _: (toast_success(self, "已删除会议", title), self.refresh_data()),
+            on_ok=_deleted,
             on_err=lambda e: toast_error(self, "删除失败", format_error(e)),
         )
 

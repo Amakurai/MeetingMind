@@ -301,10 +301,34 @@ def resolve_audio_file_path(stored_path: Optional[str]) -> Optional[Path]:
     return None
 
 
-def cleanup_uploaded_audio_file(stored_path: Optional[str]) -> bool:
+def resolve_playable_audio_path(stored_path: Optional[str]) -> Optional[Path]:
+    """Resolve a recording for playback/retry only when it lives inside a managed audio root.
+
+    The stored path comes from the database, so a stale or tampered row must never
+    turn the audio endpoint into an arbitrary local-file reader.
+    """
+    path = resolve_audio_file_path(stored_path)
+    if path is None:
+        return None
+    try:
+        resolved = path.resolve()
+        roots = (
+            get_uploads_dir().resolve(),
+            app_config.get_bundled_demo_wavs_dir().resolve(),
+        )
+        if resolved.is_file() and any(resolved.is_relative_to(root) for root in roots):
+            return resolved
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def cleanup_uploaded_audio_file(stored_path: Optional[str], meeting_id: Optional[int] = None) -> bool:
     """Safely remove an orphaned uploaded `meeting_*` audio file inside UPLOADS_DIR.
 
     Never deletes shared `demo_*.wav` assets or any file outside the configured uploads directory.
+    When `meeting_id` is given, also require the ``meeting_<id>_`` filename prefix so a
+    mis-pointed row cannot delete another meeting's recording.
     """
     if not stored_path:
         return False
@@ -315,6 +339,7 @@ def cleanup_uploaded_audio_file(stored_path: Optional[str]) -> bool:
         if not path.is_absolute():
             path = get_uploads_dir() / path if path.parent == Path(".") else app_config.BACKEND_DIR / path
         if (not path.name.startswith("meeting_")
+                or (meeting_id is not None and not path.name.startswith(f"meeting_{meeting_id}_"))
                 or path.parent.resolve() != get_uploads_dir().resolve()
                 or path.is_symlink() or not path.is_file()):
             return False
@@ -691,7 +716,7 @@ def transcribe_uploaded_audio(
     }
     db.commit()
     if not retry and previous and previous != audio_file_path:
-        cleanup_uploaded_audio_file(previous)
+        cleanup_uploaded_audio_file(previous, meeting_id=meeting_id)
     return response
 
 
@@ -794,6 +819,16 @@ def import_dialogue_text(
     if not items:
         raise ValueError("未从导入文本中解析出有效发言内容")
 
+    # Translation may call an external LLM. Resolve it BEFORE deleting the old
+    # transcript so the SQLite write lock is only held for the short final write.
+    if auto_translate:
+        for item in items:
+            text_clean = (item.cleaned_text or item.text or "").strip()
+            if not text_clean or item.translated_text:
+                continue
+            item_lang = (item.language or eff_lang or "zh").strip()
+            item.translated_text = _safe_auto_translate_text(db, meeting, text_clean, item_lang)
+
     if replace_existing:
         db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting.id).delete(
             synchronize_session=False
@@ -805,7 +840,7 @@ def import_dialogue_text(
         meeting=meeting,
         items=items,
         default_source="import",
-        auto_translate=auto_translate,
+        auto_translate=False,
     )
 
 
@@ -1226,9 +1261,11 @@ def merge_segment_with_next(
             return f"{left}{right}"
         return f"{left} {right}"
 
-    curr.text = _join_texts(curr.text, nxt.text)
+    old_raw = curr.text
+    old_clean = curr.cleaned_text
+    curr.text = _join_texts(old_raw, nxt.text)
     if curr.cleaned_text or nxt.cleaned_text:
-        curr.cleaned_text = _join_texts(curr.cleaned_text or curr.text, nxt.cleaned_text or nxt.text)
+        curr.cleaned_text = _join_texts(old_clean or old_raw, nxt.cleaned_text or nxt.text)
     if curr.translated_text and nxt.translated_text:
         curr.translated_text = _join_texts(curr.translated_text, nxt.translated_text)
     else:

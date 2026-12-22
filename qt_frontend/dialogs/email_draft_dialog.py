@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QMessageBox,
     QStackedWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -62,6 +64,9 @@ class EmailDraftDialog(QDialog):
         self._workers = WorkerPool()
         self._drafts: list[dict[str, Any]] = []
         self._current_draft_id: int | None = None
+        self._form_baseline: tuple[str, str, str] = ("", "", "")
+        self._generating = False
+        self._transition_in_progress = False
 
         self.setWindowTitle(f"会后跟进邮件草稿 — {meeting.get('title', '')}")
         screen = self.screen().availableGeometry()
@@ -183,6 +188,7 @@ class EmailDraftDialog(QDialog):
         foot.addWidget(self.close_btn)
         root.addLayout(foot)
 
+        self._form_baseline = self._form_snapshot()
         self._sync_buttons()
         if auto_generate:
             self._generate_draft()
@@ -200,44 +206,153 @@ class EmailDraftDialog(QDialog):
             cur.append(email)
             self.recipients_edit.setText(", ".join(cur))
 
-    def _load_drafts(self, select_id: int | None = None) -> None:
-        def _ok(drafts: list[dict[str, Any]]) -> None:
-            self._drafts = drafts or []
-            self.draft_combo.blockSignals(True)
-            self.draft_combo.clear()
-            for d in self._drafts:
-                did = int(d["id"])
-                subj = str(d.get("subject") or f"草稿 #{did}")[:44]
-                lang = str(d.get("language") or "zh")
-                self.draft_combo.addItem(f"[{lang}] {subj}", userData=did)
+    def _form_snapshot(self) -> tuple[str, str, str]:
+        return (
+            self.recipients_edit.text(),
+            self.subject_edit.text(),
+            self.body_edit.toPlainText(),
+        )
+
+    def _has_unsaved_changes(self) -> bool:
+        return self._form_snapshot() != self._form_baseline
+
+    def _ask_unsaved_changes(self) -> str:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("邮件草稿有未保存修改")
+        box.setText("当前草稿有尚未保存的修改。")
+        save_btn = None
+        if self._current_draft_id is not None:
+            save_btn = box.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton("放弃修改", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if save_btn is not None and clicked is save_btn:
+            return "save"
+        if clicked is discard_btn:
+            return "discard"
+        return "cancel"
+
+    def _restore_draft_combo(self) -> None:
+        idx = -1
+        if self._current_draft_id is not None:
+            for i, d in enumerate(self._drafts):
+                if int(d["id"]) == self._current_draft_id:
+                    idx = i
+                    break
+        self.draft_combo.blockSignals(True)
+        self.draft_combo.setCurrentIndex(idx)
+        self.draft_combo.blockSignals(False)
+
+    def _run_after_unsaved(
+        self,
+        proceed: Callable[[], None],
+        on_abort: Callable[[], None] | None = None,
+    ) -> None:
+        if self._transition_in_progress or self._generating:
+            return
+        if not self._has_unsaved_changes():
+            proceed()
+            return
+        action = self._ask_unsaved_changes()
+        if action == "save" and self._current_draft_id is not None:
+            self._save_draft(on_saved=proceed, on_error=on_abort)
+        elif action == "discard":
+            proceed()
+        elif on_abort is not None:
+            on_abort()
+
+    def _sync_editing_state(self) -> None:
+        locked = self._generating or self._transition_in_progress
+        for widget in (
+            self.lang_combo,
+            self.note_edit,
+            self.draft_combo,
+            self.recipients_edit,
+            self.subject_edit,
+            self.body_edit,
+        ):
+            widget.setEnabled(not locked)
+        self.gen_btn.setEnabled(not locked)
+        self._sync_buttons()
+
+    def _set_transition_busy(self, busy: bool) -> None:
+        self._transition_in_progress = busy
+        self._sync_editing_state()
+
+    @staticmethod
+    def _draft_label(draft: dict[str, Any]) -> str:
+        did = int(draft["id"])
+        subj = str(draft.get("subject") or f"草稿 #{did}")[:44]
+        lang = str(draft.get("language") or "zh")
+        return f"[{lang}] {subj}"
+
+    def _show_drafts(self, drafts: list[dict[str, Any]], select_id: int | None = None) -> None:
+        self._drafts = drafts or []
+        self.draft_combo.blockSignals(True)
+        self.draft_combo.clear()
+        for d in self._drafts:
+            self.draft_combo.addItem(self._draft_label(d), userData=int(d["id"]))
+        if self._drafts:
+            idx = 0
+            if select_id is not None:
+                for i, d in enumerate(self._drafts):
+                    if int(d["id"]) == select_id:
+                        idx = i
+                        break
+            self.draft_combo.setCurrentIndex(idx)
             self.draft_combo.blockSignals(False)
-            if self._drafts:
-                idx = 0
-                if select_id is not None:
-                    for i, d in enumerate(self._drafts):
-                        if int(d["id"]) == select_id:
-                            idx = i
-                            break
-                self.draft_combo.setCurrentIndex(idx)
-                self._apply_draft(self._drafts[idx])
-            else:
-                self._current_draft_id = None
-                self.recipients_edit.clear()
-                self.subject_edit.clear()
-                self.body_edit.clear()
-                self.body_preview.clear()
-                self._sync_buttons()
+            self._apply_draft(self._drafts[idx])
+        else:
+            self.draft_combo.setCurrentIndex(-1)
+            self.draft_combo.blockSignals(False)
+            self._current_draft_id = None
+            self.recipients_edit.clear()
+            self.subject_edit.clear()
+            self.body_edit.clear()
+            self.body_preview.clear()
+            self._form_baseline = self._form_snapshot()
+            self._sync_buttons()
+
+    def _load_drafts(
+        self,
+        select_id: int | None = None,
+        on_finished: Callable[[], None] | None = None,
+    ) -> None:
+        def _ok(drafts: list[dict[str, Any]]) -> None:
+            self._show_drafts(drafts, select_id)
+            if on_finished is not None:
+                on_finished()
+
+        def _err(e: Any) -> None:
+            toast_error(self, "加载邮件草稿失败", format_error(e))
+            if on_finished is not None:
+                on_finished()
 
         self._workers.run(
             self._client.list_email_drafts,
             self._meeting_id,
             on_ok=_ok,
-            on_err=lambda e: toast_error(self, "加载邮件草稿失败", format_error(e)),
+            on_err=_err,
         )
 
     def _on_draft_selected(self, idx: int) -> None:
-        if 0 <= idx < len(self._drafts):
-            self._apply_draft(self._drafts[idx])
+        if self._generating or self._transition_in_progress:
+            self._restore_draft_combo()
+            return
+        if not 0 <= idx < len(self._drafts):
+            return
+        target = self._drafts[idx]
+        if self._current_draft_id is not None and int(target["id"]) == self._current_draft_id:
+            return
+
+        def proceed() -> None:
+            self._apply_draft(target)
+
+        self._run_after_unsaved(proceed, self._restore_draft_combo)
 
     def _apply_draft(self, d: dict[str, Any]) -> None:
         self._current_draft_id = int(d["id"])
@@ -252,17 +367,28 @@ class EmailDraftDialog(QDialog):
         self.body_edit.setPlainText(body)
         if self.body_stack.currentIndex() == 1:
             self.body_preview.setHtml(render_markdown_html(body))
+        self._form_baseline = self._form_snapshot()
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
-        has = self._current_draft_id is not None
+        has = (
+            self._current_draft_id is not None
+            and not self._generating
+            and not self._transition_in_progress
+        )
         self.save_btn.setEnabled(has)
         self.eml_btn.setEnabled(has)
         self.delete_btn.setEnabled(has)
 
     def _generate_draft(self) -> None:
-        self.gen_btn.setEnabled(False)
+        if self._generating or self._transition_in_progress:
+            return
+        self._run_after_unsaved(self._generate_draft_now)
+
+    def _generate_draft_now(self) -> None:
+        self._generating = True
         self.gen_btn.setText("正在生成…")
+        self._sync_editing_state()
         recs_str = ", ".join(x.strip() for x in self.recipients_edit.text().split(",") if x.strip())
         payload = {
             "language": self.lang_combo.currentData() or "zh",
@@ -273,15 +399,21 @@ class EmailDraftDialog(QDialog):
         def _ok(res: dict[str, Any]) -> None:
             self.mode_seg.setCurrentItem("preview")
             self._switch_mode(1)
+            if res.get("id"):
+                new_id = int(res["id"])
+                self._drafts = [res] + [d for d in self._drafts if int(d["id"]) != new_id]
+                self._show_drafts(self._drafts, select_id=new_id)
+            else:
+                self._load_drafts(select_id=self._current_draft_id)
             toast_success(self, "已生成草稿，尚未发送")
-            self._load_drafts(select_id=int(res["id"]) if res.get("id") else None)
 
         def _err(e: Any) -> None:
             toast_error(self, "生成邮件草稿失败", format_error(e))
 
         def _fin() -> None:
-            self.gen_btn.setEnabled(True)
+            self._generating = False
             self.gen_btn.setText("生成邮件草稿")
+            self._sync_editing_state()
 
         self._workers.run(
             self._client.generate_email_draft,
@@ -292,13 +424,31 @@ class EmailDraftDialog(QDialog):
             on_finally=_fin,
         )
 
-    def _save_draft(self) -> None:
+    def _update_cached_draft(self, draft_id: int, updated: dict[str, Any]) -> None:
+        for i, draft in enumerate(self._drafts):
+            if int(draft["id"]) == draft_id:
+                self._drafts[i] = {**draft, **updated}
+                if i < self.draft_combo.count():
+                    self.draft_combo.setItemText(i, self._draft_label(self._drafts[i]))
+                break
+
+    def _save_draft(
+        self,
+        on_saved: Callable[[], None] | None = None,
+        on_error: Callable[[], None] | None = None,
+    ) -> None:
+        if self._transition_in_progress:
+            return
         if self._current_draft_id is None:
+            if on_error is not None:
+                on_error()
             return
         subject = self.subject_edit.text().strip()
         if not subject:
             toast_warning(self, "请填写邮件主题", "邮件主题不能为空。")
             self.subject_edit.setFocus()
+            if on_error is not None:
+                on_error()
             return
         recs_str = ", ".join(x.strip() for x in self.recipients_edit.text().split(",") if x.strip())
         payload = {
@@ -306,18 +456,35 @@ class EmailDraftDialog(QDialog):
             "recipients": recs_str,
             "body_markdown": self.body_edit.toPlainText(),
         }
+        draft_id = self._current_draft_id
+        self._set_transition_busy(True)
 
         def _ok(res: dict[str, Any]) -> None:
+            self._update_cached_draft(draft_id, res or {})
+            self._form_baseline = self._form_snapshot()
             toast_success(self, "已保存草稿修改")
-            self._load_drafts(select_id=self._current_draft_id)
+            if on_saved is not None:
+                self._set_transition_busy(False)
+                on_saved()
+            else:
+                self._load_drafts(
+                    select_id=draft_id,
+                    on_finished=lambda: self._set_transition_busy(False),
+                )
+
+        def _err(e: Any) -> None:
+            self._set_transition_busy(False)
+            toast_error(self, "保存失败", format_error(e))
+            if on_error is not None:
+                on_error()
 
         self._workers.run(
             self._client.update_email_draft,
             self._meeting_id,
-            self._current_draft_id,
+            draft_id,
             payload,
             on_ok=_ok,
-            on_err=lambda e: toast_error(self, "保存失败", format_error(e)),
+            on_err=_err,
         )
 
     def _delete_current_draft(self) -> None:
@@ -370,5 +537,17 @@ class EmailDraftDialog(QDialog):
             toast_warning(self, "未能唤起系统邮件客户端", "请使用“导出 .eml”或“复制全文”。")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._transition_in_progress or self._generating:
+            event.ignore()
+            return
+        if self._has_unsaved_changes():
+            action = self._ask_unsaved_changes()
+            if action == "save" and self._current_draft_id is not None:
+                event.ignore()
+                self._save_draft(on_saved=self.close)
+                return
+            if action != "discard":
+                event.ignore()
+                return
         self._workers.wait_all(1000)
         super().closeEvent(event)

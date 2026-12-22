@@ -216,6 +216,8 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const [liveInterpreting, setLiveInterpreting] = useState(false);
   const [liveChunkCount, setLiveChunkCount] = useState(0);
   const liveMicStreamRef = useRef<WavChunkStreamHandle | null>(null);
+  const liveStartGenerationRef = useRef(0);
+  const liveStartingRef = useRef(false);
   const [wsConnected, setWsConnected] = useState(false);
 
   // Batch Text Import Modal
@@ -414,6 +416,9 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
         if (recorder.state !== 'inactive') recorder.stop();
         mediaRecorderRef.current = null;
       }
+      // Invalidate a startWavChunkStream() call still awaiting microphone permission.
+      liveStartGenerationRef.current += 1;
+      liveStartingRef.current = false;
       if (liveMicStreamRef.current) {
         const handle = liveMicStreamRef.current;
         liveMicStreamRef.current = null;
@@ -645,6 +650,8 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   };
 
   const stopLiveInterpretation = async () => {
+    liveStartGenerationRef.current += 1;
+    liveStartingRef.current = false;
     const handle = liveMicStreamRef.current;
     liveMicStreamRef.current = null;
     liveInterpretingRef.current = false;
@@ -665,18 +672,23 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
       notify('当前未配置语音识别引擎，请前往「后台管理 → 系统设置」配置云端 Whisper API 或本地离线模型', 'info');
       return;
     }
+    if (liveStartingRef.current) return;
+    liveStartingRef.current = true;
+    const generation = ++liveStartGenerationRef.current;
+    busyCallback.current?.(true);
     try {
       setLiveChunkCount(0);
       const handle = await startWavChunkStream({
         chunkDurationMs: 4000,
         onChunk: async (wavBlob, offsetSec) => {
+          if (!active.current || generation !== liveStartGenerationRef.current) return;
           const res = await api.uploadLiveAudioChunk(meeting.id, wavBlob, {
             speaker_name: activeSpeakerRef.current,
             language: meeting.language || 'zh',
             auto_translate: autoTranslateRef.current,
             offset_sec: offsetSec,
           });
-          if (!active.current) return;
+          if (!active.current || generation !== liveStartGenerationRef.current) return;
           if (res.status === 'transcribed' && res.segments.length > 0) {
             setLiveChunkCount((c) => c + res.segments.length);
             onSegmentsAdded(res.segments, false);
@@ -686,16 +698,31 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
           }
         },
         onError: (err) => {
-          if (active.current) notify(`分片识别失败：${err.message}`, 'error');
+          if (active.current && generation === liveStartGenerationRef.current) {
+            notify(`分片识别失败：${err.message}`, 'error');
+          }
         },
       });
+      if (!active.current || generation !== liveStartGenerationRef.current) {
+        try {
+          await handle.stop();
+        } catch {
+          // ignore cleanup failure for a discarded stream
+        }
+        return;
+      }
+      liveStartingRef.current = false;
       liveMicStreamRef.current = handle;
       liveInterpretingRef.current = true;
       setLiveInterpreting(true);
       busyCallback.current?.(true);
       notify('已开启准实时同传收音，系统将每 4 秒分片识别并自动上屏', 'success');
     } catch (err) {
-      notify(`无法开启麦克风同传收音：${(err as Error).message}`, 'error');
+      if (generation === liveStartGenerationRef.current) {
+        liveStartingRef.current = false;
+        busyCallback.current?.(phaseRef.current !== 'idle' || liveInterpretingRef.current);
+        notify(`无法开启麦克风同传收音：${(err as Error).message}`, 'error');
+      }
     }
   };
 

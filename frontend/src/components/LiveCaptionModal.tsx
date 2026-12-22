@@ -58,6 +58,8 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
   const speakerRef = useRef(speaker);
   const autoTranslateRef = useRef(autoTranslate);
   const onRefreshRef = useRef(onRefresh);
+  const liveStartGenerationRef = useRef(0);
+  const liveStartingRef = useRef(false);
   useEffect(() => {
     speakerRef.current = speaker;
   }, [speaker]);
@@ -111,6 +113,9 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
       } catch {
         // ignore
       }
+      // Invalidate a microphone start that is still awaiting permission.
+      liveStartGenerationRef.current += 1;
+      liveStartingRef.current = false;
       if (micStreamRef.current) {
         const handle = micStreamRef.current;
         micStreamRef.current = null;
@@ -121,7 +126,7 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
   }, [open, meeting.id]);
 
   useEffect(() => {
-    if (open && autoScroll && stageRef.current) {
+    if (open && autoScroll && stageRef.current && typeof stageRef.current.scrollTo === 'function') {
       stageRef.current.scrollTo({
         top: stageRef.current.scrollHeight,
         behavior: 'smooth',
@@ -159,6 +164,8 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
   };
 
   const stopLiveMic = async () => {
+    liveStartGenerationRef.current += 1;
+    liveStartingRef.current = false;
     const handle = micStreamRef.current;
     micStreamRef.current = null;
     setLiveMicActive(false);
@@ -173,17 +180,22 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
       notify('已停止同传大屏麦克风收音', 'info');
       return;
     }
+    if (liveStartingRef.current) return;
+    liveStartingRef.current = true;
+    const generation = ++liveStartGenerationRef.current;
     try {
       setLiveMicChunks(0);
       const handle = await startWavChunkStream({
         chunkDurationMs: 4000,
         onChunk: async (wavBlob, offsetSec) => {
+          if (generation !== liveStartGenerationRef.current) return;
           const res = await api.uploadLiveAudioChunk(meeting.id, wavBlob, {
             speaker_name: speakerRef.current,
             language: meeting.language || 'zh',
             auto_translate: autoTranslateRef.current,
             offset_sec: offsetSec,
           });
+          if (generation !== liveStartGenerationRef.current) return;
           if (res.status === 'transcribed' && res.segments.length > 0) {
             setLiveMicChunks((n) => n + res.segments.length);
             await onRefresh();
@@ -193,14 +205,28 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
           }
         },
         onError: (err) => {
-          notify(`实时分片识别异常：${err.message}`, 'error');
+          if (generation === liveStartGenerationRef.current) {
+            notify(`实时分片识别异常：${err.message}`, 'error');
+          }
         },
       });
+      if (generation !== liveStartGenerationRef.current) {
+        try {
+          await handle.stop();
+        } catch {
+          // ignore cleanup failure for a discarded stream
+        }
+        return;
+      }
+      liveStartingRef.current = false;
       micStreamRef.current = handle;
       setLiveMicActive(true);
       notify('已开启同传大屏麦克风收音，语音将每 4 秒自动识别并双语上屏', 'success');
     } catch (err) {
-      notify(`无法启动麦克风收音：${(err as Error).message}`, 'error');
+      if (generation === liveStartGenerationRef.current) {
+        liveStartingRef.current = false;
+        notify(`无法启动麦克风收音：${(err as Error).message}`, 'error');
+      }
     }
   };
 

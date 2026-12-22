@@ -24,7 +24,22 @@ def sample_recording() -> Path:
 def asr_available(settings: dict[str, Any]) -> bool:
     target = str(settings.get("asr_target") or settings.get("asr_mode") or "local")
     if target.startswith("openai_whisper"):
-        return bool(settings.get("has_asr_api_key"))
+        if settings.get("has_asr_api_key"):
+            return True
+        if not settings.get("has_llm_api_key"):
+            return False
+        if "|" in target:
+            endpoint = target.partition("|")[2]
+        else:
+            endpoint = str(
+                settings.get("asr_base_url")
+                or settings.get("llm_base_url")
+                or "https://api.openai.com/v1"
+            )
+        llm_endpoint = str(settings.get("llm_base_url") or "")
+        return bool(llm_endpoint.strip()) and (
+            endpoint.strip().rstrip("/") == llm_endpoint.strip().rstrip("/")
+        )
     if target == "faster_whisper" and settings.get("asr_model") not in (None, "", "whisper-1"):
         return True  # An external model can only be verified at recognition time.
     return bool(settings.get("has_offline_model"))

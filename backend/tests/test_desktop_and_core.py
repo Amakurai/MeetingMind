@@ -153,7 +153,7 @@ def test_health_includes_desktop_metadata(
 
     assert data["status"] == "ok"
     assert data["version"] == settings.app_version
-    assert data["app_version"] == settings.app_version == "2.4.1"
+    assert data["app_version"] == settings.app_version == "2.4.2"
     assert data["desktop_mode"] is True
     assert isinstance(data["data_dir"], str) and len(data["data_dir"]) > 0
     assert isinstance(data["db_size_bytes"], int) and data["db_size_bytes"] > 0

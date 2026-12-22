@@ -68,6 +68,7 @@ class MeetingEditDialog(MessageBoxBase):
         self._meeting = meeting
         self._workers = WorkerPool()
         self._participant_checks: list[tuple[int, CheckBox]] = []
+        self._conflict_check_id = 0
 
         self.titleLabel = SubtitleLabel("编辑会议信息" if meeting else "新建会议", self)
         self.viewLayout.addWidget(self.titleLabel)
@@ -268,16 +269,24 @@ class MeetingEditDialog(MessageBoxBase):
             self.start_edit.setDateTime(QDateTime(now))
 
     def _check_conflict_async(self) -> None:
+        self._conflict_check_id += 1
+        check_id = self._conflict_check_id
         room_id = self.room_combo.currentData()
+        # A selection change invalidates any in-flight response and old consent.
+        self.conflict_banner.setVisible(False)
+        self.force_check.setChecked(False)
         if room_id is None:
-            self.conflict_banner.setVisible(False)
-            self.force_check.setChecked(False)
             return
         start_iso = local_naive_to_aware_iso(self.start_edit.dateTime().toPyDateTime())
         dur = self.duration_spin.value()
         exclude_id = int(self._meeting["id"]) if self._meeting else None
 
         def _on_ok(res: dict[str, Any]) -> None:
+            if check_id != self._conflict_check_id or self.room_combo.currentData() != room_id:
+                return
+            current_start = local_naive_to_aware_iso(self.start_edit.dateTime().toPyDateTime())
+            if current_start != start_iso or self.duration_spin.value() != dur:
+                return
             if res and res.get("conflict"):
                 msg = res.get("message") or "该会议室在所选时间段已有排期冲突。"
                 self.conflict_label.setText(f"排期冲突提示：{msg}")

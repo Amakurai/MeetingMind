@@ -92,6 +92,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const confirm = useConfirm();
   const loadReqIdRef = useRef(0);
   const minutesReqIdRef = useRef(0);
+  const transcriptReqIdRef = useRef(0);
+  const transcriptMutationRef = useRef(0);
   const mounted = useRef(false);
   const audioBusy = useRef(false);
   const discardDraft = useRef<(() => void) | undefined>();
@@ -177,7 +179,18 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   }, [meetingId, onMeetingLoaded]);
 
   const loadTranscripts = useCallback(async () => {
+    const reqId = ++transcriptReqIdRef.current;
+    const mutationAtStart = transcriptMutationRef.current;
     const list = await api.listTranscripts(meetingId);
+    // A realtime/WebSocket push arrived after this snapshot was requested;
+    // applying it now would erase the newer segments from the timeline.
+    if (
+      !mounted.current ||
+      reqId !== transcriptReqIdRef.current ||
+      mutationAtStart !== transcriptMutationRef.current
+    ) {
+      return;
+    }
     setSegments(list);
   }, [meetingId]);
 
@@ -258,6 +271,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
       if (reqId !== loadReqIdRef.current) return;
       setMeeting(m);
       onMeetingLoaded?.(m);
+      transcriptMutationRef.current += 1;
+      transcriptReqIdRef.current += 1;
       setSegments(segs);
       setMinutes(doc);
       setVersions(vers);
@@ -286,6 +301,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
     return () => {
       mounted.current = false;
       ++loadReqIdRef.current;
+      ++transcriptReqIdRef.current;
     };
   }, [loadAll]);
 
@@ -310,6 +326,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
         void loadTranscripts();
         return;
       }
+      transcriptMutationRef.current += 1;
       if (replace) {
         setSegments(added);
       } else {
@@ -821,6 +838,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
               await Promise.all([loadTranscripts(), loadMinutesAndVersions(), loadMeetingDetail()]);
             }}
             onOpenLiveCaption={() => setLiveCaptionOpen(true)}
+            onDirtyChange={(dirty) => handleDirtyChange(dirty)}
           />
         )}
 

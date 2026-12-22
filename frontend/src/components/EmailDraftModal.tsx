@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Mail,
   Copy,
@@ -45,6 +45,7 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [deleting, setDeleting] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [drafts, setDrafts] = useState<EmailDraft[]>([]);
@@ -114,28 +115,38 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
     }
   };
 
-  const handleSave = async () => {
-    if (!activeId) return;
+  const handleSave = async (): Promise<boolean> => {
+    if (!activeId || savingRef.current) return false;
     if (!subject.trim()) {
       notify('邮件主题不能为空', 'error');
-      return;
+      return false;
     }
+    const submitted = { recipients: recipients.trim(), subject: subject.trim(), body };
+    savingRef.current = true;
     setSaving(true);
     try {
       const updated = await api.updateEmailDraft(meetingId, activeId, {
-        recipients: recipients.trim(),
-        subject: subject.trim(),
-        body_markdown: body,
+        recipients: submitted.recipients,
+        subject: submitted.subject,
+        body_markdown: submitted.body,
         language,
       });
       setDrafts((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
-      setRecipients(updated.recipients || '');
-      setSubject(updated.subject || '');
-      setBody(updated.body_markdown || '');
+      // Keep anything the user typed while the request was in flight.
+      setRecipients((prev) =>
+        prev.trim() === submitted.recipients ? updated.recipients || '' : prev
+      );
+      setSubject((prev) =>
+        prev.trim() === submitted.subject ? updated.subject || '' : prev
+      );
+      setBody((prev) => (prev === submitted.body ? updated.body_markdown || '' : prev));
       notify('邮件草稿修改已保存', 'success');
+      return true;
     } catch (err) {
       notify(`保存邮件草稿失败：${(err as Error).message}`, 'error');
+      return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -202,9 +213,10 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
   };
 
   const handleExportEml = async () => {
-    if (!activeId) return;
+    if (!activeId || savingRef.current) return;
     if (hasEdits) {
-      await handleSave();
+      const saved = await handleSave();
+      if (!saved) return;
     }
     const url = api.getEmailDraftEmlUrl(meetingId, activeId);
     const res = await downloadFromUrl(url, `meeting_${meetingId}_draft_${activeId}.eml`);
@@ -258,7 +270,7 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleSave()}
-                  disabled={saving || !hasEdits}
+                  disabled={saving || generating || deleting || !hasEdits}
                   className="h-9 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
                 >
                   {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
@@ -267,6 +279,7 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleExportEml()}
+                  disabled={saving || generating || deleting}
                   className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5" />

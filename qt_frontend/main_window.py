@@ -128,6 +128,13 @@ class MeetingMindMainWindow(FluentWindow):
         self.knowledge_view.open_meeting_requested.connect(self.open_meeting)
         self.admin_view.open_meeting_requested.connect(self.open_meeting)
         self.admin_view.demo_reset_completed.connect(self._on_demo_reset)
+        self.meetings_view.meeting_deleted.connect(self._on_meeting_deleted)
+        self.admin_view.meeting_deleted.connect(self._on_meeting_deleted)
+
+        # Destructive lobby/admin actions must respect the active workbench.
+        self.meetings_view.delete_guard = self._guard_meeting_delete
+        self.admin_view.delete_guard = self._guard_meeting_delete
+        self.admin_view.reset_guard = self._guard_workspace_reset
 
         # Refresh view data when user switches tabs
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
@@ -187,6 +194,31 @@ class MeetingMindMainWindow(FluentWindow):
         self.knowledge_view.refresh_data()
         if self.workbench_view._meeting_id is not None:
             self.workbench_view.reset_to_empty()
+
+    def _guard_meeting_delete(self, meeting_id: int) -> bool:
+        wb = self.workbench_view
+        if wb._meeting_id != int(meeting_id):
+            return True
+        # Prompts for unsaved edits and refuses while recording or processing.
+        return wb.can_change_meeting()
+
+    def _guard_workspace_reset(self) -> bool:
+        wb = self.workbench_view
+        if wb.busy or wb._recording():
+            toast_warning(
+                self,
+                "当前有录音或处理任务",
+                "请先停止录音并等待当前处理完成，再重置工作区。",
+            )
+            return False
+        if wb._meeting_id is not None and not wb.can_change_meeting():
+            return False
+        return True
+
+    def _on_meeting_deleted(self, meeting_id: int) -> None:
+        wb = self.workbench_view
+        if wb._meeting_id == int(meeting_id) and not wb.busy and not wb._recording():
+            wb.reset_to_empty()
 
     def _open_sample(self, kind: str) -> None:
         if not self.workbench_view.can_change_meeting():

@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, ClassVar, Optional
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 
 def _safe_json_loads(raw: str | None, default: Any) -> Any:
@@ -30,6 +38,29 @@ class ORMBase(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class StrictUpdateModel(BaseModel):
+    """Reject explicit ``null`` for non-nullable columns instead of failing at COMMIT time."""
+
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = ()
+
+    @model_validator(mode="after")
+    def _reject_null_for_required_columns(self):
+        invalid = sorted(
+            name
+            for name in self.model_fields_set
+            if name in self._non_nullable_fields and getattr(self, name) is None
+        )
+        if invalid:
+            raise ValueError(f"字段不允许为 null：{', '.join(invalid)}")
+        return self
+
+
+def _reject_header_line_breaks(value: Optional[str]) -> Optional[str]:
+    if value is not None and ("\r" in value or "\n" in value):
+        raise ValueError("内容不能包含换行符")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Organization
 # ---------------------------------------------------------------------------
@@ -44,7 +75,9 @@ class OrganizationCreate(OrganizationBase):
     pass
 
 
-class OrganizationUpdate(BaseModel):
+class OrganizationUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = ("name", "code", "description")
+
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     code: Optional[str] = Field(default=None, min_length=1, max_length=100)
     description: Optional[str] = None
@@ -73,7 +106,11 @@ class MeetingRoomCreate(MeetingRoomBase):
     pass
 
 
-class MeetingRoomUpdate(BaseModel):
+class MeetingRoomUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "name", "location", "capacity", "equipment", "status",
+    )
+
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     location: Optional[str] = None
     capacity: Optional[int] = Field(default=None, ge=1)
@@ -105,7 +142,11 @@ class ParticipantCreate(ParticipantBase):
     pass
 
 
-class ParticipantUpdate(BaseModel):
+class ParticipantUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "name", "email", "role_title", "department", "aliases", "expertise",
+    )
+
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     email: Optional[str] = None
     role_title: Optional[str] = None
@@ -142,7 +183,11 @@ class MeetingTemplateCreate(MeetingTemplateBase):
     pass
 
 
-class MeetingTemplateUpdate(BaseModel):
+class MeetingTemplateUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "name", "scene_type", "description", "sections_schema", "prompt_instructions", "is_default",
+    )
+
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     scene_type: Optional[str] = None
     description: Optional[str] = None
@@ -186,7 +231,11 @@ class TranscriptSegmentCreate(BaseModel):
     seq_no: Optional[int] = None
 
 
-class TranscriptSegmentUpdate(BaseModel):
+class TranscriptSegmentUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "speaker_name", "text", "language", "confidence", "start_time", "end_time",
+    )
+
     speaker_name: Optional[str] = None
     participant_id: Optional[int] = None
     start_time: Optional[float] = None
@@ -357,7 +406,11 @@ class ActionItemCreate(BaseModel):
     source_timestamp: Optional[float] = None
 
 
-class ActionItemUpdate(BaseModel):
+class ActionItemUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "title", "description", "assignee_name", "priority", "status",
+    )
+
     title: Optional[str] = None
     description: Optional[str] = None
     assignee_name: Optional[str] = None
@@ -410,7 +463,9 @@ class KnowledgeDocumentCreate(BaseModel):
     source_filename: Optional[str] = None
 
 
-class KnowledgeDocumentUpdate(BaseModel):
+class KnowledgeDocumentUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = ("title", "category", "content", "tags")
+
     title: Optional[str] = None
     category: Optional[str] = None
     organization_id: Optional[int] = None
@@ -443,7 +498,11 @@ class GlossaryTermCreate(BaseModel):
     organization_id: Optional[int] = None
 
 
-class GlossaryTermUpdate(BaseModel):
+class GlossaryTermUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "source_term", "target_term", "category", "aliases", "description",
+    )
+
     source_term: Optional[str] = None
     target_term: Optional[str] = None
     category: Optional[str] = None
@@ -513,13 +572,27 @@ class EmailDraftCreate(BaseModel):
     recipients: Optional[str] = None
     custom_note: Optional[str] = None
 
+    @field_validator("recipients")
+    @classmethod
+    def _validate_recipients(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_header_line_breaks(value)
 
-class EmailDraftUpdate(BaseModel):
+
+class EmailDraftUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "subject", "recipients", "body_markdown", "language", "status",
+    )
+
     subject: Optional[str] = Field(default=None, min_length=1, max_length=300)
     recipients: Optional[str] = None
     body_markdown: Optional[str] = None
     language: Optional[str] = None
     status: Optional[str] = None
+
+    @field_validator("subject", "recipients")
+    @classmethod
+    def _validate_header_fields(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_header_line_breaks(value)
 
 
 class EmailDraftRead(ORMBase):
@@ -597,7 +670,11 @@ class MeetingCreate(MeetingBase):
     force_schedule: bool = False
 
 
-class MeetingUpdate(BaseModel):
+class MeetingUpdate(StrictUpdateModel):
+    _non_nullable_fields: ClassVar[tuple[str, ...]] = (
+        "title", "scene_type", "status", "language", "target_language",
+    )
+
     title: Optional[str] = Field(default=None, min_length=1, max_length=300)
     scene_type: Optional[str] = None
     status: Optional[str] = None
@@ -607,8 +684,6 @@ class MeetingUpdate(BaseModel):
     room_id: Optional[int] = None
     template_id: Optional[int] = None
     host_id: Optional[int] = None
-    audio_file_path: Optional[str] = None
-    audio_duration_sec: Optional[float] = None
     scheduled_start: Optional[MeetingStart] = None
     participant_ids: Optional[list[int]] = None
     participants: Optional[list[MeetingParticipantInput]] = None

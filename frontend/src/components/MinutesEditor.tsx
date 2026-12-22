@@ -217,6 +217,8 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   const [cardDecisions, setCardDecisions] = useState<EditableDecision[]>([]);
   const [cardRisks, setCardRisks] = useState<EditableRisk[]>([]);
   const [cardChangeNote, setCardChangeNote] = useState('');
+  const [cardBaseline, setCardBaseline] = useState('');
+  const [cardBaseVersion, setCardBaseVersion] = useState(0);
 
   // Version Diff & Rollback
   const [diffV1, setDiffV1] = useState<number>(1);
@@ -241,26 +243,41 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
   } = fields;
   const updateDraft = (change: Partial<MinutesDraft>) =>
     setDraft((current) => ({ ...(current ?? saved), ...change }));
-  const isDirty = Boolean(
+  const markdownDirty = Boolean(
     mode === 'markdown' && draft && (
       !minutes || editTitle !== saved.title || editSummary !== saved.summary ||
       editMarkdown !== saved.markdown || editStatus !== saved.status || changeNote !== ''
     )
   );
-  const hasVersionConflict = isDirty && fields.baseVersion !== saved.baseVersion;
+  const cardSnapshot = structuredEditing
+    ? JSON.stringify([cardTitle, cardSummary, cardStatus, cardSections, cardDecisions, cardRisks, cardChangeNote])
+    : '';
+  const cardDirty = structuredEditing && cardSnapshot !== cardBaseline;
+  const isDirty = markdownDirty || cardDirty;
+  const hasVersionConflict = markdownDirty && fields.baseVersion !== saved.baseVersion;
+  const hasCardVersionConflict = structuredEditing && cardBaseVersion !== saved.baseVersion;
 
   useEffect(() => {
     setSelectedTemplateId(defaultTemplateId ? String(defaultTemplateId) : '');
   }, [defaultTemplateId]);
 
   useEffect(() => {
-    if (!isDirty && !writePending) setDraft(null);
-  }, [isDirty, writePending]);
+    if (!markdownDirty && !writePending) setDraft(null);
+  }, [markdownDirty, writePending]);
+
+  // A pristine card editor can silently follow the latest saved version. A
+  // dirty one stays open and shows the conflict banner instead of overwriting.
+  useEffect(() => {
+    if (structuredEditing && !cardDirty && cardBaseVersion !== saved.baseVersion) {
+      setStructuredEditing(false);
+    }
+  }, [cardBaseVersion, cardDirty, saved.baseVersion, structuredEditing]);
 
   // A confirmed replacement only covers the draft visible when the request began.
   const discardIfUnchanged = useCallback(() => {
     setDraft((current) => (current === draft ? null : current));
-  }, [draft]);
+    if (structuredEditing) setStructuredEditing(false);
+  }, [draft, structuredEditing]);
 
   const loadLatest = async () => {
     const ok = await confirm({
@@ -347,7 +364,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
 
   const switchMode = async (nextMode: 'structured' | 'markdown') => {
     if (nextMode === mode) return;
-    if (nextMode === 'structured' && isDirty) {
+    if (nextMode === 'structured' && markdownDirty) {
       const ok = await confirm({
         title: '放弃未保存的纪要编辑？',
         message: '当前 Markdown 编辑器中有尚未保存的修订内容，切换回结构化视图将放弃这些更改。',
@@ -356,8 +373,19 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
         tone: 'warning',
       });
       if (!ok || !mounted.current) return;
+      setDraft(null);
     }
-    if (nextMode === 'structured') setDraft(null);
+    if (nextMode === 'markdown' && cardDirty) {
+      const ok = await confirm({
+        title: '放弃未保存的卡片修改？',
+        message: '当前结构化卡片编辑器中有尚未保存的修订内容，切换到 Markdown 编辑器将放弃这些更改。',
+        confirmText: '放弃修改',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok || !mounted.current) return;
+      setStructuredEditing(false);
+    }
     setMode(nextMode);
   };
 
@@ -463,19 +491,16 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
 
   const openStructuredCardEditor = () => {
     if (!minutes) return;
-    setCardTitle(minutes.title || `${meetingTitle} - 会议纪要`);
-    setCardSummary(minutes.summary || '');
-    setCardStatus(minutes.status || 'draft');
-    setCardSections(
-      sections.map((s) => ({
-        title: s.title || '',
-        timestamp: s.timestamp || '',
-        summary: s.summary || '',
-        pointsText: (s.points || []).join('\n'),
-      }))
-    );
-    setCardDecisions(
-      decisions.map((item) => {
+    const nextTitle = minutes.title || `${meetingTitle} - 会议纪要`;
+    const nextSummary = minutes.summary || '';
+    const nextStatus = minutes.status || 'draft';
+    const nextSections = sections.map((s) => ({
+      title: s.title || '',
+      timestamp: s.timestamp || '',
+      summary: s.summary || '',
+      pointsText: (s.points || []).join('\n'),
+    }));
+    const nextDecisions = decisions.map((item) => {
         if (typeof item === 'string') {
           return { decision: item, owner: '', timestamp: '' };
         }
@@ -485,10 +510,8 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
           owner: d.owner || '',
           timestamp: d.timestamp || '',
         };
-      })
-    );
-    setCardRisks(
-      risks.map((item) => {
+      });
+    const nextRisks = risks.map((item) => {
         if (typeof item === 'string') {
           return { risk: item, severity: 'medium', mitigation: '' };
         }
@@ -498,14 +521,53 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
           severity: (r.severity || 'medium').toLowerCase(),
           mitigation: r.mitigation || '',
         };
-      })
-    );
+      });
+    setCardTitle(nextTitle);
+    setCardSummary(nextSummary);
+    setCardStatus(nextStatus);
+    setCardSections(nextSections);
+    setCardDecisions(nextDecisions);
+    setCardRisks(nextRisks);
     setCardChangeNote('');
+    setCardBaseline(JSON.stringify([nextTitle, nextSummary, nextStatus, nextSections, nextDecisions, nextRisks, '']));
+    setCardBaseVersion(minutes.current_version ?? 0);
     setStructuredEditing(true);
+  };
+
+  const cancelStructuredEditing = async () => {
+    if (cardDirty) {
+      const ok = await confirm({
+        title: '放弃未保存的卡片修改？',
+        message: '当前结构化卡片中有尚未保存的修订内容，关闭后将恢复为已保存版本。',
+        confirmText: '放弃修改',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok || !mounted.current) return;
+    }
+    setStructuredEditing(false);
+  };
+
+  const reloadStructuredCards = async () => {
+    if (hasCardVersionConflict) {
+      const ok = await confirm({
+        title: `放弃卡片草稿并载入 v${saved.baseVersion}？`,
+        message: '卡片草稿基于旧版本，载入最新版本会丢弃当前未保存的卡片修改。',
+        confirmText: '放弃并载入',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok || !mounted.current) return;
+    }
+    openStructuredCardEditor();
   };
 
   const handleSaveStructuredCards = async () => {
     if (!minutes) return;
+    if (hasCardVersionConflict) {
+      notify('纪要已在其他位置更新，当前卡片修改基于旧版本。请先载入最新版本后再编辑保存。', 'error');
+      return;
+    }
     const nextTitle = cardTitle.trim() || `${meetingTitle} - 会议纪要`;
     const nextSummary = cardSummary.trim();
     const normSections: MinutesSection[] = cardSections
@@ -555,7 +617,7 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
         risks_json: normRisks,
         markdown_content: syncedMarkdown,
         status: cardStatus,
-        expected_version: minutes.current_version,
+        expected_version: cardBaseVersion,
         change_note: cardChangeNote.trim() || '可视化结构化卡片修订并同步 Markdown',
         created_by: editorName.trim() || '人工编辑',
       });
@@ -939,14 +1001,14 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setStructuredEditing(false)}
+                    onClick={() => void cancelStructuredEditing()}
                     className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 inline-flex items-center gap-1"
                   >
                     <X className="w-3.5 h-3.5" /> 取消
                   </button>
                   <button
                     type="button"
-                    disabled={writePending}
+                    disabled={writePending || hasCardVersionConflict}
                     onClick={() => void handleSaveStructuredCards()}
                     className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
@@ -955,6 +1017,21 @@ export const MinutesEditor: React.FC<MinutesEditorProps> = ({
                   </button>
                 </div>
               </div>
+
+              {hasCardVersionConflict && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    卡片草稿基于 v{cardBaseVersion}，当前纪要已更新至 v{saved.baseVersion}。请先载入最新版本，避免覆盖他人的修改。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void reloadStructuredCards()}
+                    className="h-8 px-3 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 font-medium text-amber-800"
+                  >
+                    放弃卡片修改并载入 v{saved.baseVersion}
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">

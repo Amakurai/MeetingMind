@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -505,12 +506,26 @@ def _resolve_sqlite_file_path(db: Session) -> Optional[Path]:
 
 
 def _execute_readonly_sql(
-    db: Session, safe_sql: str, max_rows: int = 100
+    db: Session, safe_sql: str, max_rows: int = 100, timeout_sec: float = 5.0
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """Execute validated read-only SQL without ever poisoning the shared SQLAlchemy connection pool."""
+    """Execute validated read-only SQL with a deadline, isolated from the shared pool.
+
+    ``fetchmany(max_rows)`` limits the result size only; a recursive CTE can still
+    compute forever. SQLite's progress handler aborts the statement when the
+    monotonic deadline passes.
+    """
     sqlite_file = _resolve_sqlite_file_path(db)
     columns: list[str] = []
     rows_dicts: list[dict[str, Any]] = []
+    deadline = time.monotonic() + max(0.01, float(timeout_sec))
+    timed_out = False
+
+    def _progress() -> int:
+        nonlocal timed_out
+        if time.monotonic() > deadline:
+            timed_out = True
+            return 1
+        return 0
 
     if sqlite_file is not None:
         # Dedicated OS/driver-level read-only SQLite connection (completely isolated from SQLAlchemy pool)
@@ -519,9 +534,17 @@ def _execute_readonly_sql(
         try:
             ro_conn.execute("PRAGMA busy_timeout = 10000")
             ro_conn.execute("PRAGMA query_only = ON")
-            cursor = ro_conn.execute(safe_sql)
-            columns = [desc[0] for desc in (cursor.description or ())]
-            fetched = cursor.fetchmany(max_rows)
+            ro_conn.set_progress_handler(_progress, 1000)
+            try:
+                cursor = ro_conn.execute(safe_sql)
+                columns = [desc[0] for desc in (cursor.description or ())]
+                fetched = cursor.fetchmany(max_rows)
+            except sqlite3.OperationalError as exc:
+                if timed_out:
+                    raise SqlSafetyError(
+                        f"安全拦截：只读查询执行超过 {timeout_sec:g} 秒上限，已中止"
+                    ) from exc
+                raise
             for row in fetched:
                 rows_dicts.append(
                     {
@@ -536,9 +559,15 @@ def _execute_readonly_sql(
     # Fallback for `:memory:` SQLite or non-SQLite engines: rollback on error & verify PRAGMA query_only reset
     bind = db.get_bind()
     is_sqlite = bool(bind is not None and "sqlite" in str(bind.dialect.name).lower())
+    raw_conn = None
     try:
         if is_sqlite:
             db.execute(sa_text("PRAGMA query_only = ON"))
+            try:
+                raw_conn = db.connection().connection.driver_connection
+                raw_conn.set_progress_handler(_progress, 1000)
+            except Exception:
+                raw_conn = None
         result = db.execute(sa_text(safe_sql))
         columns = list(result.keys())
         fetched = result.fetchmany(max_rows)
@@ -549,9 +578,18 @@ def _execute_readonly_sql(
             )
     except Exception:
         db.rollback()
+        if timed_out:
+            raise SqlSafetyError(
+                f"安全拦截：只读查询执行超过 {timeout_sec:g} 秒上限，已中止"
+            ) from None
         raise
     finally:
         if is_sqlite:
+            if raw_conn is not None:
+                try:
+                    raw_conn.set_progress_handler(None, 0)
+                except Exception:
+                    pass
             try:
                 db.execute(sa_text("PRAGMA query_only = OFF"))
             except Exception:
@@ -631,5 +669,3 @@ SQL_EXAMPLES: list[dict[str, str]] = [
 def get_sql_examples() -> list[dict[str, str]]:
     """Return curated natural-language SQL analytics examples for quick-ask chips."""
     return [dict(item) for item in SQL_EXAMPLES]
-
-

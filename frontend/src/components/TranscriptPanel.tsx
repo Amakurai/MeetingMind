@@ -127,6 +127,9 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   }, [segments, keyword, speakerFilter]);
 
   const hasCleaned = useMemo(() => segments.some((s) => s.cleaned_text && s.cleaned_text !== s.text), [segments]);
+  // The backend merges by true seq_no order, so a filtered list can make the
+  // visible "next" item differ from (or hide) the row that would be merged.
+  const hasActiveFilter = keyword.trim().length > 0 || speakerFilter !== 'all';
 
   const handleOrganize = async () => {
     setOrganizing(true);
@@ -701,21 +704,24 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
 
                     {/* Row Actions */}
                     {!isEditing && (
-                      <div className="shrink-0 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <div className="shrink-0 flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity">
                         <button
+                          type="button"
                           onClick={() => startEdit(seg)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-indigo-500/40"
                           title="行内校对编辑"
+                          aria-label={`编辑第 #${seg.seq_no} 条转写片段`}
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
-                        {segIndex < filtered.length - 1 && (
+                        {!hasActiveFilter && segIndex < filtered.length - 1 && (
                           <button
                             type="button"
                             onClick={() => void handleMergeNext(seg)}
                             disabled={mergingId === seg.id}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-violet-600 hover:bg-violet-50 disabled:opacity-50"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-violet-600 hover:bg-violet-50 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-violet-500/40"
                             title="与下一条片段合并"
+                            aria-label={`将第 #${seg.seq_no} 条转写片段与下一条合并`}
                           >
                             {mergingId === seg.id ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -725,9 +731,11 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                           </button>
                         )}
                         <button
+                          type="button"
                           onClick={() => void handleDelete(seg)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 focus-visible:ring-2 focus-visible:ring-rose-500/40"
                           title="删除片段"
+                          aria-label={`删除第 #${seg.seq_no} 条转写片段`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

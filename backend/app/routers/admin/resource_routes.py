@@ -91,6 +91,12 @@ from app.routers.admin.serializers import (
 
 router = APIRouter(tags=["admin"])
 
+
+def _validate_organization_ref(db: Session, organization_id: Optional[int]) -> None:
+    if organization_id is not None and db.get(Organization, organization_id) is None:
+        raise HTTPException(status_code=404, detail=f"关联的组织不存在（ID={organization_id}）")
+
+
 # ---------------------------------------------------------------------------
 # Organizations CRUD
 # ---------------------------------------------------------------------------
@@ -213,6 +219,7 @@ def list_rooms(
     status_code=status.HTTP_201_CREATED,
 )
 def create_room(payload: MeetingRoomCreate, db: Session = Depends(get_db)) -> MeetingRoomRead:
+    _validate_organization_ref(db, payload.organization_id)
     room = MeetingRoom(**payload.model_dump())
     db.add(room)
     db.commit()
@@ -276,7 +283,10 @@ def update_room(
     room = db.get(MeetingRoom, room_id)
     if not room:
         raise HTTPException(status_code=404, detail="会议室不存在")
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if "organization_id" in updates:
+        _validate_organization_ref(db, updates["organization_id"])
+    for k, v in updates.items():
         setattr(room, k, v)
     db.commit()
     room = (
@@ -338,6 +348,7 @@ def create_participant(
     payload: ParticipantCreate,
     db: Session = Depends(get_db),
 ) -> ParticipantRead:
+    _validate_organization_ref(db, payload.organization_id)
     participant = Participant(**payload.model_dump())
     db.add(participant)
     db.commit()
@@ -373,7 +384,10 @@ def update_participant(
     participant = db.get(Participant, participant_id)
     if not participant:
         raise HTTPException(status_code=404, detail="参会人不存在")
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if "organization_id" in updates:
+        _validate_organization_ref(db, updates["organization_id"])
+    for k, v in updates.items():
         setattr(participant, k, v)
     db.commit()
     _invalidate_rag_cache()
@@ -395,5 +409,4 @@ def delete_participant(participant_id: int, db: Session = Depends(get_db)) -> di
     db.commit()
     _invalidate_rag_cache()
     return {"deleted": True, "id": participant_id}
-
 

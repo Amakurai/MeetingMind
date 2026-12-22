@@ -12,9 +12,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Connection
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_frontend_dist_dir, settings
 from app.core.database import SessionLocal, init_db
+from app.core.web_origin import (
+    is_browser_write_allowed,
+    local_allowed_ports,
+    local_origin_regex,
+)
 from app.routers.admin import router as admin_router
 from app.routers.agent import router as agent_router
 from app.routers.knowledge import router as knowledge_router
@@ -98,10 +104,36 @@ def create_app(
     async def meeting_conflict(_: Request, exc: MeetingWriteConflict) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
+    @app.exception_handler(IntegrityError)
+    async def integrity_conflict(_: Request, exc: IntegrityError) -> JSONResponse:
+        logger.warning("Rejected write with invalid or conflicting references: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=409,
+            content={"detail": "数据约束冲突：请检查关联的数据是否存在、是否重复，或稍后重试。"},
+        )
+
+    local_ports = local_allowed_ports(settings.backend_port, settings.frontend_port)
+
+    @app.middleware("http")
+    async def reject_cross_site_writes(request: Request, call_next):
+        if not is_browser_write_allowed(
+            request.method,
+            request.headers.get("origin"),
+            request.headers.get("sec-fetch-site"),
+            request.headers.get("host"),
+            allowed_origins=settings.cors_origins,
+            local_ports=local_ports,
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "已拦截来自未受信任网页来源的写请求，请在 MeetingMind 应用内操作。"},
+            )
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
-        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_origin_regex=local_origin_regex(local_ports),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

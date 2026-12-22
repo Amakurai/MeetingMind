@@ -678,10 +678,14 @@ def export_email_draft_eml(
         raise HTTPException(status_code=404, detail=f"未找到会议 #{meeting_id} 下的邮件草稿 #{draft_id}")
 
     msg = EmailMessage()
-    msg["Subject"] = draft.subject or "Meeting Follow-Up"
+    # Stored drafts may predate header validation (or come from an LLM); keep
+    # folded newlines out of the MIME headers instead of failing the export.
+    subject = " ".join((draft.subject or "Meeting Follow-Up").splitlines()).strip() or "Meeting Follow-Up"
+    msg["Subject"] = subject[:300]
     msg["From"] = "MeetingMind AI <noreply@meetingmind.local>"
-    if draft.recipients and draft.recipients.strip():
-        msg["To"] = draft.recipients.strip()
+    recipients = " ".join((draft.recipients or "").splitlines()).strip()
+    if recipients:
+        msg["To"] = recipients
     msg["Date"] = format_datetime(draft.created_at or utc_now())
     msg["X-Unsent"] = "1"
     plain_body = draft.body_markdown or ""

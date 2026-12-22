@@ -142,6 +142,8 @@ class WorkbenchInterface(QWidget):
         self._resize_timer.timeout.connect(self._fit_tables)
         self._closing = False
         self._live_queue: deque[tuple[bytes, float]] = deque()
+        self._live_generation = 0
+        self._pending_ws_segments: list[dict[str, Any]] = []
         self._live_origin = 0.0
         self._ws_ignored = False
         self._next_action = ""
@@ -1067,30 +1069,45 @@ class WorkbenchInterface(QWidget):
         self.diff_browser.setPlainText("保存第二版后，可以对比两次修改。")
 
     def reset_to_empty(self) -> None:
-        self._stop_ws()
-        self._close_aux_windows()
         self._fetch_id += 1
+        self._live_generation += 1
         self._loading = False
         self._meeting_id = None
         self._meeting = None
+        self._live_queue.clear()
+        self._pending_ws_segments.clear()
+        # Clear the meeting id before flushing recorders so a final live chunk
+        # cannot enqueue an upload for the meeting that is being discarded.
+        self._full_recorder.stop_full_recording()
+        self._live_recorder.stop_chunk_stream()
+        self._stop_ws()
+        self._close_aux_windows()
         self._minutes = None
         self._segments = []
         self._versions = []
         self._action_items = []
         self._minutes_dirty = False
         self._cards_dirty = False
+        self._busy = ""
+        self._ws_ignored = False
+        self._compare_after_save = False
+        self._next_action = ""
         self.push_txt_edit.clear()
         self.push_sp_edit.clear()
         self._clear_editor_transient_state()
+        self.bi_min_src.clear()
+        self.bi_min_tgt.clear()
         self.title_label.setText("会议工作台")
         self.welcome_title.setText("先选择一场会议")
         self.welcome_note.setText("从会议大厅打开已有会议，或新建会议，开始录音与记录。")
         self.welcome_buttons.show()
+        self._set_busy()
         self._set_loaded_state(False)
 
     def load_meeting(self, meeting_id: int, *, discard: bool = False) -> None:
         meeting_id = int(meeting_id)
         changed = self._meeting_id != meeting_id or self._meeting is None
+        self._pending_ws_segments.clear()
         self._fetch_id += 1
         request_id = self._fetch_id
         if changed:
@@ -1153,6 +1170,10 @@ class WorkbenchInterface(QWidget):
                 finally:
                     self._defer_flow = False
                 self._set_loaded_state(True)
+            pending_ws = self._pending_ws_segments
+            self._pending_ws_segments = []
+            if pending_ws:
+                self._merge_incoming(pending_ws)
             if changed:
                 self.tr_table.scrollToTop()
                 self.bi_table.scrollToTop()
@@ -1165,9 +1186,14 @@ class WorkbenchInterface(QWidget):
                 return
             self._loading = False
             if changed:
+                self._pending_ws_segments.clear()
                 self._load_error(error)
             else:
                 self._update_flow()
+                pending_ws = self._pending_ws_segments
+                self._pending_ws_segments = []
+                if pending_ws:
+                    self._merge_incoming(pending_ws)
                 toast_error(self, "刷新失败，已保留当前内容", format_error(error))
 
         self._workers.run(fetch, on_ok=done, on_err=failed)
@@ -1293,6 +1319,7 @@ class WorkbenchInterface(QWidget):
             self.load_meeting(self._meeting_id)
             return
         if self._loading:
+            self._pending_ws_segments.append(seg)
             return
         self._merge_incoming([seg])
 
@@ -1609,6 +1636,7 @@ class WorkbenchInterface(QWidget):
 
     def _upload_next_chunk(self) -> None:
         wav, offset_sec = self._live_queue[0]
+        generation = self._live_generation
         self._workers.run(
             self._client.upload_live_audio_chunk,
             self._meeting_id,
@@ -1617,15 +1645,21 @@ class WorkbenchInterface(QWidget):
             language=(self._meeting or {}).get("language"),
             auto_translate=self._has_translation_model(),
             offset_sec=offset_sec,
-            on_ok=self._handle_live_chunk_res,
-            on_err=lambda e: toast_warning(self, "实时分片转写异常", format_error(e)),
-            on_finally=self._live_done,
+            on_ok=lambda res: self._handle_live_chunk_res(res) if generation == self._live_generation else None,
+            on_err=lambda e: (
+                toast_warning(self, "实时分片转写异常", format_error(e))
+                if generation == self._live_generation else None
+            ),
+            on_finally=lambda: self._live_done(generation),
         )
 
-    def _live_done(self) -> None:
-        self._live_queue.popleft()
-        if self._closing:
+    def _live_done(self, generation: int) -> None:
+        if generation != self._live_generation or self._closing:
             return
+        if not self._live_queue:
+            self._update_flow()
+            return
+        self._live_queue.popleft()
         if self._live_queue:
             self._upload_next_chunk()
         self._update_flow()

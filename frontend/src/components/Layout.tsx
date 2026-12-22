@@ -140,7 +140,7 @@ export const Layout: React.FC<LayoutProps> = ({
 
   const isExternalLlm =
     health?.llm_mode === 'configured' || health?.llm_mode === 'external_llm';
-  const appVersion = health?.app_version || health?.version || '2.4.1';
+  const appVersion = health?.app_version || health?.version || '2.4.2';
   const desktopMode = bridgeReady || isDesktopEnvironment(health);
 
   return (

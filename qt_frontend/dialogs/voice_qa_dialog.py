@@ -248,6 +248,7 @@ class VoiceQADialog(QDialog):
         self._closed = False
         self._workers = WorkerPool()
         self._qa_worker: QaStreamWorker | None = None
+        self._stream_generation = 0
         self._current_card: _AssistantAnswerCard | None = None
         self._history: list[dict[str, str]] = []
 
@@ -419,13 +420,25 @@ class VoiceQADialog(QDialog):
         self._set_streaming(True)
         mid = int(self._meeting["id"])
         worker = QaStreamWorker(self._client.api_base, mid, question, list(self._history[-8:]))
+        self._stream_generation += 1
+        generation = self._stream_generation
         self._qa_worker = worker
-        worker.trace_received.connect(card.add_trace)
-        worker.token_received.connect(card.append_token)
-        worker.sql_received.connect(card.set_sql_result)
-        worker.citations_received.connect(card.set_citations)
-        worker.completed.connect(lambda data: self._on_stream_done(question, card, data))
-        worker.failed.connect(lambda err: self._on_stream_failed(card, err))
+
+        def active() -> bool:
+            return (
+                not self._closed
+                and generation == self._stream_generation
+                and self._qa_worker is worker
+            )
+
+        # Generation + worker identity prevent a cancelled/old stream from updating
+        # a later question or a newly opened dialog.
+        worker.trace_received.connect(lambda data: card.add_trace(data) if active() else None)
+        worker.token_received.connect(lambda tok: card.append_token(tok) if active() else None)
+        worker.sql_received.connect(lambda data: card.set_sql_result(data) if active() else None)
+        worker.citations_received.connect(lambda data: card.set_citations(data) if active() else None)
+        worker.completed.connect(lambda data: self._on_stream_done(question, card, data) if active() else None)
+        worker.failed.connect(lambda err: self._on_stream_failed(card, err) if active() else None)
         worker.start()
 
     def _set_streaming(self, active: bool) -> None:
@@ -554,6 +567,7 @@ class VoiceQADialog(QDialog):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._closed = True
+        self._stream_generation += 1
         self._recorder.stop_full_recording()
         if self._qa_worker and self._qa_worker.isRunning():
             self._qa_worker.cancel()

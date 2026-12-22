@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Languages,
   Sparkles,
@@ -22,6 +22,7 @@ import { formatSeconds, getSpeakerColor, LANG_LABELS } from '../utils/format';
 import { copyToClipboard } from '../utils/desktop';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { useToast } from './Toast';
+import { useConfirm } from './ConfirmDialog';
 
 interface BilingualViewProps {
   meeting: Meeting;
@@ -29,6 +30,7 @@ interface BilingualViewProps {
   minutes: MinutesDocument | null;
   onRefresh: () => Promise<void>;
   onOpenLiveCaption: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export const BilingualView: React.FC<BilingualViewProps> = ({
@@ -37,8 +39,10 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   minutes,
   onRefresh,
   onOpenLiveCaption,
+  onDirtyChange,
 }) => {
   const { notify } = useToast();
+  const confirm = useConfirm();
   const [sourceLang, setSourceLang] = useState(meeting.language || 'zh');
   const [targetLang, setTargetLang] = useState(meeting.target_language || 'en');
   const [viewMode, setViewMode] = useState<'transcripts' | 'minutes'>('transcripts');
@@ -48,19 +52,53 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   // Per-segment translation proofreading
   const [editingSegId, setEditingSegId] = useState<number | null>(null);
   const [segTransDraft, setSegTransDraft] = useState('');
+  const [segTransBaseline, setSegTransBaseline] = useState('');
   const [savingSegTrans, setSavingSegTrans] = useState(false);
 
   // Full minutes translation proofreading
   const [editingMinutesTrans, setEditingMinutesTrans] = useState(false);
   const [minutesTransDraft, setMinutesTransDraft] = useState('');
+  const [minutesTransBaseline, setMinutesTransBaseline] = useState('');
+  const [minutesTransBaseVersion, setMinutesTransBaseVersion] = useState(0);
   const [savingMinutesTrans, setSavingMinutesTrans] = useState(false);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  useEffect(() => {
+    onDirtyChangeRef.current = onDirtyChange;
+  }, [onDirtyChange]);
+
+  const segTransDirty = editingSegId !== null && segTransDraft !== segTransBaseline;
+  const minutesTransDirty = editingMinutesTrans && minutesTransDraft !== minutesTransBaseline;
+  const isDirty = segTransDirty || minutesTransDirty;
+  const hasMinutesTransConflict =
+    editingMinutesTrans && minutesTransBaseVersion !== (minutes?.current_version ?? 0);
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isDirty);
+  }, [isDirty]);
+
+  useEffect(
+    () => () => {
+      onDirtyChangeRef.current?.(false);
+    },
+    []
+  );
+
+  // A pristine translation editor follows the latest saved version; a dirty
+  // one stays open, shows the conflict banner and refuses stale saves.
+  useEffect(() => {
+    if (editingMinutesTrans && !minutesTransDirty && hasMinutesTransConflict) {
+      setEditingMinutesTrans(false);
+    }
+  }, [editingMinutesTrans, hasMinutesTransConflict, minutesTransDirty]);
 
   // Sync language selectors whenever switching meetings
   useEffect(() => {
     setSourceLang(meeting.language || 'zh');
     setTargetLang(meeting.target_language || 'en');
     setEditingSegId(null);
+    setSegTransBaseline('');
     setEditingMinutesTrans(false);
+    setMinutesTransBaseline('');
   }, [meeting.id, meeting.language, meeting.target_language]);
 
   const translatedCount = segments.filter((s) => Boolean(s.translated_text)).length;
@@ -70,6 +108,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   const targetLabel = LANG_LABELS[displayedLanguage] || displayedLanguage;
 
   const handleTranslate = async () => {
+    if (editingSegId !== null || editingMinutesTrans) return;
     setTranslating(true);
     try {
       const res = await api.translateMeeting(meeting.id, {
@@ -97,6 +136,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
         translated_text: segTransDraft.trim() || null,
       });
       setEditingSegId(null);
+      setSegTransBaseline('');
       await onRefresh();
       notify('单段译文校对已保存', 'success');
     } catch (err) {
@@ -108,14 +148,19 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
   const handleSaveMinutesTranslation = async () => {
     if (!minutes) return;
+    if (hasMinutesTransConflict) {
+      notify('纪要在其他位置已更新，当前译文草稿基于旧版本。请先载入最新译文后再保存。', 'error');
+      return;
+    }
     setSavingMinutesTrans(true);
     try {
       await api.updateMeetingMinutes(meeting.id, {
         translated_markdown: minutesTransDraft.trim() || null,
-        expected_version: minutes.current_version,
+        expected_version: minutesTransBaseVersion,
         change_note: '人工校对双语纪要译文',
       });
       setEditingMinutesTrans(false);
+      setMinutesTransBaseline('');
       await onRefresh();
       notify('纪要双语译文已保存', 'success');
     } catch (err) {
@@ -123,6 +168,53 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
     } finally {
       setSavingMinutesTrans(false);
     }
+  };
+
+  const cancelSegEdit = async () => {
+    if (segTransDirty) {
+      const ok = await confirm({
+        title: '放弃未保存的译文修改？',
+        message: '当前单段译文有尚未保存的校对内容，取消后将恢复为已保存译文。',
+        confirmText: '放弃修改',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
+    setEditingSegId(null);
+    setSegTransBaseline('');
+  };
+
+  const cancelMinutesTrans = async () => {
+    if (minutesTransDirty) {
+      const ok = await confirm({
+        title: '放弃未保存的译文修改？',
+        message: '当前纪要译文有尚未保存的校对内容，取消后将恢复为已保存译文。',
+        confirmText: '放弃修改',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
+    setEditingMinutesTrans(false);
+    setMinutesTransBaseline('');
+  };
+
+  const reloadMinutesTranslation = async () => {
+    if (minutesTransDirty) {
+      const ok = await confirm({
+        title: `放弃译文草稿并载入 v${minutes?.current_version ?? 0}？`,
+        message: '当前译文草稿基于旧版本，载入最新译文会丢弃尚未保存的修改。',
+        confirmText: '放弃并载入',
+        cancelText: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
+    const latest = minutes?.translated_markdown || '';
+    setMinutesTransDraft(latest);
+    setMinutesTransBaseline(latest);
+    setMinutesTransBaseVersion(minutes?.current_version ?? 0);
   };
 
   const copyText = async (text: string, label: string) => {
@@ -210,7 +302,13 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
           <button
             onClick={() => void handleTranslate()}
-            disabled={translating || sourceLang === targetLang || (segments.length === 0 && !minutes)}
+            disabled={
+              translating ||
+              sourceLang === targetLang ||
+              (segments.length === 0 && !minutes) ||
+              editingSegId !== null ||
+              editingMinutesTrans
+            }
             className="h-9 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-2 shadow-sm transition-all disabled:opacity-50"
           >
             {translating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
@@ -280,7 +378,9 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                               type="button"
                               onClick={() => {
                                 setEditingSegId(seg.id);
-                                setSegTransDraft(seg.translated_text || '');
+                                const baseline = seg.translated_text || '';
+                                setSegTransDraft(baseline);
+                                setSegTransBaseline(baseline);
                               }}
                               className="text-slate-400 hover:text-indigo-600 px-1.5 py-0.5 rounded inline-flex items-center gap-1 text-[11px]"
                               title="人工校对译文"
@@ -314,7 +414,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                           <div className="flex justify-end gap-1.5">
                             <button
                               type="button"
-                              onClick={() => setEditingSegId(null)}
+                              onClick={() => void cancelSegEdit()}
                               className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-600 hover:bg-slate-50 inline-flex items-center gap-1"
                             >
                               <X className="w-3 h-3" /> 取消
@@ -388,7 +488,10 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setMinutesTransDraft(minutes.translated_markdown || '');
+                      const baseline = minutes.translated_markdown || '';
+                      setMinutesTransDraft(baseline);
+                      setMinutesTransBaseline(baseline);
+                      setMinutesTransBaseVersion(minutes.current_version ?? 0);
                       setEditingMinutesTrans(true);
                     }}
                     className="text-xs text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1 font-medium"
@@ -409,6 +512,20 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             <div className="p-4 max-h-[540px] overflow-y-auto">
               {editingMinutesTrans ? (
                 <div className="space-y-2.5">
+                  {hasMinutesTransConflict && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-800 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        译文草稿基于 v{minutesTransBaseVersion}，当前纪要已更新至 v{minutes?.current_version ?? 0}。请先载入最新译文。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void reloadMinutesTranslation()}
+                        className="h-8 px-3 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 font-medium text-amber-800"
+                      >
+                        放弃译文草稿并载入 v{minutes?.current_version ?? 0}
+                      </button>
+                    </div>
+                  )}
                   <textarea
                     rows={16}
                     aria-label="编辑纪要译文"
@@ -420,14 +537,14 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
-                      onClick={() => setEditingMinutesTrans(false)}
+                      onClick={() => void cancelMinutesTrans()}
                       className="h-8 px-3 rounded-lg border border-slate-200 bg-white text-xs text-slate-600 hover:bg-slate-50"
                     >
                       取消
                     </button>
                     <button
                       type="button"
-                      disabled={savingMinutesTrans}
+                      disabled={savingMinutesTrans || hasMinutesTransConflict}
                       onClick={() => void handleSaveMinutesTranslation()}
                       className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
                     >

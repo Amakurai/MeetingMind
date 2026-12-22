@@ -23,6 +23,7 @@ from app.services.asr_service import bundled_model, recognition_target
 from app.services.offline_translation import model_path
 from app.services.minutes_content import apply_text_revision
 from app.services.transcription_service import cleanup_uploaded_audio_file
+from app.services.agent_service import _begin_meeting_write
 from app.core.database import get_db
 from app.models.entities import (
     ActionItem,
@@ -96,6 +97,20 @@ from app.routers.admin.serializers import (
 
 router = APIRouter(tags=["admin"])
 
+
+def _validate_meeting_refs(db: Session, data: dict[str, Any]) -> None:
+    """Reject missing foreign keys with a clear 404 instead of a late integrity error."""
+    for field, model, label in (
+        ("organization_id", Organization, "组织"),
+        ("room_id", MeetingRoom, "会议室"),
+        ("template_id", MeetingTemplate, "会议模板"),
+        ("host_id", Participant, "主持人"),
+    ):
+        value = data.get(field)
+        if field in data and value is not None and db.get(model, value) is None:
+            raise HTTPException(status_code=404, detail=f"关联的{label}不存在（ID={value}）")
+
+
 # ---------------------------------------------------------------------------
 # Meetings CRUD & Detail Aggregation
 # ---------------------------------------------------------------------------
@@ -131,12 +146,11 @@ def list_meetings(
 )
 def create_meeting(payload: MeetingCreate, db: Session = Depends(get_db)) -> MeetingRead:
     data = payload.model_dump(exclude={"participant_ids", "participants", "force_schedule"})
-    explicit_start = "scheduled_start" in payload.model_fields_set and data.get("scheduled_start") is not None
+    _validate_meeting_refs(db, data)
     if data.get("scheduled_start") is None:
         data["scheduled_start"] = utc_now()
     if (
-        explicit_start
-        and not payload.force_schedule
+        not payload.force_schedule
         and data.get("room_id") is not None
         and data.get("status", "scheduled") in {"scheduled", "in_progress"}
     ):
@@ -187,10 +201,13 @@ def update_meeting(
         exclude_unset=True,
         exclude={"participant_ids", "participants", "force_schedule"},
     )
+    _validate_meeting_refs(db, updates)
     next_room_id = updates.get("room_id", meeting.room_id)
     next_start = updates.get("scheduled_start", meeting.scheduled_start)
     next_status = updates.get("status", meeting.status)
-    schedule_touched = any(k in payload.model_fields_set for k in ("room_id", "scheduled_start"))
+    schedule_touched = any(
+        k in payload.model_fields_set for k in ("room_id", "scheduled_start", "status")
+    )
     if (
         schedule_touched
         and not payload.force_schedule
@@ -236,7 +253,7 @@ def delete_meeting(meeting_id: int, db: Session = Depends(get_db)) -> dict[str, 
     audio_file_to_cleanup = meeting.audio_file_path
     db.delete(meeting)
     db.commit()
-    cleanup_uploaded_audio_file(audio_file_to_cleanup)
+    cleanup_uploaded_audio_file(audio_file_to_cleanup, meeting_id=meeting_id)
     _invalidate_rag_cache()
     return {"deleted": True, "id": meeting_id}
 
@@ -411,10 +428,30 @@ def update_admin_minutes(
     if not doc:
         raise HTTPException(status_code=404, detail="纪要文档不存在")
 
+    # Same optimistic-write guard as the workbench endpoint: reject stale editors
+    # and serialize version allocation before mutating the document.
+    _begin_meeting_write(db, doc.meeting, payload.expected_version)
+    draft_base = None
+    if payload.draft_base_version is not None and payload.draft_base_version != doc.current_version:
+        if payload.expected_version is None or None in (
+            payload.title, payload.summary, payload.markdown_content,
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="另存旧草稿需要提供当前版本、标题、摘要及完整正文。",
+            )
+        draft_base = (
+            db.query(MinutesVersion)
+            .filter_by(minutes_id=doc.id, version_number=payload.draft_base_version)
+            .first()
+        )
+        if not draft_base:
+            raise HTTPException(status_code=400, detail="找不到草稿所依据的历史版本，请核对纪要后再保存。")
+
     try:
         content_changed = apply_text_revision(
             doc, title=payload.title, summary=payload.summary, markdown_content=payload.markdown_content,
-            translated_markdown=payload.translated_markdown,
+            translated_markdown=payload.translated_markdown, draft_base=draft_base,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -536,6 +573,12 @@ def create_action_item(
         raise HTTPException(status_code=404, detail="关联会议不存在")
 
     data = payload.model_dump()
+    if data.get("minutes_id") is not None:
+        minutes_doc = db.get(MinutesDocument, data["minutes_id"])
+        if minutes_doc is None or minutes_doc.meeting_id != meeting.id:
+            raise HTTPException(status_code=400, detail="关联的纪要文档不存在或不属于当前会议")
+    if data.get("assignee_id") is not None and db.get(Participant, data["assignee_id"]) is None:
+        raise HTTPException(status_code=404, detail=f"关联的负责人不存在（ID={data['assignee_id']}）")
     if data.get("assignee_id") is None and data.get("assignee_name"):
         matched = (
             db.query(Participant)
@@ -612,7 +655,10 @@ def update_action_item(
     item = db.get(ActionItem, item_id)
     if not item:
         raise HTTPException(status_code=404, detail="待办事项不存在")
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if updates.get("assignee_id") is not None and db.get(Participant, updates["assignee_id"]) is None:
+        raise HTTPException(status_code=404, detail=f"关联的负责人不存在（ID={updates['assignee_id']}）")
+    for k, v in updates.items():
         setattr(item, k, v)
     item.updated_at = utc_now()
     db.commit()
@@ -633,5 +679,4 @@ def delete_action_item(item_id: int, db: Session = Depends(get_db)) -> dict[str,
     db.delete(item)
     db.commit()
     return {"deleted": True, "id": item_id}
-
 

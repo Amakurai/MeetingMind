@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -107,12 +107,15 @@ class AdminInterface(QWidget):
 
     open_meeting_requested = pyqtSignal(int)
     demo_reset_completed = pyqtSignal()
+    meeting_deleted = pyqtSignal(int)
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("adminInterface")
         self._client = client
         self._workers = WorkerPool()
+        self.delete_guard: Callable[[int], bool] | None = None
+        self.reset_guard: Callable[[], bool] | None = None
 
         self._orgs: list[dict[str, Any]] = []
         self._rooms: list[dict[str, Any]] = []
@@ -1086,7 +1089,7 @@ class AdminInterface(QWidget):
                     break
 
         db_path = self._locate_db_path()
-        ver = str(self._health.get("app_version") or self._health.get("version") or "2.4.1")
+        ver = str(self._health.get("app_version") or self._health.get("version") or "2.4.2")
         db_bytes = int(self._health.get("db_size_bytes") or 0)
         if db_bytes <= 0 and db_path and db_path.exists():
             db_bytes = db_path.stat().st_size
@@ -1180,8 +1183,20 @@ class AdminInterface(QWidget):
         self._workers.run(fn, *args, on_ok=lambda _: (toast_success(self, "会议已保存"), self.refresh_data()), on_err=_err)
 
     def _del_meeting(self, mid: int, title: str) -> None:
+        if self.delete_guard is not None and not self.delete_guard(mid):
+            return
         if confirm_dialog(self, "删除会议", f"确定删除会议“{title}”吗？", yes_text="删除"):
-            self._workers.run(self._client.delete_meeting, mid, on_ok=lambda _: (toast_success(self, "已删除会议"), self.refresh_data()), on_err=lambda e: toast_error(self, "删除失败", format_error(e)))
+            def _deleted(_: Any) -> None:
+                toast_success(self, "已删除会议")
+                self.meeting_deleted.emit(int(mid))
+                self.refresh_data()
+
+            self._workers.run(
+                self._client.delete_meeting,
+                mid,
+                on_ok=_deleted,
+                on_err=lambda e: toast_error(self, "删除失败", format_error(e)),
+            )
 
     def _review_minutes(self, doc: dict[str, Any]) -> None:
         dlg = _MinutesReviewDialog(doc, self.window())
@@ -1339,7 +1354,7 @@ class AdminInterface(QWidget):
             toast_warning(self, "备份路径不能与当前数据库文件相同")
             return
         try:
-            src_conn = sqlite3.connect(str(db))
+            src_conn = sqlite3.connect(str(db), timeout=15.0)
             dst_conn = sqlite3.connect(dest)
             try:
                 src_conn.backup(dst_conn)
@@ -1347,14 +1362,14 @@ class AdminInterface(QWidget):
                 dst_conn.close()
                 src_conn.close()
             toast_success(self, "数据库热备成功", Path(dest).name)
-        except Exception:
-            try:
-                shutil.copy2(db, dest)
-                toast_success(self, "数据库备份完成", Path(dest).name)
-            except Exception as exc:
-                toast_error(self, "数据库备份失败", str(exc))
+        except Exception as exc:
+            # WAL keeps committed pages in -wal until checkpoint. A raw copy of
+            # the main database is not a valid fallback backup.
+            toast_error(self, "数据库备份失败", str(exc))
 
     def _reset_demo_data(self) -> None:
+        if self.reset_guard is not None and not self.reset_guard():
+            return
         if not confirm_dialog(
             self,
             "恢复默认示例数据",

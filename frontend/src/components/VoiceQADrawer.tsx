@@ -64,6 +64,9 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const voiceRecorderRef = useRef<SingleShotRecorderHandle | null>(null);
+  const openRef = useRef(open);
+  const voiceStartRef = useRef(0);
+  const voiceStartingRef = useRef(false);
 
   const micSupported =
     typeof window !== 'undefined' &&
@@ -77,6 +80,35 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     );
   const voiceAvailable = micSupported || speechSupported;
   const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
+
+  const stopVoiceCapture = () => {
+    // Invalidate any getUserMedia call that is still awaiting permission.
+    voiceStartRef.current += 1;
+    voiceStartingRef.current = false;
+    if (recognitionRef.current) {
+      const recognition = recognitionRef.current;
+      recognitionRef.current = null;
+      try {
+        recognition.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (voiceRecorderRef.current) {
+      const handle = voiceRecorderRef.current;
+      voiceRecorderRef.current = null;
+      try {
+        handle.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    setListening(false);
+  };
+
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
 
   useEffect(() => {
     ttsEnabledRef.current = ttsEnabled;
@@ -110,6 +142,24 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   }, [messages]);
 
   useEffect(() => {
+    if (open) return;
+    // The drawer stays mounted while closed, so closing must release capture
+    // and abort any in-flight answer instead of waiting for unmount.
+    stopVoiceCapture();
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
+    if (ttsSupported) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore speech synthesis errors
+      }
+    }
+  }, [open, ttsSupported]);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
       if (ttsSupported) {
@@ -119,21 +169,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
           // ignore speech synthesis errors
         }
       }
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch {
-          // ignore
-        }
-      }
-      if (voiceRecorderRef.current) {
-        try {
-          voiceRecorderRef.current.cancel();
-        } catch {
-          // ignore
-        }
-        voiceRecorderRef.current = null;
-      }
+      stopVoiceCapture();
     };
   }, [ttsSupported]);
 
@@ -284,6 +320,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   };
 
   const startBrowserSpeechFallback = () => {
+    if (!openRef.current) return;
     if (!speechSupported) {
       notify('当前环境未配置后端 ASR 且浏览器不支持在线语音识别，请前往系统设置配置 ASR 或直接输入文字提问', 'info');
       return;
@@ -305,6 +342,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
       rec.continuous = false;
       rec.interimResults = true;
       rec.onresult = (e) => {
+        if (!openRef.current || recognitionRef.current !== rec) return;
         let txt = '';
         for (let i = 0; i < e.results.length; i++) {
           txt += e.results[i][0].transcript;
@@ -312,12 +350,16 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
         setInput(txt);
       };
       rec.onerror = (e) => {
-        setListening(false);
-        if (e?.error === 'network' || e?.error === 'service-not-allowed') {
+        if (recognitionRef.current === rec) recognitionRef.current = null;
+        if (openRef.current) setListening(false);
+        if (openRef.current && (e?.error === 'network' || e?.error === 'service-not-allowed')) {
           notify('离线环境暂不支持浏览器在线语音识别，请在系统设置配置本地/云端 ASR', 'info');
         }
       };
-      rec.onend = () => setListening(false);
+      rec.onend = () => {
+        if (recognitionRef.current === rec) recognitionRef.current = null;
+        if (openRef.current) setListening(false);
+      };
       recognitionRef.current = rec;
       rec.start();
       setListening(true);
@@ -328,7 +370,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   };
 
   const toggleVoiceInput = async () => {
-    if (voiceTranscribing) return;
+    if (voiceTranscribing || !openRef.current) return;
     if (listening && voiceRecorderRef.current) {
       const handle = voiceRecorderRef.current;
       voiceRecorderRef.current = null;
@@ -336,11 +378,13 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
       setVoiceTranscribing(true);
       try {
         const wavBlob = await handle.stop();
+        if (!openRef.current) return;
         if (!wavBlob) {
           notify('录音时间过短，未捕获到有效语音', 'info');
           return;
         }
         const res = await api.transcribeAudioSnippet(wavBlob, meetingLanguage || 'zh');
+        if (!openRef.current) return;
         if (res.status === 'transcribed' && res.text.trim()) {
           const recognized = res.text.trim();
           setInput(recognized);
@@ -355,7 +399,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
           notify('未识别到清晰语音，请靠近麦克风重试', 'info');
         }
       } catch (err) {
-        notify(`语音识别失败：${(err as Error).message}`, 'error');
+        if (openRef.current) notify(`语音识别失败：${(err as Error).message}`, 'error');
       } finally {
         setVoiceTranscribing(false);
       }
@@ -369,13 +413,27 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     }
 
     if (micSupported) {
+      if (voiceStartingRef.current) return;
+      voiceStartingRef.current = true;
+      const generation = ++voiceStartRef.current;
       try {
         const handle = await createSingleShotVoiceRecorder();
+        if (!openRef.current || generation !== voiceStartRef.current) {
+          try {
+            handle.cancel();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        voiceStartingRef.current = false;
         voiceRecorderRef.current = handle;
         setListening(true);
         notify('正在录音提问，讲完后再次点击麦克风按钮自动识别', 'info');
         return;
       } catch {
+        if (generation !== voiceStartRef.current || !openRef.current) return;
+        voiceStartingRef.current = false;
         // Fall through to browser speech recognition if mic recorder init failed
       }
     }

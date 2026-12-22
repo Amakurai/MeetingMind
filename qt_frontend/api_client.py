@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import time
 from pathlib import Path
@@ -767,49 +768,132 @@ class QaStreamWorker(QThread):
             "include_rag": True,
         }
         self._cancel_event = threading.Event()
+        self._client_lock = threading.Lock()
+        self._client: httpx.Client | None = None
+        self._response: httpx.Response | None = None
+        self._events: queue.Queue[tuple[str, Any]] | None = None
+
+    def _close_active_http(self) -> None:
+        with self._client_lock:
+            client, response = self._client, self._response
+        # Closing the active response/client also unblocks iter_lines() when the
+        # server has not sent headers or the next SSE event yet.
+        for resource in (response, client):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:
+                    pass
 
     def cancel(self) -> None:
         self._cancel_event.set()
+        with self._client_lock:
+            events = self._events
+        if events is not None:
+            events.put(("cancelled", None))
+        self._close_active_http()
 
-    def run(self) -> None:
+    def _produce_sse(self, events: queue.Queue[tuple[str, Any]]) -> None:
+        """Run blocking HTTP I/O off the QThread so cancel() can return promptly."""
         try:
-            with httpx.Client(timeout=httpx.Timeout(180.0, connect=10.0), trust_env=False) as client:
-                with client.stream(
-                    "POST",
-                    self._url,
-                    json=self._body,
-                    headers={"Accept": "text/event-stream"},
-                ) as resp:
-                    if resp.status_code >= 400:
-                        resp.read()
-                        self.failed.emit(_extract_error_message(resp))
-                        return
-                    for evt_name, data in _iter_sse_events(resp):
-                        if self._cancel_event.is_set():
-                            break
-                        if evt_name == "trace" and isinstance(data, dict):
-                            self.trace_received.emit(data)
-                        elif evt_name == "token":
-                            tok = data.get("token", "") if isinstance(data, dict) else str(data)
-                            if tok:
-                                self.token_received.emit(tok)
-                        elif evt_name == "citations":
-                            cits = data.get("citations", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                            if cits:
-                                self.citations_received.emit(cits)
-                        elif evt_name == "sql_result" and isinstance(data, dict):
-                            self.sql_received.emit(data)
-                        elif evt_name == "error":
-                            msg = data.get("message", str(data)) if isinstance(data, dict) else str(data)
-                            self.failed.emit(str(msg))
-                            return
-                        elif evt_name == "done":
-                            self.completed.emit(data if isinstance(data, dict) else {"status": "completed"})
-                            return
-            self.completed.emit({"status": "cancelled" if self._cancel_event.is_set() else "completed"})
+            if not self._cancel_event.is_set():
+                with httpx.Client(timeout=httpx.Timeout(180.0, connect=10.0), trust_env=False) as client:
+                    with self._client_lock:
+                        self._client = client
+                    if not self._cancel_event.is_set():
+                        with client.stream(
+                            "POST",
+                            self._url,
+                            json=self._body,
+                            headers={"Accept": "text/event-stream"},
+                        ) as resp:
+                            with self._client_lock:
+                                if not self._cancel_event.is_set():
+                                    self._response = resp
+                            if self._cancel_event.is_set():
+                                pass
+                            elif resp.status_code >= 400:
+                                resp.read()
+                                if not self._cancel_event.is_set():
+                                    events.put(("failed", (resp.status_code, _extract_error_message(resp))))
+                            else:
+                                for evt_name, data in _iter_sse_events(resp):
+                                    if self._cancel_event.is_set():
+                                        break
+                                    events.put(("event", (evt_name, data)))
+                                    if evt_name in ("done", "error"):
+                                        break
         except Exception as exc:
             if not self._cancel_event.is_set():
-                self.failed.emit(str(exc))
+                events.put(("failed", (500, str(exc))))
+        finally:
+            with self._client_lock:
+                self._client = None
+                self._response = None
+            events.put(("closed", None))
+
+    def _dispatch_event(self, evt_name: str, data: Any) -> bool:
+        """Emit one stream event; return True when the stream reached a terminal event."""
+        if evt_name == "trace" and isinstance(data, dict):
+            self.trace_received.emit(data)
+        elif evt_name == "token":
+            tok = data.get("token", "") if isinstance(data, dict) else str(data)
+            if tok:
+                self.token_received.emit(tok)
+        elif evt_name == "citations":
+            cits = data.get("citations", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            if cits:
+                self.citations_received.emit(cits)
+        elif evt_name == "sql_result" and isinstance(data, dict):
+            self.sql_received.emit(data)
+        elif evt_name == "error":
+            msg = data.get("message", str(data)) if isinstance(data, dict) else str(data)
+            self.failed.emit(str(msg))
+            return True
+        elif evt_name == "done":
+            self.completed.emit(data if isinstance(data, dict) else {"status": "completed"})
+            return True
+        return False
+
+    def run(self) -> None:
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        with self._client_lock:
+            self._events = events
+        producer = threading.Thread(
+            target=self._produce_sse,
+            args=(events,),
+            name="meetingmind-qa-sse",
+            daemon=True,
+        )
+        try:
+            producer.start()
+            while True:
+                if self._cancel_event.is_set():
+                    self._close_active_http()
+                    self.completed.emit({"status": "cancelled"})
+                    return
+                try:
+                    kind, payload = events.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if kind == "cancelled" or self._cancel_event.is_set():
+                    self._close_active_http()
+                    self.completed.emit({"status": "cancelled"})
+                    return
+                if kind == "closed":
+                    self.completed.emit({"status": "completed"})
+                    return
+                if kind == "failed":
+                    _code, message = payload
+                    self.failed.emit(str(message))
+                    return
+                if kind == "event":
+                    evt_name, data = payload
+                    if self._dispatch_event(evt_name, data):
+                        return
+        finally:
+            with self._client_lock:
+                self._events = None
 
 
 class TranscriptWsWorker(QThread):

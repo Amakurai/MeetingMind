@@ -757,6 +757,26 @@ def _launch_browser_app_window(url: str, data_root: Path, logger: logging.Logger
     return None
 
 
+def _stop_owned_browser_process(
+    proc: subprocess.Popen[Any] | None,
+    logger: logging.Logger,
+    *,
+    wait_timeout: float = 3.0,
+) -> None:
+    """Close only the app-mode browser process launched for this desktop run."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+    except Exception:
+        logger.exception("Failed to stop owned app-mode browser process")
+
+
 def _run_browser_tray_mode(
     url: str,
     data_root: Path,
@@ -817,7 +837,11 @@ def _run_browser_tray_mode(
 
         threading.Thread(target=_watch_browser, name="browser-watcher", daemon=True).start()
 
-    tray.run()
+    try:
+        tray.run()
+    finally:
+        # Tray exit must not leave a dead app-mode window pointing at a stopped backend.
+        _stop_owned_browser_process(proc, logger)
 
 
 def _run_pyqt_mode(backend_url: str, logger: logging.Logger) -> None:

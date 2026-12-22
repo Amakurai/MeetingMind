@@ -1,4 +1,4 @@
-# MeetingMind 智能会议纪要与多语种同传系统 v2.4.1
+# MeetingMind 智能会议纪要与多语种同传系统 v2.4.2
 
 [系统架构与接口说明](docs/architecture_and_requirements.md) · [本地模型与离线工作流](docs/offline-workflow.md)
 
