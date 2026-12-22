@@ -1086,7 +1086,7 @@ class AdminInterface(QWidget):
                     break
 
         db_path = self._locate_db_path()
-        ver = str(self._health.get("app_version") or self._health.get("version") or "2.4.0")
+        ver = str(self._health.get("app_version") or self._health.get("version") or "2.4.1")
         db_bytes = int(self._health.get("db_size_bytes") or 0)
         if db_bytes <= 0 and db_path and db_path.exists():
             db_bytes = db_path.stat().st_size

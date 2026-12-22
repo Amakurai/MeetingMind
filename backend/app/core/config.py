@@ -165,7 +165,7 @@ class Settings:
     """Static + env-initialized application settings."""
 
     app_name: str = "MeetingMind AI 会议纪要与同传系统"
-    app_version: str = "2.4.0"
+    app_version: str = "2.4.1"
     environment: str = field(
         default_factory=lambda: os.getenv("MEETINGMIND_ENV")
         or ("desktop" if is_frozen() else "development")
