@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import csv
+import io
 import json
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -116,11 +118,14 @@ def _validate_meeting_refs(db: Session, data: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 @router.get("/api/meetings", response_model=list[MeetingRead])
 def list_meetings(
+    response: Response,
     q: Optional[str] = Query(default=None),
     scene_type: Optional[str] = Query(default=None),
     meeting_status: Optional[str] = Query(default=None, alias="status"),
     organization_id: Optional[int] = Query(default=None),
     room_id: Optional[int] = Query(default=None),
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[MeetingRead]:
     query = _load_meeting_summary_query(db)
@@ -135,7 +140,12 @@ def list_meetings(
         query = query.filter(Meeting.organization_id == organization_id)
     if room_id is not None:
         query = query.filter(Meeting.room_id == room_id)
-    rows = query.order_by(Meeting.created_at.desc(), Meeting.id.desc()).all()
+    total = query.count()
+    response.headers["X-Total-Count"] = str(total)
+    ordered = query.order_by(Meeting.created_at.desc(), Meeting.id.desc())
+    if limit is not None:
+        ordered = ordered.offset(offset).limit(limit)
+    rows = ordered.all()
     return _serialize_meetings_summary(db, rows)
 
 
@@ -158,6 +168,7 @@ def create_meeting(payload: MeetingCreate, db: Session = Depends(get_db)) -> Mee
             db,
             room_id=data.get("room_id"),
             scheduled_start=data.get("scheduled_start"),
+            duration_sec=float((data.get("duration_min") or 60) * 60),
         )
         if conflict is not None:
             raise HTTPException(
@@ -205,8 +216,9 @@ def update_meeting(
     next_room_id = updates.get("room_id", meeting.room_id)
     next_start = updates.get("scheduled_start", meeting.scheduled_start)
     next_status = updates.get("status", meeting.status)
+    next_dur_min = updates.get("duration_min", getattr(meeting, "duration_min", 60) or 60)
     schedule_touched = any(
-        k in payload.model_fields_set for k in ("room_id", "scheduled_start", "status")
+        k in payload.model_fields_set for k in ("room_id", "scheduled_start", "status", "duration_min")
     )
     if (
         schedule_touched
@@ -219,7 +231,7 @@ def update_meeting(
             db,
             room_id=next_room_id,
             scheduled_start=next_start,
-            duration_sec=float(updates.get("audio_duration_sec", meeting.audio_duration_sec) or 3600.0),
+            duration_sec=max(float(next_dur_min * 60), float(meeting.audio_duration_sec or 0.0)),
             exclude_meeting_id=meeting_id,
         )
         if conflict is not None:
@@ -530,11 +542,14 @@ def delete_admin_minutes(minutes_id: int, db: Session = Depends(get_db)) -> dict
 # ---------------------------------------------------------------------------
 @router.get("/api/action-items", response_model=list[ActionItemRead])
 def list_action_items(
+    response: Response,
     meeting_id: Optional[int] = Query(default=None),
     item_status: Optional[str] = Query(default=None, alias="status"),
     priority: Optional[str] = Query(default=None),
     assignee_name: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[ActionItemRead]:
     query = db.query(ActionItem).options(joinedload(ActionItem.meeting))
@@ -555,7 +570,12 @@ def list_action_items(
                 ActionItem.assignee_name.ilike(like),
             )
         )
-    rows = query.order_by(ActionItem.created_at.desc(), ActionItem.id.desc()).all()
+    total = query.count()
+    response.headers["X-Total-Count"] = str(total)
+    ordered = query.order_by(ActionItem.created_at.desc(), ActionItem.id.desc())
+    if limit is not None:
+        ordered = ordered.offset(offset).limit(limit)
+    rows = ordered.all()
     return [_serialize_action_item(a) for a in rows]
 
 
@@ -630,6 +650,55 @@ def batch_confirm_action_items(
         updated_count=len(items),
         status=payload.status,
         items=[_serialize_action_item(i) for i in items],
+    )
+
+
+@router.get("/api/action-items/export")
+def export_action_items_csv(
+    meeting_id: Optional[int] = Query(default=None),
+    item_status: Optional[str] = Query(default=None, alias="status"),
+    priority: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Export filtered action items as UTF-8 BOM CSV for Excel/WPS."""
+    query = db.query(ActionItem).options(joinedload(ActionItem.meeting))
+    if meeting_id is not None:
+        query = query.filter(ActionItem.meeting_id == meeting_id)
+    if item_status:
+        query = query.filter(ActionItem.status == item_status)
+    if priority:
+        query = query.filter(ActionItem.priority == priority)
+    rows = query.order_by(ActionItem.created_at.desc(), ActionItem.id.desc()).all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["ID", "待办事项", "关联会议", "负责人", "截止日期", "优先级", "状态", "创建时间"])
+    priority_labels = {"urgent": "紧急", "high": "高", "medium": "中", "low": "低"}
+    status_labels = {
+        "pending_confirm": "待确认",
+        "confirmed": "已确认",
+        "in_progress": "进行中",
+        "completed": "已完成",
+        "cancelled": "已取消",
+    }
+    for a in rows:
+        writer.writerow(
+            [
+                a.id,
+                a.title,
+                a.meeting.title if a.meeting else f"会议 #{a.meeting_id}",
+                a.assignee_name or "待分配",
+                a.due_date or "",
+                priority_labels.get(a.priority, a.priority),
+                status_labels.get(a.status, a.status),
+                a.created_at.isoformat() if a.created_at else "",
+            ]
+        )
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="action_items.csv"'},
     )
 
 

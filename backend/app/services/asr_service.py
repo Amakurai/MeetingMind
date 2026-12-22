@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import math
 import os
+import uuid
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -18,7 +20,10 @@ from app.core.config import get_bundle_dir
 logger = logging.getLogger("meetingmind.asr")
 
 CLOUD_MODES = {"openai_whisper", "openai", "whisper", "whisper_api", "api", "external"}
+DOUBAO_MODES = {"doubao_asr", "doubao", "volcengine", "volc", "doubao_flash", "bytedance"}
 LOCAL_MODES = {"faster_whisper", "faster-whisper", "local_whisper"}
+DOUBAO_DEFAULT_ENDPOINT = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
+DOUBAO_DEFAULT_RESOURCE = "volc.bigasr.auc_turbo"
 Status = Literal["transcribed", "audio_only", "no_speech", "unavailable"]
 
 
@@ -65,10 +70,156 @@ def _cloud_endpoint(settings: dict[str, str]) -> str:
     return (settings.get("asr_base_url") or settings.get("llm_base_url") or "https://api.openai.com/v1").strip().rstrip("/")
 
 
+def _doubao_endpoint(settings: dict[str, str]) -> str:
+    raw = (settings.get("asr_base_url") or "").strip().rstrip("/")
+    if not raw or "api.openai.com" in raw:
+        return DOUBAO_DEFAULT_ENDPOINT
+    if raw.endswith("/api/v3/auc/bigmodel/recognize/flash"):
+        return raw
+    if raw.endswith("/api/v3"):
+        return f"{raw}/auc/bigmodel/recognize/flash"
+    return raw
+
+
+def _doubao_resource_id(settings: dict[str, str]) -> str:
+    raw = (settings.get("asr_model") or "").strip()
+    if not raw or raw in {"whisper-1", "tiny", "small", "base"}:
+        return DOUBAO_DEFAULT_RESOURCE
+    return raw
+
+
+def _doubao_auth_headers(settings: dict[str, str]) -> dict[str, str] | None:
+    """Build Volcengine Doubao v3 auth headers supporting both X-Api-Key and AppID + AccessToken."""
+    key = (settings.get("asr_api_key") or "").strip()
+    app_id = (settings.get("asr_app_id") or "").strip()
+    if not key:
+        return None
+    headers = {
+        "Content-Type": "application/json",
+        "X-Api-Resource-Id": _doubao_resource_id(settings),
+        "X-Api-Request-Id": str(uuid.uuid4()),
+        "X-Api-Sequence": "-1",
+    }
+    if app_id:
+        headers["X-Api-App-Key"] = app_id
+        headers["X-Api-Access-Key"] = key
+    elif ":" in key and not key.lower().startswith("http"):
+        left, right = key.split(":", 1)
+        if left.strip() and right.strip():
+            headers["X-Api-App-Key"] = left.strip()
+            headers["X-Api-Access-Key"] = right.strip()
+        else:
+            headers["X-Api-Key"] = key
+    else:
+        headers["X-Api-Key"] = key
+    return headers
+
+
+def _doubao_audio_format(path: Path, media_type: str) -> str:
+    suffix = path.suffix.lower().lstrip(".")
+    if suffix in {"wav", "mp3", "ogg", "flac", "m4a", "opus", "webm", "pcm"}:
+        return "ogg" if suffix == "opus" else suffix
+    mt = (media_type or "").lower()
+    for fmt in ("wav", "mp3", "ogg", "flac", "m4a", "webm"):
+        if fmt in mt:
+            return fmt
+    return "wav"
+
+
 def recognition_target(settings: dict[str, str]) -> str:
     """A public route identifier. Never send or compare credentials in the client."""
     mode = canonical_mode(settings)
-    return f"{mode}|{_cloud_endpoint(settings)}" if mode == "openai_whisper" else mode
+    if mode == "openai_whisper":
+        return f"{mode}|{_cloud_endpoint(settings)}"
+    if mode == "doubao_asr":
+        return f"{mode}|{_doubao_endpoint(settings)}"
+    return mode
+
+
+def _doubao(
+    path: Path, media_type: str, language: str, duration: float, settings: dict[str, str]
+) -> Recognition:
+    engine = "doubao_asr"
+    headers = _doubao_auth_headers(settings)
+    if not headers:
+        return Recognition(engine, "unavailable", "请在系统设置中填写豆包语音 API Key（或 App ID + Access Token）。")
+    endpoint = _doubao_endpoint(settings)
+    audio_bytes = path.read_bytes()
+    if not audio_bytes:
+        return Recognition(engine, "no_speech", "音频内容为空。")
+    if len(audio_bytes) > 100 * 1024 * 1024:
+        return Recognition(engine, "unavailable", "录音超过 100 MB 限制，请分段上传。")
+
+    req_options: dict[str, Any] = {
+        "model_name": "bigmodel",
+        "enable_itn": True,
+        "enable_punc": True,
+        "show_utterances": True,
+        "enable_speaker_info": True,
+    }
+    payload = {
+        "user": {"uid": "meetingmind"},
+        "audio": {
+            "format": _doubao_audio_format(path, media_type),
+            "data": base64.b64encode(audio_bytes).decode("ascii"),
+        },
+        "request": req_options,
+    }
+    with httpx.Client(timeout=120.0) as client:
+        response = client.post(endpoint, headers=headers, json=payload)
+        response.raise_for_status()
+        status_code = (response.headers.get("X-Api-Status-Code") or "").strip()
+        status_msg = (response.headers.get("X-Api-Message") or "").strip()
+        data = response.json()
+
+    if status_code == "20000003":
+        return Recognition(engine, "no_speech", "未识别到可用语音，请核对录音和语种。")
+    if status_code and status_code != "20000000":
+        detail = f"豆包语音返回状态码 {status_code}"
+        if status_msg:
+            detail += f"：{status_msg[:120]}"
+        return Recognition(engine, "unavailable", detail)
+
+    if not isinstance(data, dict):
+        raise ValueError("Missing Doubao ASR payload")
+    result_obj = data.get("result")
+    if not isinstance(result_obj, dict):
+        err_code = data.get("code")
+        err_msg = str(data.get("message") or "").strip()
+        if err_msg:
+            return Recognition(engine, "unavailable", f"豆包语音识别失败（{err_code}）：{err_msg[:120]}")
+        raise ValueError("Missing result object in Doubao ASR payload")
+
+    audio_info = data.get("audio_info") if isinstance(data.get("audio_info"), dict) else {}
+    reported_ms = audio_info.get("duration")
+    reported = (float(reported_ms) / 1000.0) if reported_ms else duration
+    lang = language or "zh"
+
+    rows: list[dict[str, Any]] = []
+    utterances = result_obj.get("utterances")
+    if isinstance(utterances, list):
+        for utt in utterances:
+            if not isinstance(utt, dict):
+                continue
+            text = str(utt.get("text") or "").strip()
+            if not text:
+                continue
+            start_ms = float(utt.get("start_time") or 0.0)
+            end_ms = float(utt.get("end_time") or 0.0)
+            start_sec = max(0.0, start_ms / 1000.0)
+            end_sec = end_ms / 1000.0 if end_ms > start_ms else max(start_sec + 0.1, reported or 0.1)
+            seg_row = _segment(text, start_sec, end_sec, lang, None)
+            additions = utt.get("additions") if isinstance(utt.get("additions"), dict) else {}
+            raw_speaker = additions.get("speaker") if additions.get("speaker") not in (None, "") else utt.get("speaker")
+            if raw_speaker not in (None, ""):
+                spk_str = str(raw_speaker).strip()
+                seg_row["speaker_name"] = spk_str if spk_str.startswith(("说话人", "Speaker")) else f"说话人 {spk_str}"
+            rows.append(seg_row)
+
+    full_text = str(result_obj.get("text") or "").strip()
+    if not rows and full_text:
+        rows.append(_segment(full_text, 0.0, reported or duration or 0.1, lang, None))
+    return _result(engine, rows, reported)
 
 
 def _cloud(
@@ -171,6 +322,8 @@ def _local(path: Path, language: str, model: str, simplify: bool) -> Recognition
 
 def canonical_mode(settings: dict[str, str]) -> str:
     mode = (settings.get("asr_mode") or "local").strip().lower()
+    if mode in DOUBAO_MODES:
+        return "doubao_asr"
     if mode in CLOUD_MODES:
         return "openai_whisper"
     if mode in LOCAL_MODES:
@@ -186,6 +339,16 @@ def recognize(
     language = locale.split("-")[0]
     if language == "auto":
         language = ""
+    if mode == "doubao_asr":
+        try:
+            return _doubao(path, media_type, language, duration, settings)
+        except httpx.HTTPStatusError as exc:
+            detail = f"豆包语音返回 HTTP {exc.response.status_code}，请检查 API Key、App ID 与 Resource ID。"
+        except (httpx.HTTPError, httpx.InvalidURL):
+            detail = "无法连接豆包语音服务，请检查接口地址和网络后重试。"
+        except (ValueError, TypeError, AttributeError, KeyError, OSError, OverflowError):
+            detail = "无法解析豆包语音返回内容，请核对模型资源 ID 和接口配置。"
+        return Recognition("doubao_asr", "unavailable", detail)
     if mode == "openai_whisper":
         try:
             return _cloud(path, media_type, language, duration, settings)

@@ -10,6 +10,7 @@ import type {
   GlossaryTerm,
   HealthInfo,
   KnowledgeDocument,
+  KnowledgeDocumentChunksResponse,
   KnowledgeStats,
   LiveAudioChunkResult,
   Meeting,
@@ -122,22 +123,37 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 
 function readSettings(raw: SystemSettings): SystemSettings {
   const mode = raw.asr_mode?.trim().toLowerCase() || 'local';
-  const asr_mode = ['openai', 'whisper', 'whisper_api', 'api', 'external'].includes(mode)
-    ? 'openai_whisper'
-    : ['faster-whisper', 'local_whisper'].includes(mode) ? 'faster_whisper' : mode;
+  const asr_mode = ['doubao_asr', 'doubao', 'volcengine', 'volc', 'doubao_flash', 'bytedance'].includes(mode)
+    ? 'doubao_asr'
+    : ['openai', 'whisper', 'whisper_api', 'api', 'external'].includes(mode)
+      ? 'openai_whisper'
+      : ['faster-whisper', 'local_whisper'].includes(mode) ? 'faster_whisper' : mode;
   // Missing keys mean "keep the stored value". Only an explicit empty string clears a key.
   return {
     llm_base_url: raw.llm_base_url,
     llm_model: raw.llm_model,
     has_llm_api_key: raw.has_llm_api_key,
+    embedding_provider: raw.embedding_provider,
     embedding_base_url: raw.embedding_base_url,
     embedding_model: raw.embedding_model,
     has_embedding_api_key: raw.has_embedding_api_key,
+    rerank_base_url: raw.rerank_base_url,
+    rerank_model: raw.rerank_model,
+    has_rerank_api_key: raw.has_rerank_api_key,
     asr_mode,
+    asr_app_id: raw.asr_app_id,
     asr_base_url: raw.asr_base_url,
     asr_model: raw.asr_model,
     has_asr_api_key: raw.has_asr_api_key,
     has_offline_model: raw.has_offline_model,
+    tts_voice: raw.tts_voice,
+    smtp_host: raw.smtp_host,
+    smtp_port: raw.smtp_port,
+    smtp_username: raw.smtp_username,
+    smtp_from: raw.smtp_from,
+    smtp_use_tls: raw.smtp_use_tls,
+    has_smtp_password: raw.has_smtp_password,
+    has_smtp_configured: raw.has_smtp_configured,
     default_language: raw.default_language,
     default_target_language: raw.default_target_language,
   };
@@ -234,6 +250,15 @@ export const api = {
   async deleteParticipant(id: number): Promise<void> {
     await request(`/admin/participants/${id}`, { method: 'DELETE' });
   },
+  async importParticipantsCsv(
+    file: File,
+    organizationId?: number
+  ): Promise<{ created: number; updated: number; skipped: number; total_rows: number }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (organizationId) fd.append('organization_id', String(organizationId));
+    return request('/admin/participants/import-csv', { method: 'POST', body: fd });
+  },
 
   // Meetings
   async listMeetings(params?: {
@@ -279,6 +304,17 @@ export const api = {
   async listAdminMinutes(params?: { status?: string; q?: string }): Promise<MinutesDocument[]> {
     return unwrapList<MinutesDocument>(await request(`/admin/minutes${qs(params || {})}`));
   },
+  async createAdminMinutes(data: {
+    meeting_id: number;
+    title: string;
+    summary?: string;
+    markdown_content?: string;
+    status?: string;
+    change_note?: string;
+    created_by?: string;
+  }): Promise<MinutesDocument> {
+    return request('/admin/minutes', { method: 'POST', body: JSON.stringify(data) });
+  },
   async updateAdminMinutes(id: number, data: Partial<MinutesDocument>): Promise<MinutesDocument> {
     return request(`/admin/minutes/${id}`, { method: 'PUT', body: JSON.stringify(data) });
   },
@@ -317,6 +353,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids, status }),
     });
+  },
+  getActionItemsExportUrl(params?: { meeting_id?: number; status?: string; priority?: string }): string {
+    return `${API_BASE}/action-items/export${qs(params || {})}`;
   },
 
   async getSettings(): Promise<SystemSettings> {
@@ -407,6 +446,17 @@ export const api = {
     fd.append('file', file, `voice_question_${Date.now()}.${ext}`);
     fd.append('language', language);
     return request('/asr/transcribe-snippet', { method: 'POST', body: fd });
+  },
+  async synthesizeSpeechTts(text: string, language = 'zh', voice?: string): Promise<Blob> {
+    const res = await fetch(`${API_BASE}/asr/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, language, voice }),
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, `语音合成失败 (${res.status})`);
+    }
+    return await res.blob();
   },
   async batchReplaceSpeaker(
     meetingId: number,
@@ -501,6 +551,21 @@ export const api = {
   async deleteKnowledgeDoc(id: number): Promise<void> {
     await request(`/knowledge/documents/${id}`, { method: 'DELETE' });
   },
+  async getKnowledgeDocChunks(docId: number): Promise<KnowledgeDocumentChunksResponse> {
+    return request(`/knowledge/documents/${docId}/chunks`);
+  },
+  getKnowledgeDocDownloadUrl(docId: number): string {
+    return `${API_BASE}/knowledge/documents/${docId}/download`;
+  },
+  async importGlossaryCsv(
+    file: File,
+    organizationId?: number
+  ): Promise<{ created: number; updated: number; skipped: number; total_rows: number }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (organizationId) fd.append('organization_id', String(organizationId));
+    return request('/knowledge/glossary/import-csv', { method: 'POST', body: fd });
+  },
 
   async listGlossary(params?: { category?: string; organization_id?: number; q?: string }): Promise<GlossaryTerm[]> {
     return unwrapList<GlossaryTerm>(await request(`/knowledge/glossary${qs(params || {})}`));
@@ -566,10 +631,12 @@ export const api = {
     llm_base_url?: string;
     llm_api_key?: string;
     llm_model?: string;
+    embedding_provider?: string;
     embedding_base_url?: string;
     embedding_api_key?: string;
     embedding_model?: string;
     asr_mode?: string;
+    asr_app_id?: string;
     asr_base_url?: string;
     asr_api_key?: string;
     asr_model?: string;
@@ -834,6 +901,40 @@ export const api = {
     });
   },
 
+  async runAutonomousAgent(
+    meetingId: number,
+    instruction: string,
+    maxSteps = 6
+  ): Promise<{
+    meeting_id: number;
+    instruction: string;
+    mode: string;
+    executed_tools: string[];
+    answer: string;
+    artifacts: Record<string, unknown>;
+    tool_traces: ToolTrace[];
+    run_log?: AgentRunLog | null;
+  }> {
+    return request(`/agent/meetings/${meetingId}/autonomous-run`, {
+      method: 'POST',
+      body: JSON.stringify({ instruction, max_steps: maxSteps }),
+    });
+  },
+
+  async listAgentPrompts(): Promise<{
+    total: number;
+    prompts: Array<{ name: string; label?: string; system_zh?: string; user_zh?: string; system_en?: string; user_en?: string; variables?: string[] }>;
+  }> {
+    return request('/agent/prompts');
+  },
+
+  async listAgentTools(): Promise<{
+    total: number;
+    tools: Array<{ type: string; function: { name: string; description: string; parameters?: Record<string, unknown> } }>;
+  }> {
+    return request('/agent/tools');
+  },
+
   async generateEmailDraft(
     meetingId: number,
     payload?: { language?: string; recipients?: string; custom_note?: string; extra_note?: string }
@@ -866,6 +967,12 @@ export const api = {
   getEmailDraftEmlUrl(meetingId: number, draftId: number): string {
     return `${API_BASE}/agent/meetings/${meetingId}/email-drafts/${draftId}/export-eml`;
   },
+  async sendEmailDraft(
+    meetingId: number,
+    draftId: number
+  ): Promise<{ ok: boolean; status: string; recipients: string[]; message: string; draft: EmailDraft }> {
+    return request(`/agent/meetings/${meetingId}/email-drafts/${draftId}/send`, { method: 'POST' });
+  },
 
   async listAgentRuns(meetingId: number): Promise<AgentRunLog[]> {
     try {
@@ -887,12 +994,17 @@ export const api = {
       onDone?: (payload?: unknown) => void;
       onError?: (err: Error) => void;
     },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>
   ): Promise<void> {
+    const bodyPayload: Record<string, unknown> = { question };
+    if (history && history.length > 0) {
+      bodyPayload.history = history.slice(-6);
+    }
     const res = await fetch(`${API_BASE}/agent/meetings/${meetingId}/qa/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify(bodyPayload),
       signal,
     });
 

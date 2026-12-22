@@ -28,8 +28,12 @@ import {
   Eye,
   Archive,
   Cpu,
+  Layers,
   ChevronLeft,
   ChevronRight,
+  Upload,
+  Download,
+  Database,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import type {
@@ -37,6 +41,7 @@ import type {
   AdminAnalytics,
   AgentRunLog,
   DashboardStats,
+  HealthInfo,
   Meeting,
   MeetingRoom,
   MeetingTemplate,
@@ -104,6 +109,7 @@ export type AdminModule =
   | 'organizations'
   | 'rooms'
   | 'participants'
+  | 'templates'
   | 'meetings'
   | 'minutes'
   | 'action_items'
@@ -114,12 +120,22 @@ const PAGE_SIZE = 15;
 
 const AGENT_TASK_LABELS: Record<string, string> = {
   minutes_pipeline: '纪要生成流水线',
+  generate_minutes: '纪要生成流水线',
   voice_qa: '语音/文本会议问答',
+  stream_voice_qa: '流式语音会议问答',
   sql_agent: '只读 SQL 数据分析',
+  meeting_sql_agent: '只读 SQL 数据分析',
   translate: '双语同传与润色',
+  translate_and_polish: '双语同传与润色',
   email_draft: '跟进邮件草稿',
+  generate_email_draft: '跟进邮件草稿',
   organize_transcript: '转写口语整理',
   terminology_check: '专业术语纠偏',
+  correct_terminology: '专业术语纠偏',
+  autonomous_agent: '多工具自主编排 Agent',
+  send_email: 'SMTP 邮件发送',
+  grounding_check: '纪要事实核验',
+  admin_audit: '后台管理操作审计',
 };
 
 interface AdminPageProps {
@@ -188,7 +204,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   }, []);
 
   const [dashboard, setDashboard] = useState<DashboardStats | null>(null);
+  const [healthInfo, setHealthInfo] = useState<HealthInfo | null>(null);
   const [analytics, setAnalytics] = useState<AdminAnalytics | null>(null);
+  const participantCsvRef = useRef<HTMLInputElement | null>(null);
+  const [importingParticipantsCsv, setImportingParticipantsCsv] = useState(false);
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [rooms, setRooms] = useState<MeetingRoom[]>([]);
   const [participants, setParticipants] = useState<Participant[]>([]);
@@ -229,6 +248,32 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
   const [orgModal, setOrgModal] = useState<{ open: boolean; item: Organization | null }>({ open: false, item: null });
   const [orgForm, setOrgForm] = useState({ name: '', code: '', description: '', parent_id: '' });
+  const [selectedRun, setSelectedRun] = useState<AgentRunLog | null>(null);
+  const [tplModal, setTplModal] = useState<{ open: boolean; item: MeetingTemplate | null }>({ open: false, item: null });
+  const [tplForm, setTplForm] = useState({
+    name: '',
+    scene_type: 'meeting',
+    description: '',
+    sections_schema: '["会议背景与目标", "核心讨论议题", "决议事项", "待办与风险"]',
+    prompt_instructions: '',
+    is_default: false,
+  });
+  const [adminMinutesModal, setAdminMinutesModal] = useState<{ open: boolean; item: MinutesDocument | null }>({
+    open: false,
+    item: null,
+  });
+  const [adminMinutesForm, setAdminMinutesForm] = useState({
+    meeting_id: '',
+    title: '',
+    summary: '',
+    markdown_content: '',
+    status: 'draft',
+    change_note: '后台手动维护',
+  });
+  const [promptsModalOpen, setPromptsModalOpen] = useState(false);
+  const [promptsData, setPromptsData] = useState<Array<{ name: string; label?: string; system_zh?: string; user_zh?: string; variables?: string[] }>>([]);
+  const [toolsData, setToolsData] = useState<Array<{ type: string; function: { name: string; description: string; parameters?: Record<string, unknown> } }>>([]);
+  const [promptsTab, setPromptsTab] = useState<'prompts' | 'tools'>('prompts');
 
   const [roomModal, setRoomModal] = useState<{ open: boolean; item: MeetingRoom | null }>({ open: false, item: null });
   const [roomForm, setRoomForm] = useState({
@@ -263,6 +308,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     template_id: '',
     host_id: '',
     scheduled_start: '',
+    duration_min: 60,
     participant_ids: [] as number[],
   });
 
@@ -280,8 +326,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [dash, ana, o, r, p, tpls, m, min, act, st] = await Promise.all([
+      const [dash, hlth, ana, o, r, p, tpls, m, min, act, st] = await Promise.all([
         api.getDashboard().catch(() => null),
+        api.health().catch(() => null),
         api.getAdminAnalytics().catch(() => null),
         api.listOrganizations().catch(() => []),
         api.listRooms().catch(() => []),
@@ -293,6 +340,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         api.getSettings().catch(() => null),
       ]);
       setDashboard(dash);
+      setHealthInfo(hlth);
       setAnalytics(ana);
       setOrgs(o);
       setRooms(r);
@@ -671,6 +719,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       notify((e as Error).message, 'error');
     }
   };
+  const handleParticipantsCsvImport = async (file: File) => {
+    setImportingParticipantsCsv(true);
+    try {
+      const res = await api.importParticipantsCsv(file, orgs[0]?.id);
+      await loadAll();
+      notify(`参会人 CSV 导入完成：新增 ${res.created} 人、更新 ${res.updated} 人（跳过 ${res.skipped} 行）`, 'success');
+    } catch (e) {
+      notify(`参会人 CSV 导入失败：${(e as Error).message}`, 'error');
+    } finally {
+      setImportingParticipantsCsv(false);
+    }
+  };
 
   // --- Meeting Handlers ---
   const extractMeetingParticipantIds = (item?: Meeting | null): number[] => {
@@ -698,6 +758,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         template_id: item.template_id ? String(item.template_id) : '',
         host_id: item.host_id ? String(item.host_id) : '',
         scheduled_start: formatApiDateTimeInput(item.scheduled_start),
+        duration_min: item.duration_min ?? 60,
         participant_ids: extractMeetingParticipantIds(item),
       });
     } else {
@@ -712,6 +773,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         template_id: templates[0] ? String(templates[0].id) : '',
         host_id: participants[0] ? String(participants[0].id) : '',
         scheduled_start: formatLocalDateTimeInput(new Date()),
+        duration_min: 60,
         participant_ids: participants.slice(0, 3).map((p) => p.id),
       });
     }
@@ -743,6 +805,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       template_id: meetingForm.template_id ? Number(meetingForm.template_id) : null,
       host_id: meetingForm.host_id ? Number(meetingForm.host_id) : null,
       scheduled_start: meetingModal.item ? scheduledIso : scheduledIso ?? undefined,
+      ...(meetingForm.duration_min !== (meetingModal.item?.duration_min ?? 60)
+        ? { duration_min: Math.max(15, Number(meetingForm.duration_min) || 60) }
+        : {}),
       participant_ids: meetingForm.participant_ids,
     };
     const submitMeeting = async (reqPayload: typeof payload & { force_schedule?: boolean }) => {
@@ -892,10 +957,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         llm_base_url: settings.llm_base_url || undefined,
         llm_api_key: settings.llm_api_key,
         llm_model: settings.llm_model || undefined,
+        embedding_provider: settings.embedding_provider || undefined,
         embedding_base_url: settings.embedding_base_url || undefined,
         embedding_api_key: settings.embedding_api_key,
         embedding_model: settings.embedding_model || undefined,
         asr_mode: settings.asr_mode || undefined,
+        asr_app_id: settings.asr_app_id || undefined,
         asr_base_url: settings.asr_base_url || undefined,
         asr_api_key: settings.asr_api_key,
         asr_model: settings.asr_model || undefined,
@@ -959,6 +1026,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     { id: 'organizations', label: '组织管理', icon: Building2, count: orgs.length },
     { id: 'rooms', label: '会议室管理', icon: DoorOpen, count: rooms.length },
     { id: 'participants', label: '参会人管理', icon: Users, count: participants.length },
+    { id: 'templates', label: '会议模板管理', icon: Layers, count: templates.length },
     { id: 'meetings', label: '会议管理', icon: Calendar, count: meetings.length },
     { id: 'minutes', label: '纪要管理', icon: FileText, count: minutesList.length },
     { id: 'action_items', label: '待办事项管理', icon: CheckSquare, count: actionItems.length },
@@ -1268,13 +1336,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     className="h-8 px-2.5 rounded-lg border border-slate-200 text-xs bg-slate-50"
                   >
                     <option value="all">全部任务类型</option>
-                    <option value="minutes_pipeline">纪要生成流水线</option>
-                    <option value="voice_qa">语音/文本会议问答</option>
-                    <option value="sql_agent">只读 SQL 数据分析</option>
-                    <option value="translate">双语同传与润色</option>
-                    <option value="email_draft">跟进邮件草稿</option>
+                    <option value="generate_minutes">纪要生成流水线</option>
+                    <option value="autonomous_agent">多工具自主编排 Agent</option>
+                    <option value="stream_voice_qa">流式语音会议问答</option>
+                    <option value="meeting_sql_agent">只读 SQL 数据分析</option>
+                    <option value="translate_and_polish">双语同传与润色</option>
+                    <option value="generate_email_draft">跟进邮件草稿</option>
                     <option value="organize_transcript">转写口语整理</option>
-                    <option value="terminology_check">专业术语纠偏</option>
+                    <option value="correct_terminology">专业术语纠偏</option>
+                    <option value="admin_audit">后台管理操作审计</option>
                   </select>
                   <select
                     value={agentStatusFilter}
@@ -1335,11 +1405,88 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 </button>
               )}
               {module === 'participants' && (
+                <>
+                  <input
+                    ref={participantCsvRef}
+                    type="file"
+                    accept=".csv,text/csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleParticipantsCsvImport(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => participantCsvRef.current?.click()}
+                    disabled={importingParticipantsCsv}
+                    title="CSV 列：name, email, role_title, department, aliases, expertise"
+                    className="h-8 px-3 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    {importingParticipantsCsv ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                    CSV 批量导入
+                  </button>
+                  <button
+                    onClick={() => openPart()}
+                    className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> 新增参会人
+                  </button>
+                </>
+              )}
+              {module === 'templates' && (
                 <button
-                  onClick={() => openPart()}
+                  onClick={() => {
+                    setTplForm({
+                      name: '',
+                      scene_type: 'meeting',
+                      description: '',
+                      sections_schema: '["会议背景与目标", "核心讨论议题", "关键决议事项", "行动待办与风险"]',
+                      prompt_instructions: '',
+                      is_default: false,
+                    });
+                    setTplModal({ open: true, item: null });
+                  }}
                   className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1"
                 >
-                  <Plus className="w-3.5 h-3.5" /> 新增参会人
+                  <Plus className="w-3.5 h-3.5" /> 新增模板
+                </button>
+              )}
+              {module === 'minutes' && (
+                <button
+                  onClick={() => {
+                    const availMeeting = meetings.find((m) => !minutesList.some((doc) => doc.meeting_id === m.id)) || meetings[0];
+                    setAdminMinutesForm({
+                      meeting_id: availMeeting ? String(availMeeting.id) : '',
+                      title: availMeeting ? `${availMeeting.title} - 会议纪要` : '',
+                      summary: '',
+                      markdown_content: '',
+                      status: 'draft',
+                      change_note: '后台新建纪要',
+                    });
+                    setAdminMinutesModal({ open: true, item: null });
+                  }}
+                  className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" /> 新建纪要
+                </button>
+              )}
+              {module === 'agent_runs' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPromptsModalOpen(true);
+                    void Promise.all([api.listAgentPrompts(), api.listAgentTools()])
+                      .then(([pRes, tRes]) => {
+                        setPromptsData(pRes.prompts || []);
+                        setToolsData(tRes.tools || []);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="h-8 px-3 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-medium inline-flex items-center gap-1"
+                >
+                  <Cpu className="w-3.5 h-3.5" /> 提示词与工具库
                 </button>
               )}
               {module === 'meetings' && (
@@ -1366,6 +1513,16 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   >
                     批量完成
                   </button>
+                  <a
+                    href={api.getActionItemsExportUrl({
+                      status: actionStatusFilter !== 'all' ? actionStatusFilter : undefined,
+                      priority: actionPriorityFilter !== 'all' ? actionPriorityFilter : undefined,
+                    })}
+                    download="action_items.csv"
+                    className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" /> 导出 CSV
+                  </a>
                   <button
                     onClick={() => openAct()}
                     className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1"
@@ -1394,7 +1551,48 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             <Loader2 className="w-4 h-4 animate-spin" /> 加载数据中...
           </div>
         ) : module === 'organizations' ? (
-          <div className="overflow-x-auto">
+          <div className="space-y-4">
+            {orgs.length > 0 && (
+              <div className="px-4 pt-4">
+                <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 text-xs">
+                  <div className="font-semibold text-slate-800 mb-2 flex items-center gap-1.5">
+                    <Building2 className="w-3.5 h-3.5 text-indigo-600" />
+                    组织架构层级树
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {orgs
+                      .filter((o) => !o.parent_id)
+                      .map((rootOrg) => {
+                        const children = orgs.filter((c) => c.parent_id === rootOrg.id);
+                        return (
+                          <div
+                            key={rootOrg.id}
+                            className="rounded-lg bg-white border border-slate-200 px-3 py-2 min-w-[210px] space-y-1.5"
+                          >
+                            <div className="font-semibold text-slate-900 flex items-center justify-between gap-2">
+                              <span>{rootOrg.name}</span>
+                              <span className="font-mono text-[10px] text-indigo-600">{rootOrg.code}</span>
+                            </div>
+                            {children.length > 0 ? (
+                              <div className="pl-2.5 border-l-2 border-indigo-200 space-y-1">
+                                {children.map((ch) => (
+                                  <div key={ch.id} className="text-[11px] text-slate-600 flex items-center justify-between gap-2">
+                                    <span>└ {ch.name}</span>
+                                    <span className="font-mono text-[10px] text-slate-400">{ch.code}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-400">暂无下级部门</div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              </div>
+            )}
+            <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500">
@@ -1438,7 +1636,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               </tbody>
             </table>
           </div>
+          </div>
         ) : module === 'rooms' ? (
+          <div className="space-y-4">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -1492,6 +1692,55 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               </tbody>
             </table>
           </div>
+          {rooms.length > 0 && (
+            <div className="px-4 pb-4">
+              <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-4 text-xs space-y-2.5">
+                <div className="font-semibold text-slate-800 flex items-center justify-between">
+                  <span>会议室排期日程总览</span>
+                  <span className="text-[11px] font-normal text-slate-500">按会议室聚合当前排期与关联会议</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {rooms.map((rm) => {
+                    const rmMeetings = meetings
+                      .filter((m) => m.room_id === rm.id)
+                      .sort((a, b) =>
+                        (b.scheduled_start || b.created_at || '').localeCompare(
+                          a.scheduled_start || a.created_at || ''
+                        )
+                      );
+                    return (
+                      <div key={rm.id} className="rounded-lg bg-white border border-slate-200 p-3 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900 truncate">{rm.name}</span>
+                          <span className="text-[10px] font-mono text-slate-500">{rmMeetings.length} 场</span>
+                        </div>
+                        {rmMeetings.length === 0 ? (
+                          <div className="text-[11px] text-slate-400">当前空闲，暂无排期</div>
+                        ) : (
+                          <div className="space-y-1">
+                            {rmMeetings.slice(0, 3).map((m) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => onOpenMeeting(m.id, 'transcript')}
+                                className="w-full text-left px-2 py-1 rounded bg-slate-50 hover:bg-indigo-50 text-[11px] flex items-center justify-between gap-2 transition-colors"
+                              >
+                                <span className="truncate text-slate-700 font-medium">{m.title}</span>
+                                <span className="text-[10px] text-slate-400 shrink-0 font-mono">
+                                  {formatDateTime(m.scheduled_start || m.created_at).slice(5, 16)}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+          </div>
         ) : module === 'participants' ? (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -1536,6 +1785,104 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       </td>
                     </tr>
                   ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : module === 'templates' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500">
+                  <th className="py-2.5 px-4">模板名称</th>
+                  <th className="py-2.5 px-4">适用场景</th>
+                  <th className="py-2.5 px-4">说明与写作提示词</th>
+                  <th className="py-2.5 px-4">默认</th>
+                  <th className="py-2.5 px-4 text-right w-28">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {templates.filter((t) => !keyword.trim() || `${t.name} ${t.description} ${t.prompt_instructions}`.toLowerCase().includes(keyword.trim().toLowerCase())).length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-12 text-center text-slate-400">
+                      暂无匹配的会议模板
+                    </td>
+                  </tr>
+                ) : (
+                  templates
+                    .filter((t) => !keyword.trim() || `${t.name} ${t.description} ${t.prompt_instructions}`.toLowerCase().includes(keyword.trim().toLowerCase()))
+                    .map((tpl) => {
+                      const sc = SCENE_META[tpl.scene_type] || SCENE_META.meeting;
+                      return (
+                        <tr key={tpl.id} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-4 font-semibold text-slate-900">{tpl.name}</td>
+                          <td className="py-3 px-4">
+                            <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${sc.bg} ${sc.color} ${sc.border}`}>
+                              {sc.label}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-slate-600 max-w-lg">
+                            <div className="line-clamp-1">{tpl.description || '—'}</div>
+                            {tpl.prompt_instructions && (
+                              <div className="text-[11px] text-indigo-600 line-clamp-1 mt-0.5">
+                                提示词：{tpl.prompt_instructions}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4">
+                            {tpl.is_default ? (
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-[10px] font-semibold">默认</span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <button
+                              onClick={() => {
+                                setTplForm({
+                                  name: tpl.name,
+                                  scene_type: tpl.scene_type || 'meeting',
+                                  description: tpl.description || '',
+                                  sections_schema:
+                                    typeof tpl.sections_schema === 'string'
+                                      ? tpl.sections_schema
+                                      : JSON.stringify(tpl.sections_schema || []),
+                                  prompt_instructions: tpl.prompt_instructions || '',
+                                  is_default: Boolean(tpl.is_default),
+                                });
+                                setTplModal({ open: true, item: tpl });
+                              }}
+                              className="p-1.5 text-slate-400 hover:text-indigo-600"
+                              title="编辑模板"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={async () => {
+                                const ok = await confirm({
+                                  title: '删除会议模板',
+                                  message: `确定删除模板「${tpl.name}」吗？`,
+                                  confirmText: '确认删除',
+                                  tone: 'danger',
+                                });
+                                if (!ok) return;
+                                try {
+                                  await api.deleteTemplate(tpl.id);
+                                  await loadAll();
+                                  notify('已删除模板', 'info');
+                                } catch (err) {
+                                  notify(`删除失败：${(err as Error).message}`, 'error');
+                                }
+                              }}
+                              className="p-1.5 text-slate-400 hover:text-rose-600"
+                              title="删除模板"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                 )}
               </tbody>
             </table>
@@ -1720,10 +2067,26 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             <Eye className="w-3 h-3" /> 预览审校
                           </button>
                           <button
+                            onClick={() => {
+                              setAdminMinutesForm({
+                                meeting_id: String(doc.meeting_id),
+                                title: doc.title,
+                                summary: doc.summary || '',
+                                markdown_content: doc.markdown_content || '',
+                                status: doc.status || 'draft',
+                                change_note: '后台在线修订',
+                              });
+                              setAdminMinutesModal({ open: true, item: doc });
+                            }}
+                            className="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium inline-flex items-center gap-1 mr-1"
+                          >
+                            <Pencil className="w-3 h-3" /> 修订
+                          </button>
+                          <button
                             onClick={() => onOpenMeeting(doc.meeting_id, 'minutes')}
                             className="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px] font-medium inline-flex items-center gap-1 mr-1"
                           >
-                            编辑 <ExternalLink className="w-3 h-3" />
+                            工作台 <ExternalLink className="w-3 h-3" />
                           </button>
                           <button
                             onClick={async () => {
@@ -1969,6 +2332,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                 ))}
                               </div>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedRun(log)}
+                              className="text-[11px] text-indigo-600 hover:underline font-medium"
+                            >
+                              查看完整调用详情 →
+                            </button>
                           </td>
                         </tr>
                       );
@@ -1987,6 +2357,82 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 <p className="text-slate-500 mt-1">
                   对话模型（LLM）、向量检索模型（Embedding）与语音识别引擎（ASR）分别独立配置；未配置外部 API 时自动运行本地离线规则与 BM25+TF-IDF 混合检索引擎。
                 </p>
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-medium text-slate-500">快捷预设：</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettings({
+                        ...settings,
+                        llm_base_url: 'https://api.deepseek.com/v1',
+                        llm_model: 'deepseek-chat',
+                      });
+                      notify('已填入 DeepSeek (LLM) 预设，请补充 API Key 后保存', 'info');
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px]"
+                  >
+                    DeepSeek (LLM)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettings({
+                        ...settings,
+                        llm_base_url: 'https://api.openai.com/v1',
+                        llm_model: 'gpt-4o-mini',
+                      });
+                      notify('已填入 OpenAI (LLM) 预设，请补充 API Key 后保存', 'info');
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium text-[11px]"
+                  >
+                    OpenAI (LLM)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettings({
+                        ...settings,
+                        embedding_provider: 'gemini',
+                        embedding_base_url: 'https://generativelanguage.googleapis.com/v1beta',
+                        embedding_model: 'gemini-embedding-001',
+                      });
+                      notify('已填入 Google Gemini 向量预设 (gemini-embedding-001)，请填写 Gemini API Key 后保存', 'info');
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-violet-200 bg-violet-50/70 hover:bg-violet-100 text-violet-700 font-medium text-[11px]"
+                  >
+                    Google Gemini 向量 (RAG)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettings({
+                        ...settings,
+                        asr_mode: 'doubao_asr',
+                        asr_base_url: 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash',
+                        asr_model: 'volc.bigasr.auc_turbo',
+                      });
+                      notify('已填入豆包语音 Flash (ASR) 预设，请补充 API Key 后保存', 'info');
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 text-emerald-700 font-medium text-[11px]"
+                  >
+                    豆包语音 Flash (ASR)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettings({
+                        ...settings,
+                        asr_mode: 'openai_whisper',
+                        asr_base_url: 'https://api.openai.com/v1',
+                        asr_model: 'whisper-1',
+                      });
+                      notify('已填入 OpenAI Whisper (ASR) 预设，请补充 API Key 后保存', 'info');
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium text-[11px]"
+                  >
+                    OpenAI Whisper (ASR)
+                  </button>
+                </div>
               </div>
 
               <div className="space-y-3.5">
@@ -2025,39 +2471,66 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         const mode = e.target.value;
                         const original = savedSettings.current;
                         setSettings({ ...settings, asr_mode: mode,
+                          asr_base_url: mode === 'doubao_asr'
+                            ? 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash'
+                            : mode === 'openai_whisper' && (settings.asr_base_url || '').includes('openspeech.bytedance.com')
+                              ? 'https://api.openai.com/v1'
+                              : settings.asr_base_url,
                           asr_model: mode === original?.asr_mode ? original.asr_model
-                            : mode === 'faster_whisper' ? '' : 'whisper-1',
+                            : mode === 'doubao_asr' ? 'volc.bigasr.auc_turbo'
+                              : mode === 'faster_whisper' ? '' : 'whisper-1',
                         });
                       }}
                       className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white"
                     >
+                      <option value="doubao_asr">豆包语音识别（火山引擎大模型极速版）</option>
+                      <option value="openai_whisper">云端语音识别（兼容 OpenAI）</option>
                       <option value="local">{settings.has_offline_model ? '内置离线 Whisper' : '本地录音与分段（无识别模型）'}</option>
                       <option value="faster_whisper">自定义本地 Whisper 模型</option>
-                      <option value="openai_whisper">云端语音识别（兼容 OpenAI）</option>
                     </select>
                   </div>
                 </div>
-                {settings.asr_mode === 'openai_whisper' && (
+                {(settings.asr_mode === 'openai_whisper' || settings.asr_mode === 'doubao_asr') && (
                   <>
                     <label className="block font-medium text-slate-700">
                       语音识别服务地址
                       <input type="url" value={settings.asr_base_url ?? ''}
                         onChange={(e) => setSettings({ ...settings, asr_base_url: e.target.value })}
-                        placeholder="https://api.openai.com/v1"
+                        placeholder={settings.asr_mode === 'doubao_asr'
+                          ? 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash'
+                          : 'https://api.openai.com/v1'}
                         className="mt-1 w-full h-9 px-3 rounded-xl border border-slate-200 font-mono" />
                     </label>
-                    <KeyInput label="ASR API Key" stored={settings.has_asr_api_key}
+                    {settings.asr_mode === 'doubao_asr' && (
+                      <label className="block font-medium text-slate-700">
+                        豆包 App ID（旧版鉴权可选，新版单 API Key 请留空）
+                        <input type="text" value={settings.asr_app_id ?? ''}
+                          onChange={(e) => setSettings({ ...settings, asr_app_id: e.target.value })}
+                          placeholder="留空则使用 X-Api-Key 单密钥鉴权"
+                          className="mt-1 w-full h-9 px-3 rounded-xl border border-slate-200 font-mono" />
+                      </label>
+                    )}
+                    <KeyInput label={settings.asr_mode === 'doubao_asr' ? '豆包语音 API Key / Access Token' : 'ASR API Key'}
+                      stored={settings.has_asr_api_key}
                       value={settings.asr_api_key}
                       onChange={(value) => setSettings({ ...settings, asr_api_key: value })} />
-                    <p className="text-slate-500">留空时，仅在两个服务地址相同时沿用大模型密钥。可使用下方按钮分别检测 LLM / Embedding / ASR 连通性。</p>
+                    <p className="text-slate-500">
+                      {settings.asr_mode === 'doubao_asr'
+                        ? '支持火山引擎控制台单 API Key（X-Api-Key）或 App ID + Access Token 鉴权。'
+                        : '留空时，仅在两个服务地址相同时沿用大模型密钥。可使用下方按钮分别检测 LLM / Embedding / ASR 连通性。'}
+                    </p>
                   </>
                 )}
                 {settings.asr_mode !== 'local' && (
                   <label className="block font-medium text-slate-700">
-                    {settings.asr_mode === 'openai_whisper' ? '语音识别模型' : '已下载的模型目录或本地缓存名称'}
+                    {settings.asr_mode === 'doubao_asr'
+                      ? '豆包语音 Resource ID'
+                      : settings.asr_mode === 'openai_whisper' ? '语音识别模型' : '已下载的模型目录或本地缓存名称'}
                     <input type="text" value={settings.asr_model ?? ''}
                       onChange={(e) => setSettings({ ...settings, asr_model: e.target.value })}
-                      placeholder={settings.asr_mode === 'openai_whisper' ? 'whisper-1' : '留空使用内置模型或本地 tiny 缓存'}
+                      placeholder={settings.asr_mode === 'doubao_asr'
+                        ? 'volc.bigasr.auc_turbo'
+                        : settings.asr_mode === 'openai_whisper' ? 'whisper-1' : '留空使用内置模型或本地 tiny 缓存'}
                       className="mt-1 w-full h-9 px-3 rounded-xl border border-slate-200 font-mono" />
                   </label>
                 )}
@@ -2065,19 +2538,46 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 {/* RAG Embedding Model Section */}
                 <div className="pt-3 border-t border-slate-200/80 space-y-3">
                   <div>
-                    <h4 className="text-xs font-bold text-slate-800">RAG 向量检索模型配置（可选）</h4>
+                    <h4 className="text-xs font-bold text-slate-800">RAG 向量检索与精排模型配置（推荐 Google Gemini Embedding）</h4>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      未配置时自动采用纯本地中英文混合分词 + BM25 + TF-IDF 余弦混合检索。
+                      默认推荐 Google Gemini 原生向量模型（gemini-embedding-001）+ 全库 RRF 混合召回；未配置 Key 时自动回退本地 BM25 + TF-IDF。
                     </p>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                    <div>
+                      <label htmlFor="embedding-provider" className="block font-medium text-slate-700 mb-1">向量服务商</label>
+                      <select
+                        id="embedding-provider"
+                        value={settings.embedding_provider || 'auto'}
+                        onChange={(e) => {
+                          const p = e.target.value;
+                          setSettings({
+                            ...settings,
+                            embedding_provider: p,
+                            embedding_base_url: p === 'gemini'
+                              ? 'https://generativelanguage.googleapis.com/v1beta'
+                              : settings.embedding_base_url,
+                            embedding_model: p === 'gemini'
+                              ? 'gemini-embedding-001'
+                              : p === 'openai' && (!settings.embedding_model || settings.embedding_model.includes('gemini'))
+                                ? 'text-embedding-3-small'
+                                : settings.embedding_model,
+                          });
+                        }}
+                        className="w-full h-9 px-2.5 rounded-xl border border-slate-200 bg-white"
+                      >
+                        <option value="auto">自动识别 (默认 Gemini)</option>
+                        <option value="gemini">Google Gemini 原生向量</option>
+                        <option value="openai">OpenAI 兼容向量 API</option>
+                      </select>
+                    </div>
                     <div>
                       <label className="block font-medium text-slate-700 mb-1">Embedding Base URL</label>
                       <input
                         type="text"
                         value={settings.embedding_base_url ?? ''}
                         onChange={(e) => setSettings({ ...settings, embedding_base_url: e.target.value })}
-                        placeholder="留空则沿用 LLM Base URL"
+                        placeholder="https://generativelanguage.googleapis.com/v1beta"
                         className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
                       />
                     </div>
@@ -2087,16 +2587,114 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         type="text"
                         value={settings.embedding_model ?? ''}
                         onChange={(e) => setSettings({ ...settings, embedding_model: e.target.value })}
-                        placeholder="text-embedding-3-small / bge-m3"
+                        placeholder="gemini-embedding-001 / text-embedding-004"
                         className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
                       />
                     </div>
                   </div>
                   <KeyInput
-                    label="Embedding API Key"
+                    label="Embedding / Gemini API Key"
                     stored={settings.has_embedding_api_key}
                     value={settings.embedding_api_key}
                     onChange={(value) => setSettings({ ...settings, embedding_api_key: value })}
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Rerank 精排 API 地址（可选）</label>
+                      <input
+                        type="text"
+                        value={settings.rerank_base_url ?? ''}
+                        onChange={(e) => setSettings({ ...settings, rerank_base_url: e.target.value })}
+                        placeholder="如 https://api.jina.ai/v1/rerank"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Rerank 模型名（可选）</label>
+                      <input
+                        type="text"
+                        value={settings.rerank_model ?? ''}
+                        onChange={(e) => setSettings({ ...settings, rerank_model: e.target.value })}
+                        placeholder="BAAI/bge-reranker-v2-m3"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                  </div>
+                  <KeyInput
+                    label="Rerank API Key（可选）"
+                    stored={settings.has_rerank_api_key}
+                    value={settings.rerank_api_key}
+                    onChange={(value) => setSettings({ ...settings, rerank_api_key: value })}
+                  />
+                </div>
+
+                {/* TTS & SMTP Email Settings */}
+                <div className="pt-3 border-t border-slate-200/80 space-y-3">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-800">语音播报 (edge-tts) 与 SMTP 邮件发信配置（可选）</h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      配置 SMTP 后可在邮件草稿弹窗中一键直接发送跟进邮件；神经语音播报默认使用微软晓晓（zh-CN-XiaoxiaoNeural）。
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">edge-tts 播报音色</label>
+                      <input
+                        type="text"
+                        value={settings.tts_voice ?? ''}
+                        onChange={(e) => setSettings({ ...settings, tts_voice: e.target.value })}
+                        placeholder="zh-CN-XiaoxiaoNeural"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">SMTP 服务器地址</label>
+                      <input
+                        type="text"
+                        value={settings.smtp_host ?? ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_host: e.target.value })}
+                        placeholder="smtp.qq.com / smtp.gmail.com"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">SMTP 端口</label>
+                      <input
+                        type="text"
+                        value={settings.smtp_port ?? ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_port: e.target.value })}
+                        placeholder="465 (SSL) / 587 (TLS)"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">SMTP 发信账号</label>
+                      <input
+                        type="text"
+                        value={settings.smtp_username ?? ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_username: e.target.value })}
+                        placeholder="noreply@company.com"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">发件人地址 (From)</label>
+                      <input
+                        type="text"
+                        value={settings.smtp_from ?? ''}
+                        onChange={(e) => setSettings({ ...settings, smtp_from: e.target.value })}
+                        placeholder="留空默认同发信账号"
+                        className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                  </div>
+                  <KeyInput
+                    label="SMTP 密码 / 授权码"
+                    stored={settings.has_smtp_password}
+                    value={settings.smtp_password}
+                    onChange={(value) => setSettings({ ...settings, smtp_password: value })}
                   />
                 </div>
 
@@ -2209,8 +2807,27 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               )}
             </div>
 
-            {/* Right Column: Desktop Data Management + System Sample Data Initialization */}
+            {/* Right Column: Database Engine + Desktop Data Management + System Sample Data Initialization */}
             <div className="lg:col-span-5 space-y-4">
+              <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-emerald-950 font-bold text-sm">
+                    <Database className="w-4 h-4 text-emerald-600" />
+                    数据库存储引擎状态
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-700 font-mono text-[11px] font-semibold">
+                    {healthInfo?.db_dialect === 'mysql' ? 'MySQL 8.0' : 'SQLite (默认零配置)'}
+                  </span>
+                </div>
+                <div className="space-y-1 text-[11px] text-slate-600 bg-white/85 rounded-xl p-3 border border-emerald-100">
+                  <div>当前数据容量：<span className="font-mono font-semibold text-slate-800">{formatBytes(healthInfo?.db_size_bytes ?? 0)}</span></div>
+                  <div>SQL 沙箱方言：<span className="font-mono text-slate-700">{healthInfo?.db_dialect || 'sqlite'}</span>（只读事务保护 + 自动建表）</div>
+                </div>
+                <p className="text-[11px] text-emerald-900/80 leading-relaxed">
+                  切换至本地 MySQL 8.0：复制项目根目录 <code className="px-1 py-0.5 rounded bg-white border border-emerald-200 font-mono">.env.example</code> 为 <code className="px-1 py-0.5 rounded bg-white border border-emerald-200 font-mono">.env</code> 并填写 <code className="font-mono">MYSQL_PASSWORD</code>，再运行 <code className="px-1 py-0.5 rounded bg-white border border-emerald-200 font-mono">python scripts/migrate_sqlite_to_mysql.py</code> 即可无损迁移历史数据并自动建库。
+                </p>
+              </div>
+
               {desktopInfo && (
                 <div className="rounded-2xl border border-indigo-200/80 bg-indigo-50/40 p-5 space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -2650,6 +3267,24 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="admin-meeting-duration" className="block font-medium text-slate-700 mb-1">
+                预计时长（分钟，用于会议室冲突检测）
+              </label>
+              <input
+                id="admin-meeting-duration"
+                type="number"
+                min={15}
+                max={480}
+                step={15}
+                value={meetingForm.duration_min}
+                onChange={(e) => setMeetingForm({ ...meetingForm, duration_min: Number(e.target.value) || 60 })}
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white font-mono"
+              />
+            </div>
+          </div>
+
           <div>
             <div className="font-medium text-slate-700 mb-1.5">
               参会人员多选（已选 {meetingForm.participant_ids.length} 人）
@@ -2860,6 +3495,385 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
             <div className="rounded-xl border border-slate-200 bg-white p-4 max-h-[55vh] overflow-y-auto">
               <MarkdownRenderer content={previewMinutes.markdown_content || previewMinutes.summary || '暂无正文内容'} />
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Template Create/Edit Modal */}
+      <Modal
+        open={tplModal.open}
+        onClose={() => setTplModal({ open: false, item: null })}
+        size="lg"
+        title={tplModal.item ? `编辑会议模板 · ${tplModal.item.name}` : '新增会议模板'}
+      >
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">模板名称 *</label>
+              <input
+                type="text"
+                value={tplForm.name}
+                onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })}
+                placeholder="如：周会标准纪要模板"
+                className="w-full h-9 px-3 rounded-xl border border-slate-200"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">适用场景</label>
+              <select
+                value={tplForm.scene_type}
+                onChange={(e) => setTplForm({ ...tplForm, scene_type: e.target.value })}
+                className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white"
+              >
+                <option value="meeting">项目会议 (meeting)</option>
+                <option value="classroom">课程培训 (classroom)</option>
+                <option value="interview">客户访谈 (interview)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">模板说明</label>
+            <input
+              type="text"
+              value={tplForm.description}
+              onChange={(e) => setTplForm({ ...tplForm, description: e.target.value })}
+              className="w-full h-9 px-3 rounded-xl border border-slate-200"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">章节结构（JSON 数组）</label>
+            <textarea
+              rows={2}
+              value={tplForm.sections_schema}
+              onChange={(e) => setTplForm({ ...tplForm, sections_schema: e.target.value })}
+              className="w-full p-2.5 rounded-xl border border-slate-200 font-mono text-[11px]"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">大模型提示词指令（Prompt Instructions）</label>
+            <textarea
+              rows={3}
+              value={tplForm.prompt_instructions}
+              onChange={(e) => setTplForm({ ...tplForm, prompt_instructions: e.target.value })}
+              placeholder="指导纪要 Agent 关注哪些维度、采用什么语气与结构..."
+              className="w-full p-2.5 rounded-xl border border-slate-200"
+            />
+          </div>
+          <label className="inline-flex items-center gap-2 text-slate-700">
+            <input
+              type="checkbox"
+              checked={tplForm.is_default}
+              onChange={(e) => setTplForm({ ...tplForm, is_default: e.target.checked })}
+            />
+            设为该场景默认模板
+          </label>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setTplModal({ open: false, item: null })}
+              className="h-9 px-4 rounded-xl border border-slate-200 text-slate-600"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!tplForm.name.trim()) {
+                  notify('模板名称不能为空', 'error');
+                  return;
+                }
+                try {
+                  if (tplModal.item) {
+                    await api.updateTemplate(tplModal.item.id, tplForm);
+                    notify('会议模板已更新', 'success');
+                  } else {
+                    await api.createTemplate(tplForm);
+                    notify('已新增会议模板', 'success');
+                  }
+                  setTplModal({ open: false, item: null });
+                  await loadAll();
+                } catch (err) {
+                  notify(`保存模板失败：${(err as Error).message}`, 'error');
+                }
+              }}
+              className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium"
+            >
+              保存模板
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Admin Direct Minutes Create/Edit Modal */}
+      <Modal
+        open={adminMinutesModal.open}
+        onClose={() => setAdminMinutesModal({ open: false, item: null })}
+        size="lg"
+        title={adminMinutesModal.item ? `后台修订纪要 · v${adminMinutesModal.item.current_version}` : '后台新建会议纪要'}
+      >
+        <div className="space-y-3 text-xs">
+          {!adminMinutesModal.item && (
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">关联会议 *</label>
+              <select
+                value={adminMinutesForm.meeting_id}
+                onChange={(e) => {
+                  const mid = e.target.value;
+                  const m = meetings.find((x) => String(x.id) === mid);
+                  setAdminMinutesForm({
+                    ...adminMinutesForm,
+                    meeting_id: mid,
+                    title: m ? `${m.title} - 会议纪要` : adminMinutesForm.title,
+                  });
+                }}
+                className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white"
+              >
+                <option value="">请选择会议</option>
+                {meetings.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    #{m.id} {m.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2">
+              <label className="block font-medium text-slate-700 mb-1">纪要标题 *</label>
+              <input
+                type="text"
+                value={adminMinutesForm.title}
+                onChange={(e) => setAdminMinutesForm({ ...adminMinutesForm, title: e.target.value })}
+                className="w-full h-9 px-3 rounded-xl border border-slate-200"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">审核状态</label>
+              <select
+                value={adminMinutesForm.status}
+                onChange={(e) => setAdminMinutesForm({ ...adminMinutesForm, status: e.target.value })}
+                className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white"
+              >
+                <option value="draft">草稿 (draft)</option>
+                <option value="reviewed">已审校 (reviewed)</option>
+                <option value="published">已发布 (published)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">执行摘要</label>
+            <textarea
+              rows={2}
+              value={adminMinutesForm.summary}
+              onChange={(e) => setAdminMinutesForm({ ...adminMinutesForm, summary: e.target.value })}
+              className="w-full p-2.5 rounded-xl border border-slate-200"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">Markdown 正文</label>
+            <textarea
+              rows={7}
+              value={adminMinutesForm.markdown_content}
+              onChange={(e) => setAdminMinutesForm({ ...adminMinutesForm, markdown_content: e.target.value })}
+              className="w-full p-2.5 rounded-xl border border-slate-200 font-mono text-[11px]"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">本次变更说明</label>
+            <input
+              type="text"
+              value={adminMinutesForm.change_note}
+              onChange={(e) => setAdminMinutesForm({ ...adminMinutesForm, change_note: e.target.value })}
+              className="w-full h-9 px-3 rounded-xl border border-slate-200"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setAdminMinutesModal({ open: false, item: null })}
+              className="h-9 px-4 rounded-xl border border-slate-200 text-slate-600"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!adminMinutesForm.title.trim()) {
+                  notify('纪要标题不能为空', 'error');
+                  return;
+                }
+                try {
+                  if (adminMinutesModal.item) {
+                    await api.updateAdminMinutes(adminMinutesModal.item.id, {
+                      title: adminMinutesForm.title.trim(),
+                      summary: adminMinutesForm.summary,
+                      markdown_content: adminMinutesForm.markdown_content,
+                      status: adminMinutesForm.status,
+                    });
+                    notify('纪要修订已保存并生成新版本', 'success');
+                  } else {
+                    if (!adminMinutesForm.meeting_id) {
+                      notify('请选择关联会议', 'error');
+                      return;
+                    }
+                    await api.createAdminMinutes({
+                      meeting_id: Number(adminMinutesForm.meeting_id),
+                      title: adminMinutesForm.title.trim(),
+                      summary: adminMinutesForm.summary,
+                      markdown_content: adminMinutesForm.markdown_content,
+                      status: adminMinutesForm.status,
+                      change_note: adminMinutesForm.change_note,
+                    });
+                    notify('后台新建纪要成功', 'success');
+                  }
+                  setAdminMinutesModal({ open: false, item: null });
+                  await loadAll();
+                } catch (err) {
+                  notify(`保存纪要失败：${(err as Error).message}`, 'error');
+                }
+              }}
+              className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium"
+            >
+              保存纪要
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Prompts & Registered Agent Tools Viewer Modal */}
+      <Modal
+        open={promptsModalOpen}
+        onClose={() => setPromptsModalOpen(false)}
+        size="xl"
+        title="提示词工程模板库 & 注册 Agent 工具 Schema"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPromptsTab('prompts')}
+              className={`px-3 py-1.5 rounded-lg font-medium ${
+                promptsTab === 'prompts' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              大模型提示词模板 ({promptsData.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPromptsTab('tools')}
+              className={`px-3 py-1.5 rounded-lg font-medium ${
+                promptsTab === 'tools' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              Agent Function-Calling 工具 ({toolsData.length})
+            </button>
+          </div>
+
+          {promptsTab === 'prompts' ? (
+            <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
+              {promptsData.map((p) => (
+                <div key={p.name} className="rounded-xl border border-slate-200 p-3.5 space-y-2 bg-white">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">{p.label || p.name}</span>
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">{p.name}</span>
+                  </div>
+                  {p.system_zh && (
+                    <pre className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 text-[11px] text-slate-700 whitespace-pre-wrap font-mono">
+                      {p.system_zh}
+                    </pre>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-2.5 max-h-[60vh] overflow-y-auto pr-1">
+              {toolsData.map((t) => (
+                <div key={t.function.name} className="rounded-xl border border-slate-200 p-3.5 space-y-1.5 bg-white">
+                  <div className="font-mono font-semibold text-indigo-700">{t.function.name}</div>
+                  <div className="text-slate-700">{t.function.description}</div>
+                  {t.function.parameters && (
+                    <pre className="p-2 rounded-lg bg-slate-950 text-slate-200 font-mono text-[10px] overflow-x-auto">
+                      {JSON.stringify(t.function.parameters, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* Agent Run Detail Modal */}
+      <Modal
+        open={Boolean(selectedRun)}
+        onClose={() => setSelectedRun(null)}
+        size="lg"
+        title={selectedRun ? `Agent 运行审计详情 · #${selectedRun.id} (${AGENT_TASK_LABELS[selectedRun.task_type] || selectedRun.task_type})` : 'Agent 运行详情'}
+      >
+        {selectedRun && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 border border-slate-200/80 p-3">
+              <div>
+                <span className="text-slate-400">执行时间：</span>
+                <span className="font-mono text-slate-800">{formatDateTime(selectedRun.created_at)}</span>
+              </div>
+              <div>
+                <span className="text-slate-400">执行状态：</span>
+                <span className="font-semibold text-slate-800">{selectedRun.status}</span>
+              </div>
+              <div className="col-span-2">
+                <span className="text-slate-400">输入摘要：</span>
+                <span className="text-slate-800">{selectedRun.input_summary || '—'}</span>
+              </div>
+              <div className="col-span-2">
+                <span className="text-slate-400">输出摘要：</span>
+                <span className="text-slate-800 whitespace-pre-wrap">{selectedRun.output_summary || '—'}</span>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="font-semibold text-slate-800">工具调用轨迹（Tool Traces）</div>
+              {(() => {
+                let traces: ToolTrace[] = [];
+                try {
+                  const rawTraces = selectedRun.tool_traces ?? selectedRun.tool_traces_json;
+                  if (Array.isArray(rawTraces)) {
+                    traces = rawTraces;
+                  } else if (typeof rawTraces === 'string' && rawTraces.trim()) {
+                    const parsed = JSON.parse(rawTraces);
+                    if (Array.isArray(parsed)) traces = parsed as ToolTrace[];
+                  }
+                } catch {
+                  traces = [];
+                }
+                if (traces.length === 0) {
+                  return <div className="text-slate-400">无详细轨迹记录</div>;
+                }
+                return (
+                  <div className="space-y-2 max-h-[45vh] overflow-y-auto">
+                    {traces.map((tr, i) => (
+                      <div key={i} className="rounded-xl border border-slate-200 p-3 space-y-1 bg-white">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-indigo-700">
+                            #{tr.step ?? i + 1} {tr.tool}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            {tr.status || 'completed'}
+                            {tr.duration_ms !== undefined ? ` · ${tr.duration_ms}ms` : ''}
+                          </span>
+                        </div>
+                        {tr.summary && <div className="text-slate-700">{tr.summary}</div>}
+                        {tr.detail !== undefined && (
+                          <pre className="mt-1 p-2 rounded-lg bg-slate-950 text-slate-200 font-mono text-[11px] overflow-x-auto">
+                            {JSON.stringify(tr.detail, null, 2)}
+                          </pre>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         )}

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -30,6 +30,7 @@ from app.models.entities import (
     EmailDraft,
     GlossaryTerm,
     KnowledgeDocument,
+    KnowledgeEmbeddingCache,
     Meeting,
     MeetingParticipant,
     MeetingRoom,
@@ -109,6 +110,8 @@ def health_check(request: Request, db: Session = Depends(get_db)) -> ExtendedHea
         if has_key
         else "MeetingMind Local NLP Engine"
     )
+    bind = db.get_bind()
+    db_dialect = str(bind.dialect.name).lower() if bind is not None else "sqlite"
     return ExtendedHealthResponse(
         status="ok",
         app_name=settings.app_name,
@@ -117,6 +120,7 @@ def health_check(request: Request, db: Session = Depends(get_db)) -> ExtendedHea
         desktop_mode=settings.desktop_mode,
         data_dir=str(app_config.DATA_DIR),
         db_size_bytes=_get_active_db_size_bytes(db),
+        db_dialect=db_dialect,
         port=settings.backend_port,
         frontend_port=settings.frontend_port,
         environment=settings.environment,
@@ -337,6 +341,7 @@ def reset_demo_database(db: Session = Depends(get_db)) -> DemoResetResponse:
             MeetingParticipant,
             MinutesDocument,
             KnowledgeDocument,
+            KnowledgeEmbeddingCache,
             GlossaryTerm,
         ):
             db.query(model).delete(synchronize_session=False)
@@ -461,11 +466,13 @@ def get_admin_dashboard(db: Session = Depends(get_db)) -> DashboardStatsRead:
 # ---------------------------------------------------------------------------
 @router.get("/api/admin/agent-runs", response_model=list[AgentRunLogRead])
 def list_admin_agent_runs(
+    response: Response,
     task_type: Optional[str] = Query(default=None),
     run_status: Optional[str] = Query(default=None, alias="status"),
     meeting_id: Optional[int] = Query(default=None),
     q: Optional[str] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[AgentRunLogRead]:
     query = db.query(AgentRunLog).options(joinedload(AgentRunLog.meeting))
@@ -484,8 +491,11 @@ def list_admin_agent_runs(
                 AgentRunLog.output_summary.ilike(like),
             )
         )
+    total = query.count()
+    response.headers["X-Total-Count"] = str(total)
     rows = (
         query.order_by(AgentRunLog.created_at.desc(), AgentRunLog.id.desc())
+        .offset(offset)
         .limit(limit)
         .all()
     )
@@ -514,4 +524,24 @@ def save_system_settings(
     if payload.extra:
         updates.update(payload.extra)
     runtime = update_runtime_settings(db, updates)
+    try:
+        changed_keys = sorted(k for k, v in updates.items() if v is not None)
+        if changed_keys:
+            db.add(
+                AgentRunLog(
+                    meeting_id=None,
+                    task_type="admin_audit",
+                    status="completed",
+                    input_summary="更新系统模型与引擎配置",
+                    output_summary=f"变更配置项：{', '.join(changed_keys)}",
+                    tool_traces_json=json.dumps(
+                        [{"step": 1, "tool": "admin_settings", "status": "completed", "summary": f"更新 {len(changed_keys)} 项配置"}],
+                        ensure_ascii=False,
+                    ),
+                    created_at=utc_now(),
+                )
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
     return _build_settings_response(runtime)

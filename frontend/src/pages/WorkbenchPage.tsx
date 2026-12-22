@@ -7,6 +7,7 @@ import {
   Mic,
   Languages,
   FileText,
+  History,
   CheckSquare,
   MapPin,
   Clock,
@@ -46,6 +47,7 @@ import { AudioRecorderUploader, type AudioSeekRequest } from '../components/Audi
 import { TranscriptPanel } from '../components/TranscriptPanel';
 import { BilingualView } from '../components/BilingualView';
 import { MinutesEditor } from '../components/MinutesEditor';
+import { VersionHistoryPanel } from '../components/VersionHistoryPanel';
 import { ActionItemsPanel } from '../components/ActionItemsPanel';
 import { EmailDraftModal } from '../components/EmailDraftModal';
 import { VoiceQADrawer } from '../components/VoiceQADrawer';
@@ -54,7 +56,7 @@ import { Modal } from '../components/Modal';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 
-export type WorkbenchTab = 'transcript' | 'bilingual' | 'minutes' | 'actions';
+export type WorkbenchTab = 'transcript' | 'bilingual' | 'minutes' | 'versions' | 'actions';
 export const AUDIO_BUSY_MESSAGE = '请先结束录音，等待音频处理完成后再切换。';
 
 interface WorkbenchPageProps {
@@ -129,6 +131,15 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [qaDrawerOpen, setQaDrawerOpen] = useState(false);
   const [liveCaptionOpen, setLiveCaptionOpen] = useState(false);
+  const [autoAgentOpen, setAutoAgentOpen] = useState(false);
+  const [autoAgentPrompt, setAutoAgentPrompt] = useState('整理转写口语、修正专业术语、生成会议纪要并起草跟进邮件草稿');
+  const [autoAgentRunning, setAutoAgentRunning] = useState(false);
+  const [autoAgentResult, setAutoAgentResult] = useState<{
+    mode: string;
+    executed_tools: string[];
+    answer: string;
+    tool_traces: ToolTrace[];
+  } | null>(null);
 
   // In-workbench meeting metadata & participant management modal
   const [editMetaOpen, setEditMetaOpen] = useState(false);
@@ -596,6 +607,12 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
       badge: minutes ? `v${minutes.current_version}` : undefined,
     },
     {
+      id: 'versions',
+      label: '历史版本',
+      icon: History,
+      badge: versions.length > 0 ? versions.length : undefined,
+    },
+    {
       id: 'actions',
       label: '待办确认',
       icon: CheckSquare,
@@ -704,6 +721,16 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
             >
               <Mail className="w-3.5 h-3.5 text-slate-500" />
               邮件草稿
+            </button>
+
+            <button
+              onClick={() => setAutoAgentOpen(true)}
+              disabled={minutesWriteBlocked}
+              className="h-9 px-3 rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              title="下达自然语言复合指令，自主编排 9 个会议工具"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              自主调度 Agent
             </button>
 
             <button
@@ -866,6 +893,17 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           />
         )}
 
+        {activeTab === 'versions' && (
+          <VersionHistoryPanel
+            meetingId={meeting.id}
+            minutes={minutes}
+            versions={versions}
+            writingDisabled={minutesWriteBlocked}
+            onRefresh={refreshAfterWrite}
+            onWriteError={handleMinutesWriteError}
+          />
+        )}
+
         {activeTab === 'actions' && (
           <ActionItemsPanel
             meetingId={meeting.id}
@@ -877,6 +915,111 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           />
         )}
       </div>
+
+      {/* Autonomous Multi-Tool Agent Modal */}
+      <Modal
+        open={autoAgentOpen}
+        onClose={() => setAutoAgentOpen(false)}
+        size="lg"
+        title="多工具自主编排 Agent（9 大工具自主调度）"
+      >
+        <div className="space-y-4 text-xs">
+          <p className="text-slate-600 leading-relaxed">
+            输入自然语言复合指令，Agent 将自动规划并调用转写整理、术语纠偏、RAG 知识检索、纪要生成、待办抽取、双语翻译、只读 SQL 分析与邮件草稿工具。
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              '整理转写口语、修正专业术语、生成会议纪要并起草跟进邮件草稿',
+              '检索知识库参考资料、提取本场行动待办并翻译为英文',
+              '用 SQL 统计本场与全库待办分布，并起草中英双语跟进邮件',
+            ].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setAutoAgentPrompt(preset)}
+                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 text-[11px] transition-colors"
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+          <div className="space-y-2">
+            <textarea
+              rows={3}
+              value={autoAgentPrompt}
+              onChange={(e) => setAutoAgentPrompt(e.target.value)}
+              placeholder="例如：先修正转写术语，再生成纪要并起草一封英文邮件..."
+              className="w-full p-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 text-xs"
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={autoAgentRunning || !autoAgentPrompt.trim()}
+                onClick={() => {
+                  void (async () => {
+                    setAutoAgentRunning(true);
+                    setAutoAgentResult(null);
+                    try {
+                      const res = await api.runAutonomousAgent(meeting.id, autoAgentPrompt.trim(), 6);
+                      setAutoAgentResult({
+                        mode: res.mode,
+                        executed_tools: res.executed_tools,
+                        answer: res.answer,
+                        tool_traces: res.tool_traces || [],
+                      });
+                      notify(`自主 Agent 已完成 ${res.executed_tools.length} 个工具调用`, 'success');
+                      await Promise.all([
+                        loadMeetingDetail(),
+                        loadTranscripts(),
+                        loadMinutesAndVersions(),
+                        loadActions(),
+                      ]);
+                    } catch (err) {
+                      notify(`自主调度失败：${(err as Error).message}`, 'error');
+                    } finally {
+                      setAutoAgentRunning(false);
+                    }
+                  })();
+                }}
+                className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {autoAgentRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                {autoAgentRunning ? '自主编排执行中...' : '开始自主执行'}
+              </button>
+            </div>
+          </div>
+
+          {autoAgentResult && (
+            <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-indigo-900">执行结果</span>
+                <span className="px-2 py-0.5 rounded-full bg-white border border-indigo-200 text-[10px] font-mono text-indigo-700">
+                  {autoAgentResult.mode === 'llm_function_calling' ? 'LLM Function-Calling' : '离线意图规划器'} · {autoAgentResult.executed_tools.length} 步
+                </span>
+              </div>
+              {autoAgentResult.tool_traces.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {autoAgentResult.tool_traces.map((tr, i) => (
+                    <span
+                      key={i}
+                      className={`px-2 py-0.5 rounded-md font-mono text-[10px] border ${
+                        tr.status === 'error'
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : 'bg-white text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      #{tr.step ?? i + 1} {tr.tool} ({tr.duration_ms ?? 0}ms)
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div className="text-slate-800 whitespace-pre-wrap leading-relaxed bg-white rounded-lg p-3 border border-slate-200/80">
+                {autoAgentResult.answer}
+              </div>
+            </div>
+          )}
+        </div>
+      </Modal>
 
       {/* Email Draft Modal */}
       <EmailDraftModal

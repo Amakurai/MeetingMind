@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QIcon, QKeySequence, QShortcut
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QVBoxLayout, QWidget
 from qfluentwidgets import (
     FluentIcon as FIF,
     FluentWindow,
@@ -22,10 +22,84 @@ from qt_frontend.dialogs.command_palette import CommandPaletteDialog
 from qt_frontend.dialogs.help_guide import HelpGuideDialog
 from qt_frontend.theme import apply_stacked_surface, apply_surface_qss, init_fluent_theme
 from qt_frontend.ui_utils import confirm_dialog, toast_info, toast_warning
-from qt_frontend.views.admin_view import AdminInterface
-from qt_frontend.views.knowledge_view import KnowledgeInterface
 from qt_frontend.views.meetings_view import MeetingsInterface
-from qt_frontend.views.workbench_view import WorkbenchInterface
+
+
+class _LazyView(QWidget):
+    """Page-sized proxy that constructs a heavyweight view only on first use.
+
+    The proxy is the permanent page registered with FluentWindow. Once built, public
+    attributes and method calls are forwarded to the real view. Internal state uses
+    the ``_lazy_`` prefix so PyQt's own properties are never redirected.
+    """
+
+    def __init__(self, object_name: str, factory, on_built) -> None:
+        super().__init__()
+        self.setObjectName(object_name)
+        object.__setattr__(self, "_lazy_factory", factory)
+        object.__setattr__(self, "_lazy_on_built", on_built)
+        object.__setattr__(self, "_lazy_view", None)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        object.__setattr__(self, "_lazy_layout", layout)
+
+    @property
+    def is_built(self) -> bool:
+        return object.__getattribute__(self, "_lazy_view") is not None
+
+    def built_view(self):
+        """Return the real view without triggering construction."""
+        return object.__getattribute__(self, "_lazy_view")
+
+    def ensure_built(self):
+        view = object.__getattribute__(self, "_lazy_view")
+        if view is not None:
+            return view
+        factory = object.__getattribute__(self, "_lazy_factory")
+        on_built = object.__getattribute__(self, "_lazy_on_built")
+        layout = object.__getattribute__(self, "_lazy_layout")
+        view = factory(self)
+        layout.addWidget(view)
+        object.__setattr__(self, "_lazy_view", view)
+        on_built(self, view)
+        return view
+
+    def __getattr__(self, name: str):
+        try:
+            view = object.__getattribute__(self, "_lazy_view")
+        except AttributeError as exc:
+            raise AttributeError(name) from exc
+        if view is None:
+            if name.startswith("_lazy_"):
+                raise AttributeError(name)
+            view = self.ensure_built()
+        return getattr(view, name)
+
+    def __setattr__(self, name: str, value) -> None:
+        view = self.__dict__.get("_lazy_view")
+        if name.startswith("_lazy_") or view is None:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(view, name, value)
+
+
+def _build_workbench(client: BackendClient, parent: QWidget):
+    from qt_frontend.views.workbench_view import WorkbenchInterface
+
+    return WorkbenchInterface(client, parent)
+
+
+def _build_knowledge(client: BackendClient, parent: QWidget):
+    from qt_frontend.views.knowledge_view import KnowledgeInterface
+
+    return KnowledgeInterface(client, parent)
+
+
+def _build_admin(client: BackendClient, parent: QWidget):
+    from qt_frontend.views.admin_view import AdminInterface
+
+    return AdminInterface(client, parent)
 
 
 def _resolve_app_icon() -> QIcon:
@@ -80,11 +154,25 @@ class MeetingMindMainWindow(FluentWindow):
         if hasattr(self.navigationInterface, "panel") and hasattr(self.navigationInterface.panel, "returnButton"):
             self.navigationInterface.panel.returnButton.hide()
 
-        # Create the 4 native Fluent sub-interfaces (each has a unique objectName)
+        # The lobby is needed immediately. The three heavyweight workspaces are
+        # created on first navigation, avoiding their widget builds and stylesheet
+        # polishing during cold startup.
         self.meetings_view = MeetingsInterface(self.client, self)
-        self.workbench_view = WorkbenchInterface(self.client, self)
-        self.knowledge_view = KnowledgeInterface(self.client, self)
-        self.admin_view = AdminInterface(self.client, self)
+        self.workbench_view = _LazyView(
+            "workbenchInterface",
+            lambda parent: _build_workbench(self.client, parent),
+            self._on_lazy_view_built,
+        )
+        self.knowledge_view = _LazyView(
+            "knowledgeInterface",
+            lambda parent: _build_knowledge(self.client, parent),
+            self._on_lazy_view_built,
+        )
+        self.admin_view = _LazyView(
+            "adminInterface",
+            lambda parent: _build_admin(self.client, parent),
+            self._on_lazy_view_built,
+        )
 
         # Register navigation items
         self.addSubInterface(self.meetings_view, FIF.HOME, "会议大厅")
@@ -119,22 +207,8 @@ class MeetingMindMainWindow(FluentWindow):
             position=NavigationItemPosition.BOTTOM,
         )
 
-        # Wire cross-view signals
-        self.meetings_view.meeting_selected.connect(self.open_meeting)
-        self.meetings_view.sample_requested.connect(self._open_sample)
-        self.workbench_view.new_requested.connect(self._shortcut_new_meeting)
-        self.workbench_view.sample_started.connect(lambda: self.switchTo(self.workbench_view))
-        self.workbench_view.back_requested.connect(self._go_to_meetings)
-        self.knowledge_view.open_meeting_requested.connect(self.open_meeting)
-        self.admin_view.open_meeting_requested.connect(self.open_meeting)
-        self.admin_view.demo_reset_completed.connect(self._on_demo_reset)
-        self.meetings_view.meeting_deleted.connect(self._on_meeting_deleted)
-        self.admin_view.meeting_deleted.connect(self._on_meeting_deleted)
-
-        # Destructive lobby/admin actions must respect the active workbench.
-        self.meetings_view.delete_guard = self._guard_meeting_delete
-        self.admin_view.delete_guard = self._guard_meeting_delete
-        self.admin_view.reset_guard = self._guard_workspace_reset
+        # Wire cross-view signals. Lazy pages wire their real widgets in _on_lazy_view_built.
+        self._wire_view(self.meetings_view, self.meetings_view)
 
         # Refresh view data when user switches tabs
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
@@ -155,6 +229,41 @@ class MeetingMindMainWindow(FluentWindow):
         if auto_load:
             self.meetings_view.refresh_data()
 
+    def _wire_view(self, page, view) -> None:
+        """Connect a real view (eager lobby or newly built lazy page) once."""
+        if page is self.meetings_view:
+            view.meeting_selected.connect(self.open_meeting)
+            view.sample_requested.connect(self._open_sample)
+            view.meeting_deleted.connect(self._on_meeting_deleted)
+            view.open_settings_requested.connect(self.open_ai_settings)
+            view.delete_guard = self._guard_meeting_delete
+        elif page is self.workbench_view:
+            view.new_requested.connect(self._shortcut_new_meeting)
+            view.sample_started.connect(lambda: self.switchTo(self.workbench_view))
+            view.back_requested.connect(self._go_to_meetings)
+        elif page is self.knowledge_view:
+            view.open_meeting_requested.connect(self.open_meeting)
+        elif page is self.admin_view:
+            view.open_meeting_requested.connect(self.open_meeting)
+            view.demo_reset_completed.connect(self._on_demo_reset)
+            view.meeting_deleted.connect(self._on_meeting_deleted)
+            view.settings_updated.connect(self._on_settings_updated)
+            view.delete_guard = self._guard_meeting_delete
+            view.reset_guard = self._guard_workspace_reset
+
+    def open_ai_settings(self) -> None:
+        self.switchTo(self.admin_view)
+        admin = self.admin_view.ensure_built() if isinstance(self.admin_view, _LazyView) else self.admin_view
+        if hasattr(admin, "open_settings_tab"):
+            admin.open_settings_tab()
+
+    def _on_lazy_view_built(self, page, view) -> None:
+        """Style and connect a lazy page as soon as it is actually needed."""
+        apply_surface_qss(view)
+        self._wire_view(page, view)
+        if hasattr(view, "reapply_theme"):
+            view.reapply_theme()
+
     def _apply_all_surfaces(self) -> None:
         """Apply opaque surfaces ONLY to StackedWidget and sub-interfaces, preserving FluentWindow chrome."""
         try:
@@ -163,22 +272,22 @@ class MeetingMindMainWindow(FluentWindow):
             pass
         self._updateBackgroundColor()
         apply_stacked_surface(self.stackedWidget)
-        for view in (self.meetings_view, self.workbench_view, self.knowledge_view, self.admin_view):
+        for page in (self.meetings_view, self.workbench_view, self.knowledge_view, self.admin_view):
+            view = page.built_view() if isinstance(page, _LazyView) else page
+            if view is None:
+                continue
             apply_surface_qss(view)
-        # Re-render dynamic tags, cached icons, Markdown viewers, and QPainter charts in the active theme
-        if hasattr(self.meetings_view, "reapply_theme"):
-            self.meetings_view.reapply_theme()
-        if hasattr(self.workbench_view, "reapply_theme"):
-            self.workbench_view.reapply_theme()
-        if hasattr(self.knowledge_view, "reapply_theme"):
-            self.knowledge_view.reapply_theme()
-        if hasattr(self.admin_view, "reapply_theme"):
-            self.admin_view.reapply_theme()
-        elif hasattr(self.admin_view, "repaint_charts"):
-            self.admin_view.repaint_charts()
+            # Re-render dynamic tags, cached icons, Markdown viewers, and QPainter charts.
+            # Unbuilt lazy pages pick up the current theme inside _on_lazy_view_built.
+            if hasattr(view, "reapply_theme"):
+                view.reapply_theme()
+            elif hasattr(view, "repaint_charts"):
+                view.repaint_charts()
 
     def _on_page_changed(self, _idx: int) -> None:
         cur = self.stackedWidget.currentWidget()
+        if isinstance(cur, _LazyView):
+            cur.ensure_built()
         if cur is self.meetings_view:
             self.meetings_view.refresh_if_stale()
         elif cur is self.knowledge_view:
@@ -189,21 +298,35 @@ class MeetingMindMainWindow(FluentWindow):
     def _go_to_meetings(self) -> None:
         self.switchTo(self.meetings_view)
 
+    def _on_settings_updated(self, settings: dict[str, Any]) -> None:
+        if hasattr(self.meetings_view, "apply_settings"):
+            self.meetings_view.apply_settings(settings)
+        wb = self.workbench_view.built_view() if isinstance(self.workbench_view, _LazyView) else self.workbench_view
+        if wb is not None and hasattr(wb, "apply_settings"):
+            wb.apply_settings(settings)
+
     def _on_demo_reset(self) -> None:
         self.meetings_view.refresh_data()
-        self.knowledge_view.refresh_data()
-        if self.workbench_view._meeting_id is not None:
-            self.workbench_view.reset_to_empty()
+        kb = self.knowledge_view.built_view() if isinstance(self.knowledge_view, _LazyView) else self.knowledge_view
+        if kb is not None:
+            kb.refresh_data()
+        wb = self.workbench_view.built_view() if isinstance(self.workbench_view, _LazyView) else self.workbench_view
+        if wb is not None and wb._meeting_id is not None:
+            wb.reset_to_empty()
 
     def _guard_meeting_delete(self, meeting_id: int) -> bool:
-        wb = self.workbench_view
+        wb = self.workbench_view.built_view() if isinstance(self.workbench_view, _LazyView) else self.workbench_view
+        if wb is None:
+            return True
         if wb._meeting_id != int(meeting_id):
             return True
         # Prompts for unsaved edits and refuses while recording or processing.
         return wb.can_change_meeting()
 
     def _guard_workspace_reset(self) -> bool:
-        wb = self.workbench_view
+        wb = self.workbench_view.built_view() if isinstance(self.workbench_view, _LazyView) else self.workbench_view
+        if wb is None:
+            return True
         if wb.busy or wb._recording():
             toast_warning(
                 self,
@@ -216,7 +339,9 @@ class MeetingMindMainWindow(FluentWindow):
         return True
 
     def _on_meeting_deleted(self, meeting_id: int) -> None:
-        wb = self.workbench_view
+        wb = self.workbench_view.built_view() if isinstance(self.workbench_view, _LazyView) else self.workbench_view
+        if wb is None:
+            return
         if wb._meeting_id == int(meeting_id) and not wb.busy and not wb._recording():
             wb.reset_to_empty()
 
@@ -315,23 +440,26 @@ class MeetingMindMainWindow(FluentWindow):
                 self.admin_view.stack.setCurrentIndex(5)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        if self.workbench_view.busy:
-            toast_warning(self, "正在处理会议，请完成后再关闭")
-            event.ignore()
-            return
-        if self.workbench_view.has_unsaved_or_recording:
-            if not confirm_dialog(
-                self,
-                "退出 MeetingMind",
-                "当前有未保存的内容或正在进行的录音。退出会放弃未保存的内容，确定继续吗？",
-                yes_text="仍要退出",
-            ):
+        wb = self.workbench_view.built_view() if isinstance(self.workbench_view, _LazyView) else self.workbench_view
+        if wb is not None:
+            if wb.busy:
+                toast_warning(self, "正在处理会议，请完成后再关闭")
                 event.ignore()
                 return
+            if wb.has_unsaved_or_recording:
+                if not confirm_dialog(
+                    self,
+                    "退出 MeetingMind",
+                    "当前有未保存的内容或正在进行的录音。退出会放弃未保存的内容，确定继续吗？",
+                    yes_text="仍要退出",
+                ):
+                    event.ignore()
+                    return
         self.meetings_view.shutdown()
-        self.workbench_view.shutdown()
-        self.knowledge_view.shutdown()
-        self.admin_view.shutdown()
+        for page in (self.workbench_view, self.knowledge_view, self.admin_view):
+            view = page.built_view() if isinstance(page, _LazyView) else page
+            if view is not None:
+                view.shutdown()
         self.client.close()
         super().closeEvent(event)
 

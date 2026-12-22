@@ -42,7 +42,6 @@ from app.services.llm_service import (
 )
 from app.services.minutes_content import apply_text_revision, summary_span
 from app.services.rag_service import (
-    find_glossary_matches as rag_find_glossary_matches,
     get_meeting_rag_context as rag_get_meeting_context,
     invalidate_rag_cache,
 )
@@ -348,25 +347,33 @@ def _organize_transcript_core(
 
     if llm_cfg.is_configured and pre_cleaned:
         meeting_lang = (meeting.language or "zh").strip()
-
-        def _polish_one(item: tuple[TranscriptSegment, str, str]) -> str:
-            seg_obj, _base_txt, rule_cleaned = item
-            if len(rule_cleaned) < 4:
-                return rule_cleaned
-            llm_cleaned = llm_service.organize_utterance(
-                db=None,
-                speaker_name=seg_obj.speaker_name,
-                raw_text=rule_cleaned,
-                language=seg_obj.language or meeting_lang,
+        if len(pre_cleaned) > 1:
+            batch_items = [
+                (idx, seg_obj.speaker_name, rule_cleaned)
+                for idx, (seg_obj, _base_txt, rule_cleaned) in enumerate(pre_cleaned)
+            ]
+            batch_map = llm_service.organize_utterances_batch(
+                batch_items,
+                language=meeting_lang,
                 llm_config=llm_cfg,
             )
-            return llm_cleaned or rule_cleaned
-
-        if len(pre_cleaned) > 1:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                polished_texts = list(pool.map(_polish_one, pre_cleaned))
+            polished_texts = [
+                batch_map.get(idx) or rule_cleaned
+                for idx, (_seg_obj, _base_txt, rule_cleaned) in enumerate(pre_cleaned)
+            ]
         else:
-            polished_texts = [_polish_one(pre_cleaned[0])]
+            seg_obj, _base_txt, rule_cleaned = pre_cleaned[0]
+            if len(rule_cleaned) < 4:
+                polished_texts = [rule_cleaned]
+            else:
+                llm_cleaned = llm_service.organize_utterance(
+                    db=None,
+                    speaker_name=seg_obj.speaker_name,
+                    raw_text=rule_cleaned,
+                    language=seg_obj.language or meeting_lang,
+                    llm_config=llm_cfg,
+                )
+                polished_texts = [llm_cleaned or rule_cleaned]
     else:
         polished_texts = [cleaned for _, _, cleaned in pre_cleaned]
 
@@ -426,6 +433,8 @@ def meeting_sql_agent(
     db: Session, question: str, meeting_id: int | None = None
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    llm_cfg = get_llm_config(db)
+    repaired = False
     try:
         _check_dangerous_question(question)
         raw_sql, explanation = llm_service.generate_sql_from_question(
@@ -446,7 +455,27 @@ def meeting_sql_agent(
         )
         raise
 
-    columns, rows_dicts = _execute_readonly_sql(db, safe_sql, max_rows=100)
+    try:
+        columns, rows_dicts = _execute_readonly_sql(db, safe_sql, max_rows=100)
+    except Exception as exec_exc:
+        if llm_cfg.is_configured:
+            fixed = llm_service.repair_sql_from_error(
+                db=db,
+                question=question,
+                failed_sql=safe_sql,
+                error_msg=str(exec_exc),
+                meeting_id=meeting_id,
+                llm_config=llm_cfg,
+            )
+            if fixed:
+                safe_sql = validate_readonly_sql(fixed[0])
+                explanation = fixed[1]
+                columns, rows_dicts = _execute_readonly_sql(db, safe_sql, max_rows=100)
+                repaired = True
+            else:
+                raise
+        else:
+            raise
 
     row_count = len(rows_dicts)
     if row_count == 0:
@@ -528,7 +557,9 @@ def _correct_terminology_core(
     else:
         terms = terms_query.all()
 
-    # Build (alias, source_term, target_term) replacement pairs sorted longest alias first
+    # Build (pattern_text, source_term, target_term) rules once per request. Canonical
+    # source terms are included as case-normalization rules, so each segment no longer
+    # re-queries the glossary and rebuilds regex candidates.
     replacements_table: list[tuple[str, str, str]] = []
     for t in terms:
         src = (t.source_term or "").strip()
@@ -540,8 +571,13 @@ def _correct_terminology_core(
             if alias.lower() == src.lower():
                 continue
             replacements_table.append((alias, src, tgt))
+        replacements_table.append((src, src, tgt))
 
     replacements_table.sort(key=lambda x: len(x[0]), reverse=True)
+    replacement_rules = [
+        (_compile_alias_pattern(alias), alias, source_term, target_term)
+        for alias, source_term, target_term in replacements_table
+    ]
 
     diffs: list[dict[str, Any]] = []
     updated_segments = 0
@@ -552,31 +588,9 @@ def _correct_terminology_core(
             continue
         original = working
 
-        # Primary: use rag_service.find_glossary_matches for smart boundary & case normalization
-        candidate_pairs = list(replacements_table)
-        try:
-            rag_matches = rag_find_glossary_matches(
-                db, working, organization_id=meeting.organization_id
-            )
-            existing_aliases = {a.lower() for a, _, _ in candidate_pairs}
-            for m in rag_matches or []:
-                if not m.get("needs_correction", True):
-                    continue
-                al = str(m.get("matched_text") or m.get("matched_alias") or "").strip()
-                st = str(m.get("suggested_replacement") or m.get("source_term") or "").strip()
-                tt = str(m.get("target_term") or "").strip()
-                if al and st and al != st and al.lower() not in existing_aliases:
-                    candidate_pairs.append((al, st, tt))
-                    existing_aliases.add(al.lower())
-        except Exception as exc:
-            logger.debug("find_glossary_matches error ignored: %s", exc)
-
-        candidate_pairs.sort(key=lambda x: len(x[0]), reverse=True)
         seg_changed = False
 
-        for alias, source_term, target_term in candidate_pairs:
-            pattern = _compile_alias_pattern(alias)
-
+        for pattern, alias, source_term, target_term in replacement_rules:
             if pattern.search(working):
                 new_text = pattern.sub(source_term, working)
                 if new_text != working:
@@ -623,21 +637,25 @@ def _correct_terminology_core(
             if (seg.cleaned_text or seg.text or "").strip()
         ]
 
-        def _llm_term_check(item: tuple[TranscriptSegment, str]) -> Optional[dict[str, Any]]:
-            seg_obj, txt = item
-            return llm_service.correct_terminology_with_llm(
-                db=None,
-                text=txt,
+        if len(work_segs) > 1:
+            batch_map = llm_service.correct_terminology_batch(
+                [(idx, txt) for idx, (_seg, txt) in enumerate(work_segs)],
                 glossary_terms=glossary_dicts,
-                language=seg_obj.language or meeting_lang,
+                language=meeting_lang,
                 llm_config=llm_cfg,
             )
-
-        if len(work_segs) > 1:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                llm_results = list(pool.map(_llm_term_check, work_segs))
+            llm_results = [batch_map.get(idx) for idx in range(len(work_segs))]
         elif work_segs:
-            llm_results = [_llm_term_check(work_segs[0])]
+            seg_obj, txt = work_segs[0]
+            llm_results = [
+                llm_service.correct_terminology_with_llm(
+                    db=None,
+                    text=txt,
+                    glossary_terms=glossary_dicts,
+                    language=seg_obj.language or meeting_lang,
+                    llm_config=llm_cfg,
+                )
+            ]
         else:
             llm_results = []
 
@@ -738,6 +756,7 @@ def retrieve_knowledge(
     query_text: str | None = None,
     top_k: int = 10,
     log_run: bool = False,
+    exclude_self_minutes: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     meeting = _require_meeting(db, meeting_id)
@@ -748,7 +767,9 @@ def retrieve_knowledge(
         query_text = f"{meeting.title} {' '.join(seg_texts)}"[:500]
 
     try:
-        raw_ctx = rag_get_meeting_context(db, meeting_id, query_text, top_k=top_k) or {}
+        raw_ctx = rag_get_meeting_context(
+            db, meeting_id, query_text, top_k=top_k, exclude_self_minutes=exclude_self_minutes
+        ) or {}
     except Exception as exc:
         logger.warning("rag_service.get_meeting_rag_context failed (%s); degrading to empty context.", exc)
         raw_ctx = {"query": query_text, "context_text": "", "citations": [], "hits": [], "total": 0}
@@ -919,6 +940,54 @@ def extract_action_items(db: Session, meeting_id: int) -> dict[str, Any]:
     }
 
 
+def _verify_minutes_grounding(
+    segments: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+    risks: list[dict[str, Any]],
+    action_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Cross-check extracted timestamps and claims against actual transcript bounds to prevent hallucinations."""
+    max_ts = max((float(s.get("end_time") or s.get("start_time") or 0.0) for s in segments), default=0.0)
+    adjusted_timestamps = 0
+    for item in action_items:
+        ts = item.get("source_timestamp")
+        if ts is not None:
+            try:
+                val = float(ts)
+                if val < 0 or (max_ts > 0 and val > max_ts + 15.0):
+                    item["source_timestamp"] = None
+                    adjusted_timestamps += 1
+            except (TypeError, ValueError):
+                item["source_timestamp"] = None
+                adjusted_timestamps += 1
+
+    corpus_lower = " ".join((s.get("cleaned_text") or s.get("text") or "") for s in segments).lower()
+    grounded_decisions = sum(
+        1
+        for d in decisions
+        if any(
+            tok in corpus_lower
+            for tok in re.findall(r"[\u4e00-\u9fff]{2,4}|[a-z0-9]{3,}", str(d.get("decision") or "").lower())[:6]
+        )
+    )
+    grounded_risks = sum(
+        1
+        for r in risks
+        if any(
+            tok in corpus_lower
+            for tok in re.findall(r"[\u4e00-\u9fff]{2,4}|[a-z0-9]{3,}", str(r.get("risk") or "").lower())[:6]
+        )
+    )
+    return {
+        "decisions_total": len(decisions),
+        "decisions_grounded": grounded_decisions,
+        "risks_total": len(risks),
+        "risks_grounded": grounded_risks,
+        "actions_total": len(action_items),
+        "adjusted_invalid_timestamps": adjusted_timestamps,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Tool 5: Full Minutes Generation Agent Pipeline
 # ---------------------------------------------------------------------------
@@ -1021,8 +1090,18 @@ def _generate_minutes(
     _emit_step(2, _make_trace(3, "retrieve_knowledge", "正在检索五大知识源构建 RAG 上下文...", 1, status="running"))
     t3 = time.perf_counter()
     seg_dicts = [_segment_to_dict(s) for s in segments]
-    rag_query = f"{meeting.title} " + " ".join((s["cleaned_text"] or s["text"])[:80] for s in seg_dicts[:6])
-    rag_res = retrieve_knowledge(db, meeting_id, query_text=rag_query, top_k=8, log_run=False)
+    # Sample evenly across the whole meeting (beginning, middle, end) so late-meeting topics trigger RAG too
+    if len(seg_dicts) <= 12:
+        sampled_segs = seg_dicts
+    else:
+        step = max(1, len(seg_dicts) // 12)
+        sampled_segs = seg_dicts[::step][:12]
+        if seg_dicts[-1] not in sampled_segs:
+            sampled_segs.append(seg_dicts[-1])
+    rag_query = f"{meeting.title} " + " ".join((s["cleaned_text"] or s["text"])[:80] for s in sampled_segs)
+    rag_res = retrieve_knowledge(
+        db, meeting_id, query_text=rag_query, top_k=8, log_run=False, exclude_self_minutes=True
+    )
     tr3 = _make_trace(
         3,
         "retrieve_knowledge",
@@ -1060,6 +1139,11 @@ def _generate_minutes(
     tpl_instructions = "；".join(
         x for x in [template.prompt_instructions if template else "", custom_instructions or ""] if x
     )
+    enriched_rag_context = (
+        f"【模板与定制写作要求】{tpl_instructions}\n\n{rag_res['context_text']}".strip()
+        if tpl_instructions
+        else rag_res["context_text"]
+    )
 
     llm_cfg = get_llm_config(db)
     if llm_cfg.is_configured:
@@ -1072,7 +1156,7 @@ def _generate_minutes(
                 meeting.scene_type,
                 seg_dicts,
                 template_sections,
-                rag_res["context_text"],
+                enriched_rag_context,
                 lang,
                 llm_cfg,
             )
@@ -1081,7 +1165,7 @@ def _generate_minutes(
                 None,
                 meeting.title,
                 seg_dicts,
-                rag_res["context_text"],
+                enriched_rag_context,
                 lang,
                 llm_cfg,
             )
@@ -1090,7 +1174,7 @@ def _generate_minutes(
                 None,
                 meeting.title,
                 seg_dicts,
-                rag_res["context_text"],
+                enriched_rag_context,
                 lang,
                 llm_cfg,
             )
@@ -1159,6 +1243,7 @@ def _generate_minutes(
         _emit_step(4, _make_trace(5, "extract_action_items", "正在抽取行动待办事项与责任人...", 1, status="running"))
     t5 = time.perf_counter()
     proposed = _propose_action_items(db, meeting, lang) if extract_actions else []
+    grounding = _verify_minutes_grounding(seg_dicts, decisions, risks, proposed)
     _begin_meeting_write(db, meeting, expected_version)
     if template_id is not None and template and template.id == template_id:
         meeting.template_id = template.id
@@ -1259,12 +1344,16 @@ def _generate_minutes(
     )
     db.add(version_snapshot)
 
+    grounding_note = (
+        f"，事实核验 {grounding['decisions_grounded']}/{grounding['decisions_total']}"
+        + (f"（修正越界时间戳 {grounding['adjusted_invalid_timestamps']} 处）" if grounding["adjusted_invalid_timestamps"] else "")
+    )
     tr4 = _make_trace(
         4,
         "generate_minutes",
-        f"生成摘要、{len(sections)} 章节、{len(decisions)} 决议与 {len(risks)} 风险，写入版本 v{next_version}",
+        f"生成摘要、{len(sections)} 章节、{len(decisions)} 决议与 {len(risks)} 风险，写入版本 v{next_version}{grounding_note}",
         int((time.perf_counter() - t4) * 1000),
-        detail={"version": next_version, "llm_configured": llm_cfg.is_configured},
+        detail={"version": next_version, "llm_configured": llm_cfg.is_configured, "grounding": grounding},
     )
     traces.append(tr4)
     if act_trace:
@@ -1598,6 +1687,7 @@ async def stream_voice_qa(
     qa_tools = [t for t in AGENT_TOOL_SCHEMAS if t["function"]["name"] in qa_tool_names]
 
     used_llm_tool_calling = False
+    direct_planner_answer = ""
     if snapshot["llm_config"].is_configured and qa_tools:
         t_plan = time.perf_counter()
         plan_messages: list[dict[str, Any]] = [
@@ -1620,6 +1710,10 @@ async def stream_voice_qa(
         plan_messages.append({"role": "user", "content": question})
 
         executed_keys: set[tuple[str, str]] = set()
+        seen_transcript_keys: set[tuple[Any, str]] = set()
+        seen_rag_keys: set[tuple[str, str]] = set()
+        rag_context_parts: list[str] = []
+        sql_context_parts: list[str] = []
         for round_idx in range(2):
             plan = await anyio.to_thread.run_sync(
                 lambda msgs=list(plan_messages): llm_service.chat_with_tools(
@@ -1652,6 +1746,7 @@ async def stream_voice_qa(
                 yield {"event": "trace", "data": tr_route}
 
             if not tool_calls:
+                direct_planner_answer = str(plan.get("content") or "").strip()
                 break
 
             plan_messages.append(plan["raw_message"])
@@ -1675,7 +1770,11 @@ async def stream_voice_qa(
                     hits = await anyio.to_thread.run_sync(
                         _search_meeting_transcripts, snapshot["segments"], q_arg, k_arg
                     )
-                    transcript_hits = hits
+                    for h in hits:
+                        hkey = (h.get("timestamp"), str(h.get("snippet") or "")[:60])
+                        if hkey not in seen_transcript_keys:
+                            seen_transcript_keys.add(hkey)
+                            transcript_hits.append(h)
                     tr_t = _make_trace(
                         step_no,
                         "transcript_search",
@@ -1697,19 +1796,25 @@ async def stream_voice_qa(
                             db, meeting_id, query_text=qv, top_k=kv, log_run=False
                         )
                     )
-                    rag_hits = rag_res["citations"]
-                    rag_context_text = rag_res["context_text"]
+                    for cit in rag_res["citations"]:
+                        rkey = (str(cit.get("source_type") or ""), str(cit.get("title") or ""))
+                        if rkey not in seen_rag_keys:
+                            seen_rag_keys.add(rkey)
+                            rag_hits.append(cit)
+                    if rag_res["context_text"]:
+                        rag_context_parts.append(rag_res["context_text"])
+                    rag_context_text = "\n\n".join(rag_context_parts)
                     tr_r = _make_trace(
                         step_no,
                         "retrieve_knowledge",
-                        f"[Tool-Call] 检索知识库命中 {len(rag_hits)} 条资料（query={q_arg[:30]}）",
+                        f"[Tool-Call] 检索知识库命中 {len(rag_res['citations'])} 条资料（query={q_arg[:30]}）",
                         int((time.perf_counter() - t_tool) * 1000),
                     )
                     traces.append(tr_r)
                     step_no += 1
                     yield {"event": "trace", "data": tr_r}
                     plan_messages.append(
-                        {"role": "tool", "tool_call_id": tc["id"], "content": (rag_context_text or "无匹配资料")[:1800]}
+                        {"role": "tool", "tool_call_id": tc["id"], "content": (rag_res["context_text"] or "无匹配资料")[:1800]}
                     )
 
                 elif fn_name == "meeting_sql_agent" and include_sql:
@@ -1726,10 +1831,12 @@ async def stream_voice_qa(
                             "row_count": sql_res["row_count"],
                             "summary": sql_res["summary"],
                         }
-                        sql_context_text = (
+                        part_text = (
                             f"SQL: {sql_res['sql']}\nSummary: {sql_res['summary']}\n"
                             f"Rows: {json.dumps(sql_res['rows'][:10], ensure_ascii=False)}"
                         )
+                        sql_context_parts.append(part_text)
+                        sql_context_text = "\n\n".join(sql_context_parts)
                         tr_s = _make_trace(
                             step_no,
                             "meeting_sql_agent",
@@ -1741,7 +1848,7 @@ async def stream_voice_qa(
                         yield {"event": "trace", "data": tr_s}
                         yield {"event": "sql_result", "data": sql_result_payload}
                         plan_messages.append(
-                            {"role": "tool", "tool_call_id": tc["id"], "content": sql_context_text[:1800]}
+                            {"role": "tool", "tool_call_id": tc["id"], "content": part_text[:1800]}
                         )
                     except SqlSafetyError as sec_err:
                         tr_s = _make_trace(
@@ -1754,11 +1861,17 @@ async def stream_voice_qa(
                         traces.append(tr_s)
                         step_no += 1
                         yield {"event": "trace", "data": tr_s}
-                        sql_context_text = str(sec_err)
+                        sql_context_parts.append(str(sec_err))
+                        sql_context_text = "\n\n".join(sql_context_parts)
                         plan_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(sec_err)})
                     except Exception as exc:
                         logger.warning("SQL Tool-Call inside QA failed: %s", exc)
                         plan_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": f"SQL 查询失败：{exc}"})
+                else:
+                    # Always return a tool message so strict OpenAI-compatible multi-round APIs never break
+                    plan_messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": f"工具 `{fn_name}` 当前未启用或不受支持。"}
+                    )
             if not any_new_exec:
                 break
 
@@ -1889,16 +2002,22 @@ async def stream_voice_qa(
 
     t4 = time.perf_counter()
     answer_chunks: list[str] = []
-    async for chunk in llm_service.stream_chat(
-        messages=messages,
-        db=None,
-        fallback_text=fallback_answer,
-        chunk_size=18,
-        delay_sec=0.004,
-        llm_config=snapshot["llm_config"],
-    ):
-        answer_chunks.append(chunk)
-        yield {"event": "token", "data": {"token": chunk}}
+    if direct_planner_answer and not transcript_hits and not rag_hits and sql_result_payload is None:
+        for pos in range(0, len(direct_planner_answer), 24):
+            piece = direct_planner_answer[pos : pos + 24]
+            answer_chunks.append(piece)
+            yield {"event": "token", "data": {"token": piece}}
+    else:
+        async for chunk in llm_service.stream_chat(
+            messages=messages,
+            db=None,
+            fallback_text=fallback_answer,
+            chunk_size=18,
+            delay_sec=0.004,
+            llm_config=snapshot["llm_config"],
+        ):
+            answer_chunks.append(chunk)
+            yield {"event": "token", "data": {"token": chunk}}
 
     full_answer = "".join(answer_chunks)
     traces.append(
@@ -1968,8 +2087,12 @@ def generate_email_draft(
             participants=[p["name"] for p in _meeting_participants_as_dicts(meeting)],
             language="en" if language == "en" else "zh",
         )
-        decisions = llm_service.extract_decisions(db=db, meeting_title=meeting.title, segments=seg_dicts)
-        risks = llm_service.extract_risks(db=db, meeting_title=meeting.title, segments=seg_dicts)
+        decisions = llm_service.extract_decisions(
+            db=db, meeting_title=meeting.title, segments=seg_dicts, language="en" if language == "en" else "zh"
+        )
+        risks = llm_service.extract_risks(
+            db=db, meeting_title=meeting.title, segments=seg_dicts, language="en" if language == "en" else "zh"
+        )
 
     action_dicts = [
         {
@@ -1982,6 +2105,12 @@ def generate_email_draft(
         for a in meeting.action_items
     ]
     meeting_date = desktop_time(meeting.scheduled_start or meeting.created_at or utc_now()).strftime("%Y-%m-%d")
+    glossary_rows = db.query(GlossaryTerm).all()
+    glossary_dicts = [
+        {"source_term": g.source_term, "target_term": g.target_term}
+        for g in glossary_rows
+        if g.source_term and g.target_term
+    ]
 
     subject, body_markdown = llm_service.generate_email_draft(
         db=db,
@@ -1994,6 +2123,7 @@ def generate_email_draft(
         risks=risks,
         language=language,
         custom_note=custom_note,
+        glossary_terms=glossary_dicts,
     )
 
     draft = EmailDraft(
@@ -2062,4 +2192,243 @@ def quick_translate_text(
         polish=True,
     )
 
+
+# ---------------------------------------------------------------------------
+# Autonomous Multi-Tool Meeting Agent (All 9 Registered Tools via Function-Calling)
+# ---------------------------------------------------------------------------
+def _dispatch_agent_tool(
+    db: Session,
+    meeting: Meeting,
+    fn_name: str,
+    fn_args: dict[str, Any],
+    artifacts: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Execute one of the 9 registered meeting tools and return (summary_text, detail_payload)."""
+    meeting_id = meeting.id
+    if fn_name == "organize_transcript":
+        res = organize_transcript(db, meeting_id, merge_adjacent=bool(fn_args.get("merge_adjacent", True)))
+        artifacts["organize_transcript"] = {"updated_count": res["updated_count"], "merged_count": res["merged_count"]}
+        return res["summary"], artifacts["organize_transcript"]
+
+    if fn_name == "correct_terminology":
+        res = correct_terminology(db, meeting_id)
+        artifacts["correct_terminology"] = {"corrected_count": len(res.get("diffs") or []), "updated_segments": res.get("updated_segments", 0)}
+        return res["summary"], artifacts["correct_terminology"]
+
+    if fn_name == "retrieve_knowledge":
+        q_arg = str(fn_args.get("query") or meeting.title)
+        k_arg = max(1, min(12, int(fn_args.get("top_k") or 6)))
+        res = retrieve_knowledge(db, meeting_id, query_text=q_arg, top_k=k_arg, log_run=False)
+        artifacts["rag_citations"] = res["citations"][:8]
+        return f"检索知识库命中 {res['total_hits']} 条资料", {"hits": res["total_hits"], "query": q_arg}
+
+    if fn_name == "search_meeting_transcripts":
+        q_arg = str(fn_args.get("query") or "")
+        k_arg = max(1, min(10, int(fn_args.get("top_k") or 5)))
+        seg_dicts = [_segment_to_dict(s) for s in sorted(meeting.transcripts, key=lambda x: x.seq_no)]
+        hits = _search_meeting_transcripts(seg_dicts, q_arg, top_k=k_arg)
+        artifacts["transcript_hits"] = hits
+        preview = "\n".join(f"[{h['timestamp']}] {h['speaker']}: {h['snippet']}" for h in hits) or "无匹配转写"
+        return f"检索本场转写命中 {len(hits)} 条：{preview[:240]}", {"hits": len(hits)}
+
+    if fn_name == "generate_minutes":
+        res = generate_minutes(
+            db,
+            meeting_id=meeting_id,
+            template_id=fn_args.get("template_id"),
+            language=fn_args.get("language"),
+            extract_actions=bool(fn_args.get("extract_actions", True)),
+            custom_instructions=fn_args.get("custom_instructions"),
+        )
+        doc = res["minutes"]
+        artifacts["minutes"] = {"id": doc.id, "version": doc.current_version, "title": doc.title}
+        return f"已生成会议纪要 v{doc.current_version}（提取待办 {len(res['action_items'])} 条）", artifacts["minutes"]
+
+    if fn_name == "extract_action_items":
+        res = extract_action_items(db, meeting_id)
+        artifacts["action_items_count"] = len(res["action_items"])
+        return res["summary"], {"count": len(res["action_items"])}
+
+    if fn_name == "translate_and_polish":
+        scope = str(fn_args.get("scope") or "both")
+        tgt = str(fn_args.get("target_language") or meeting.target_language or "en")
+        res = translate_and_polish(db, meeting_id, target_language=tgt, scope=scope)
+        artifacts["translation"] = {"scope": scope, "target_language": tgt, "translated_segments": res.get("translated_segments_count", 0)}
+        return res["summary"], artifacts["translation"]
+
+    if fn_name == "meeting_sql_agent":
+        q_arg = str(fn_args.get("question") or "统计全部会议待办状态分布")
+        res = meeting_sql_agent(db, question=q_arg, meeting_id=meeting_id)
+        artifacts["sql_result"] = {"sql": res["sql"], "row_count": res["row_count"], "summary": res["summary"], "rows": res["rows"][:15]}
+        return res["summary"], {"sql": res["sql"], "row_count": res["row_count"]}
+
+    if fn_name == "generate_email_draft":
+        lang = str(fn_args.get("language") or "zh")
+        draft = generate_email_draft(
+            db,
+            meeting_id=meeting_id,
+            language=lang,
+            custom_note=fn_args.get("custom_note"),
+        )
+        artifacts["email_draft"] = {"id": draft.id, "subject": draft.subject, "language": draft.language}
+        return f"已生成邮件草稿《{draft.subject}》", artifacts["email_draft"]
+
+    return f"未知工具 `{fn_name}`", {"error": "unknown_tool"}
+
+
+def _plan_offline_autonomous_tools(instruction: str, meeting: Meeting) -> list[tuple[str, dict[str, Any]]]:
+    """Deterministically plan a multi-tool execution sequence from a natural-language instruction when offline."""
+    low = instruction.lower()
+    plan: list[tuple[str, dict[str, Any]]] = []
+    if any(k in low for k in ("整理", "口水词", "清洗", "顺滑", "organize", "clean")):
+        plan.append(("organize_transcript", {"merge_adjacent": True}))
+    if any(k in low for k in ("术语", "纠偏", "替换", "修正", "terminology", "glossary")):
+        plan.append(("correct_terminology", {}))
+    if any(k in low for k in ("资料", "知识库", "历史纪要", "rag", "检索", "参考")):
+        plan.append(("retrieve_knowledge", {"query": instruction, "top_k": 6}))
+    if any(k in low for k in ("纪要", "摘要", "总结", "minutes", "summary")):
+        plan.append(("generate_minutes", {"extract_actions": True}))
+    elif any(k in low for k in ("待办", "行动项", "任务", "action", "todo")) and not any(
+        k in low for k in ("统计", "排行", "分布", "sql", "多少", "查")
+    ):
+        plan.append(("extract_action_items", {}))
+    if any(k in low for k in ("翻译", "双语", "英文", "译文", "translate", "english")) and not any(
+        k in low for k in ("邮件", "email")
+    ):
+        tgt = "zh" if (meeting.language or "zh").startswith("en") else "en"
+        plan.append(("translate_and_polish", {"scope": "both", "target_language": tgt}))
+    if _should_trigger_sql(instruction) or "sql" in low:
+        plan.append(("meeting_sql_agent", {"question": instruction}))
+    if any(k in low for k in ("邮件", "草稿", "发信", "email", "mail")):
+        email_lang = (
+            "bilingual"
+            if any(k in low for k in ("双语", "中英", "bilingual"))
+            else ("en" if any(k in low for k in ("英文", "english")) else "zh")
+        )
+        plan.append(("generate_email_draft", {"language": email_lang}))
+    if not plan:
+        plan.append(("retrieve_knowledge", {"query": instruction, "top_k": 6}))
+        plan.append(("search_meeting_transcripts", {"query": instruction, "top_k": 5}))
+    return plan
+
+
+def run_autonomous_meeting_agent(
+    db: Session,
+    meeting_id: int,
+    instruction: str,
+    max_steps: int = 6,
+) -> dict[str, Any]:
+    """Autonomous multi-tool Meeting Agent exposing all 9 registered tools via Function-Calling (with offline planner)."""
+    meeting = _require_meeting(db, meeting_id)
+    cleaned_instruction = (instruction or "").strip()
+    if not cleaned_instruction:
+        raise ValueError("Agent 指令不能为空")
+
+    llm_cfg = get_llm_config(db)
+    traces: list[dict[str, Any]] = []
+    executed_tools: list[str] = []
+    artifacts: dict[str, Any] = {}
+    step_no = 1
+    mode = "offline_planner"
+    final_answer = ""
+
+    if llm_cfg.is_configured:
+        mode = "llm_function_calling"
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    f"你是 MeetingMind 自主会议协同 Agent（当前会议：《{meeting.title}》，ID={meeting_id}）。"
+                    "你可以自主编排调用 9 个标准工具完成用户下达的复合任务（如转写整理、术语修正、知识检索、纪要生成、待办抽取、双语翻译、SQL 数据查询、邮件草稿）。"
+                    "请按依赖顺序调用所需工具，全部完成后给出简洁清晰的中文执行总结。"
+                ),
+            },
+            {"role": "user", "content": cleaned_instruction},
+        ]
+        max_rounds = max(1, min(6, max_steps))
+        for _round in range(max_rounds):
+            plan = llm_service.chat_with_tools(
+                messages=messages,
+                tools=AGENT_TOOL_SCHEMAS,
+                db=None,
+                llm_config=llm_cfg,
+            )
+            if plan is None:
+                mode = "offline_planner"
+                break
+            tool_calls = plan.get("tool_calls") or []
+            if not tool_calls:
+                final_answer = str(plan.get("content") or "").strip()
+                break
+            messages.append(plan["raw_message"])
+            for tc in tool_calls:
+                if len(executed_tools) >= max_steps:
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "已达最大工具调用步数上限。"})
+                    continue
+                fn_name = tc["name"]
+                fn_args = tc.get("arguments") or {}
+                t_tool = time.perf_counter()
+                try:
+                    fresh_meeting = _require_meeting(db, meeting_id)
+                    summary_txt, detail_obj = _dispatch_agent_tool(db, fresh_meeting, fn_name, fn_args, artifacts)
+                    executed_tools.append(fn_name)
+                    traces.append(
+                        _make_trace(step_no, fn_name, f"[Autonomous Tool] {summary_txt}", int((time.perf_counter() - t_tool) * 1000), detail=detail_obj)
+                    )
+                    step_no += 1
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": summary_txt[:1500]})
+                except Exception as exc:
+                    traces.append(
+                        _make_trace(step_no, fn_name, f"工具执行失败：{exc}", int((time.perf_counter() - t_tool) * 1000), status="error")
+                    )
+                    step_no += 1
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": f"执行失败：{exc}"})
+        if mode == "llm_function_calling" and not final_answer:
+            final_answer = (
+                f"自主 Agent 已完成 {len(executed_tools)} 个工具调度（{' → '.join(executed_tools)}）。"
+                if executed_tools
+                else "已完成分析，未触发额外写操作工具。"
+            )
+
+    if mode == "offline_planner":
+        planned = _plan_offline_autonomous_tools(cleaned_instruction, meeting)[:max_steps]
+        summaries: list[str] = []
+        for fn_name, fn_args in planned:
+            t_tool = time.perf_counter()
+            try:
+                fresh_meeting = _require_meeting(db, meeting_id)
+                summary_txt, detail_obj = _dispatch_agent_tool(db, fresh_meeting, fn_name, fn_args, artifacts)
+                executed_tools.append(fn_name)
+                summaries.append(f"- **{TOOL_LABELS.get(fn_name, fn_name)}**：{summary_txt}")
+                traces.append(
+                    _make_trace(step_no, fn_name, summary_txt, int((time.perf_counter() - t_tool) * 1000), detail=detail_obj)
+                )
+                step_no += 1
+            except Exception as exc:
+                summaries.append(f"- **{TOOL_LABELS.get(fn_name, fn_name)}**：执行受限（{exc}）")
+                traces.append(
+                    _make_trace(step_no, fn_name, f"执行受限：{exc}", int((time.perf_counter() - t_tool) * 1000), status="error")
+                )
+                step_no += 1
+        final_answer = "已根据指令编排执行以下工具：\n" + "\n".join(summaries)
+
+    run_log = _record_agent_run(
+        db,
+        meeting_id=meeting_id,
+        task_type="autonomous_agent",
+        status="completed",
+        input_summary=cleaned_instruction[:300],
+        output_summary=final_answer[:300],
+        tool_traces=traces,
+    )
+    return {
+        "meeting_id": meeting_id,
+        "instruction": cleaned_instruction,
+        "mode": mode,
+        "executed_tools": executed_tools,
+        "answer": final_answer,
+        "artifacts": artifacts,
+        "tool_traces": traces,
+        "run_log": run_log,
+    }
 

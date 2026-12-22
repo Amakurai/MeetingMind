@@ -232,14 +232,6 @@ ZH_TO_EN_PHRASES: list[tuple[str, str]] = [
     ("同时", "Additionally, "),
     ("并且", "and "),
     ("以及", " and "),
-    ("与", " and "),
-    ("和", " and "),
-    ("由", "assigned to "),
-    ("请", "please "),
-    ("在", "by "),
-    ("将", "will "),
-    ("已", "already "),
-    ("的", " "),
 ]
 
 EN_TO_ZH_PHRASES: list[tuple[str, str]] = [

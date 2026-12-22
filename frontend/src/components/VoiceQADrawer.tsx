@@ -67,6 +67,9 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   const openRef = useRef(open);
   const voiceStartRef = useRef(0);
   const voiceStartingRef = useRef(false);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAudioUrlRef = useRef<string | null>(null);
+  const ttsPlayGenRef = useRef(0);
 
   const micSupported =
     typeof window !== 'undefined' &&
@@ -79,7 +82,35 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
         (window as unknown as Record<string, unknown>).webkitSpeechRecognition
     );
   const voiceAvailable = micSupported || speechSupported;
-  const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
+  const browserTtsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
+  const ttsSupported = typeof window !== 'undefined' && (browserTtsSupported || typeof Audio !== 'undefined');
+
+  const stopTtsPlayback = () => {
+    ttsPlayGenRef.current += 1;
+    if (ttsAudioRef.current) {
+      try {
+        ttsAudioRef.current.pause();
+      } catch {
+        // ignore
+      }
+      ttsAudioRef.current = null;
+    }
+    if (ttsAudioUrlRef.current) {
+      try {
+        URL.revokeObjectURL(ttsAudioUrlRef.current);
+      } catch {
+        // ignore
+      }
+      ttsAudioUrlRef.current = null;
+    }
+    if (browserTtsSupported) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore speech synthesis errors
+      }
+    }
+  };
 
   const stopVoiceCapture = () => {
     // Invalidate any getUserMedia call that is still awaiting permission.
@@ -150,40 +181,73 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     abortRef.current = null;
     setStreaming(false);
     setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
-    if (ttsSupported) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // ignore speech synthesis errors
-      }
-    }
-  }, [open, ttsSupported]);
+    stopTtsPlayback();
+  }, [open, browserTtsSupported]);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
-      if (ttsSupported) {
-        try {
-          window.speechSynthesis.cancel();
-        } catch {
-          // ignore speech synthesis errors
-        }
-      }
+      stopTtsPlayback();
       stopVoiceCapture();
     };
-  }, [ttsSupported]);
+  }, [browserTtsSupported]);
 
-  const speakText = (text: string) => {
-    if (!ttsSupported || !text.trim()) return;
+  const speakWithBrowser = (cleanText: string, interrupt: boolean) => {
+    if (!browserTtsSupported || !cleanText) return;
     try {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text.replace(/[#*`]/g, ''));
+      if (interrupt) {
+        window.speechSynthesis.cancel();
+      }
+      const utter = new SpeechSynthesisUtterance(cleanText);
       utter.lang = speechBcp47;
       utter.rate = 1.05;
       window.speechSynthesis.speak(utter);
     } catch {
-      notify('当前系统未启用语音播报引擎', 'info');
+      if (interrupt) {
+        notify('当前系统未启用语音播报引擎', 'info');
+      }
     }
+  };
+
+  const speakText = (text: string, interrupt = true, preferNeural = false) => {
+    const clean = text.replace(/[#*`]/g, '').trim();
+    if (!ttsSupported || !clean) return;
+    if (preferNeural && typeof Audio !== 'undefined' && typeof api.synthesizeSpeechTts === 'function') {
+      if (interrupt) stopTtsPlayback();
+      const gen = ++ttsPlayGenRef.current;
+      void api
+        .synthesizeSpeechTts(clean.slice(0, 1800), meetingLanguage || 'zh')
+        .then((blob) => {
+          if (gen !== ttsPlayGenRef.current || !openRef.current) return;
+          if (!blob || blob.size === 0) {
+            speakWithBrowser(clean, interrupt);
+            return;
+          }
+          const url = URL.createObjectURL(blob);
+          ttsAudioUrlRef.current = url;
+          const audio = new Audio(url);
+          ttsAudioRef.current = audio;
+          audio.onended = () => {
+            if (ttsAudioUrlRef.current === url) {
+              URL.revokeObjectURL(url);
+              ttsAudioUrlRef.current = null;
+            }
+          };
+          audio.onerror = () => {
+            speakWithBrowser(clean, true);
+          };
+          void audio.play().catch(() => {
+            speakWithBrowser(clean, true);
+          });
+        })
+        .catch(() => {
+          if (gen === ttsPlayGenRef.current) {
+            speakWithBrowser(clean, interrupt);
+          }
+        });
+      return;
+    }
+    speakWithBrowser(clean, interrupt);
   };
 
   const copyAnswer = async (text: string) => {
@@ -251,6 +315,38 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     let finalText = '';
+    let ttsBuffer = '';
+    let ttsStarted = false;
+    if (ttsEnabledRef.current && ttsSupported) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore cancel error
+      }
+    }
+    const flushTtsSentences = (forceAll: boolean) => {
+      if (!ttsEnabledRef.current || !ttsSupported) return;
+      if (forceAll) {
+        const tail = ttsBuffer.trim();
+        ttsBuffer = '';
+        if (tail) {
+          speakText(tail, !ttsStarted);
+          ttsStarted = true;
+        }
+        return;
+      }
+      const parts = ttsBuffer.split(/(?<=[。！？!?；;\n])/);
+      if (parts.length > 1) {
+        const complete = parts.slice(0, -1).join('').trim();
+        ttsBuffer = parts[parts.length - 1];
+        if (complete.length >= 6) {
+          speakText(complete, !ttsStarted);
+          ttsStarted = true;
+        } else if (complete) {
+          ttsBuffer = complete + ttsBuffer;
+        }
+      }
+    };
     const isCurrent = () => abortRef.current === ctrl && !ctrl.signal.aborted;
     const handleError = (err: Error) => {
       if (!isCurrent()) return;
@@ -264,6 +360,11 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
       );
       setStreaming(false);
     };
+
+    const historyPayload = messages
+      .filter((m) => !m.streaming && m.content.trim())
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 600) }));
 
     await api.streamMeetingQA(
       meetingId,
@@ -280,6 +381,10 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
         onToken: (token: string) => {
           if (!isCurrent()) return;
           finalText += token;
+          if (ttsEnabledRef.current) {
+            ttsBuffer += token;
+            flushTtsSentences(false);
+          }
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId ? { ...m, content: m.content + token } : m
@@ -309,13 +414,18 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
             prev.map((m) => (m.id === assistantId ? { ...m, streaming: false } : m))
           );
           setStreaming(false);
-          if (ttsEnabledRef.current && finalText) {
-            speakText(finalText);
+          if (ttsEnabledRef.current) {
+            if (ttsStarted) {
+              flushTtsSentences(true);
+            } else if (finalText) {
+              speakText(finalText, true);
+            }
           }
         },
         onError: handleError,
       },
-      ctrl.signal
+      ctrl.signal,
+      historyPayload
     ).catch(handleError);
   };
 
@@ -470,12 +580,8 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
               onClick={() => {
                 const next = !ttsEnabled;
                 setTtsEnabled(next);
-                if (!next && ttsSupported) {
-                  try {
-                    window.speechSynthesis.cancel();
-                  } catch {
-                    // ignore
-                  }
+                if (!next) {
+                  stopTtsPlayback();
                 }
                 notify(next ? '已开启回答语音自动朗读' : '已关闭语音朗读', 'info');
               }}
@@ -679,7 +785,7 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
                             </button>
                             {ttsSupported && (
                               <button
-                                onClick={() => speakText(msg.content)}
+                                onClick={() => speakText(msg.content, true, true)}
                                 className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 font-medium"
                               >
                                 <Volume2 className="w-3 h-3" /> 语音播报

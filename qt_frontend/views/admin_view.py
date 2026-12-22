@@ -52,7 +52,7 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
-from qt_frontend.api_client import ApiError, BackendClient
+from qt_frontend.api_client import ApiError, BackendClient, run_parallel
 from qt_frontend.dialogs.meeting_dialog import MeetingEditDialog
 from qt_frontend.theme import (
     ACTION_STATUS_LABELS,
@@ -108,6 +108,7 @@ class AdminInterface(QWidget):
     open_meeting_requested = pyqtSignal(int)
     demo_reset_completed = pyqtSignal()
     meeting_deleted = pyqtSignal(int)
+    settings_updated = pyqtSignal(dict)
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -136,6 +137,18 @@ class AdminInterface(QWidget):
         self._in_flight_mutation_seq: int | None = None
         self._dirty_tabs: set[int] = set()
         self._rendered_snapshots: dict[int, Any] = {}
+        self._tab_builders: dict[int, str] = {
+            0: "_build_org_tab",
+            1: "_build_room_tab",
+            2: "_build_part_tab",
+            3: "_build_meeting_tab",
+            4: "_build_minutes_tab",
+            5: "_build_actions_tab",
+            6: "_build_runs_tab",
+            7: "_build_settings_tab",
+        }
+        self._built_tabs: set[int] = set()
+        self._building_tabs: set[int] = set()
 
         container = self
         root = QVBoxLayout(container)
@@ -241,17 +254,42 @@ class AdminInterface(QWidget):
         root.addWidget(self.pivot)
 
         self.stack = QStackedWidget(container)
-        self._build_org_tab()
-        self._build_room_tab()
-        self._build_part_tab()
-        self._build_meeting_tab()
-        self._build_minutes_tab()
-        self._build_actions_tab()
-        self._build_runs_tab()
-        self._build_settings_tab()
+        for idx in range(len(self._tab_builders)):
+            if idx == 0:
+                self.stack.addWidget(self._build_org_tab())
+                self._built_tabs.add(idx)
+            else:
+                # Lightweight placeholder keeps pivot indices stable. The real
+                # tab page is constructed only when first opened.
+                placeholder = QWidget(self.stack)
+                placeholder_layout = QVBoxLayout(placeholder)
+                placeholder_layout.setContentsMargins(0, 0, 0, 0)
+                self.stack.addWidget(placeholder)
         self.stack.addWidget(charts)
         self.stack.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.stack, 1)
+
+    def open_settings_tab(self) -> None:
+        self._ensure_settings_ready()
+        self.pivot.setCurrentItem("settings")
+        self.stack.setCurrentIndex(7)
+        self.refresh_if_stale()
+
+    def _ensure_tab_built(self, idx: int) -> bool:
+        """Build a management tab into its placeholder on first visit."""
+        if idx not in self._tab_builders:
+            return True
+        if idx in self._built_tabs or idx in self._building_tabs:
+            return idx in self._built_tabs
+        self._building_tabs.add(idx)
+        try:
+            placeholder = self.stack.widget(idx)
+            page = getattr(self, self._tab_builders[idx])()
+            placeholder.layout().addWidget(page)
+            self._built_tabs.add(idx)
+            return True
+        finally:
+            self._building_tabs.discard(idx)
 
     # ---- Helper to build standard CRUD table tabs ----
     def _make_table(self, headers: list[str], action_width: int = 110) -> TableWidget:
@@ -279,7 +317,7 @@ class AdminInterface(QWidget):
         tbl.setColumnWidth(len(headers) - 1, action_width)
         return tbl
 
-    def _build_org_tab(self) -> None:
+    def _build_org_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -299,9 +337,9 @@ class AdminInterface(QWidget):
         self.org_pager.page_changed.connect(lambda _: self._render_orgs(False))
         lay.addWidget(self.org_table, 1)
         lay.addWidget(self.org_pager)
-        self.stack.addWidget(w)
+        return w
 
-    def _build_room_tab(self) -> None:
+    def _build_room_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -321,9 +359,9 @@ class AdminInterface(QWidget):
         self.room_pager.page_changed.connect(lambda _: self._render_rooms(False))
         lay.addWidget(self.room_table, 1)
         lay.addWidget(self.room_pager)
-        self.stack.addWidget(w)
+        return w
 
-    def _build_part_tab(self) -> None:
+    def _build_part_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -343,9 +381,9 @@ class AdminInterface(QWidget):
         self.part_pager.page_changed.connect(lambda _: self._render_parts(False))
         lay.addWidget(self.part_table, 1)
         lay.addWidget(self.part_pager)
-        self.stack.addWidget(w)
+        return w
 
-    def _build_meeting_tab(self) -> None:
+    def _build_meeting_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -365,9 +403,9 @@ class AdminInterface(QWidget):
         self.mtg_pager.page_changed.connect(lambda _: self._render_meetings(False))
         lay.addWidget(self.mtg_table, 1)
         lay.addWidget(self.mtg_pager)
-        self.stack.addWidget(w)
+        return w
 
-    def _build_minutes_tab(self) -> None:
+    def _build_minutes_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -391,9 +429,9 @@ class AdminInterface(QWidget):
         self.min_pager.page_changed.connect(lambda _: self._render_minutes(False))
         lay.addWidget(self.min_table, 1)
         lay.addWidget(self.min_pager)
-        self.stack.addWidget(w)
+        return w
 
-    def _build_actions_tab(self) -> None:
+    def _build_actions_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -430,9 +468,9 @@ class AdminInterface(QWidget):
         self.act_pager.page_changed.connect(lambda _: self._render_actions(False))
         lay.addWidget(self.act_table, 1)
         lay.addWidget(self.act_pager)
-        self.stack.addWidget(w)
+        return w
 
-    def _build_runs_tab(self) -> None:
+    def _build_runs_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -460,7 +498,7 @@ class AdminInterface(QWidget):
         self.run_pager.page_changed.connect(lambda _: self._render_runs(False))
         lay.addWidget(self.run_table, 1)
         lay.addWidget(self.run_pager)
-        self.stack.addWidget(w)
+        return w
 
     def _open_definitions(self) -> None:
         def display(data):
@@ -472,7 +510,7 @@ class AdminInterface(QWidget):
                           on_err=lambda e: toast_error(self, "无法加载提示词", format_error(e)),
                           on_finally=lambda: self.definitions_btn.setEnabled(True))
 
-    def _build_settings_tab(self) -> None:
+    def _build_settings_tab(self) -> QWidget:
         w = QWidget()
         lay = QHBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
@@ -485,10 +523,27 @@ class AdminInterface(QWidget):
         l_lay.setSpacing(10)
         l_lay.addWidget(StrongBodyLabel("大模型、向量检索与语音识别 (ASR) 配置", left))
 
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        preset_row.addWidget(CaptionLabel("快捷预设：", left))
+        self.preset_deepseek_btn = PushButton("DeepSeek (LLM)", left)
+        self.preset_deepseek_btn.clicked.connect(lambda: self._apply_ai_preset("deepseek"))
+        self.preset_openai_btn = PushButton("OpenAI / 自定义 (LLM)", left)
+        self.preset_openai_btn.clicked.connect(lambda: self._apply_ai_preset("openai"))
+        self.preset_doubao_btn = PushButton("豆包语音 (ASR)", left)
+        self.preset_doubao_btn.clicked.connect(lambda: self._apply_ai_preset("doubao_asr"))
+        preset_row.addWidget(self.preset_deepseek_btn)
+        preset_row.addWidget(self.preset_openai_btn)
+        preset_row.addWidget(self.preset_doubao_btn)
+        preset_row.addStretch(1)
+        l_lay.addLayout(preset_row)
+
         form = QFormLayout()
         form.setSpacing(8)
         self.llm_url = LineEdit(left)
+        self.llm_url.setPlaceholderText("https://api.deepseek.com/v1 或自定义 OpenAI 兼容 Base URL")
         self.llm_model = LineEdit(left)
+        self.llm_model.setPlaceholderText("deepseek-chat / gpt-4o-mini / 自定义 OpenAI 兼容模型名")
         self.llm_key = PasswordLineEdit(left)
         self.llm_key.setPlaceholderText("留空保持现有密钥不变")
 
@@ -499,13 +554,17 @@ class AdminInterface(QWidget):
 
         self.asr_mode = ComboBox(left)
         for c, l in (
+            ("doubao_asr", "豆包语音识别（火山引擎大模型极速版）"),
+            ("openai_whisper", "云端 OpenAI Whisper 兼容 API"),
             ("local", "本地默认 / 内置离线引擎"),
             ("faster_whisper", "本地 Faster-Whisper 离线模型"),
-            ("openai_whisper", "云端 OpenAI Whisper 兼容 API"),
         ):
             self.asr_mode.addItem(l, userData=c)
+        self.asr_mode.currentIndexChanged.connect(self._on_asr_mode_changed)
         self.asr_url = LineEdit(left)
         self.asr_model = LineEdit(left)
+        self.asr_app_id = LineEdit(left)
+        self.asr_app_id.setPlaceholderText("可选：豆包旧版鉴权 APP ID（使用新版单 API Key 时留空）")
         self.asr_key = PasswordLineEdit(left)
         self.asr_key.setPlaceholderText("留空保持现有 ASR 密钥")
 
@@ -527,8 +586,9 @@ class AdminInterface(QWidget):
         form.addRow("Embedding Key", self.emb_key)
         form.addRow("ASR 引擎模式", self.asr_mode)
         form.addRow("ASR Base URL", self.asr_url)
-        form.addRow("ASR Model", self.asr_model)
-        form.addRow("ASR API Key", self.asr_key)
+        form.addRow("ASR Model / Resource", self.asr_model)
+        form.addRow("ASR App ID", self.asr_app_id)
+        form.addRow("ASR API Key / Token", self.asr_key)
         form.addRow("默认同传语种", lang_row)
         l_lay.addLayout(form)
 
@@ -588,7 +648,7 @@ class AdminInterface(QWidget):
         settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
         settings_scroll.setWidgetResizable(True)
         settings_scroll.setWidget(w)
-        self.stack.addWidget(settings_scroll)
+        return settings_scroll
 
     # =========================================================================
     # Refresh & Render All Modules
@@ -606,6 +666,10 @@ class AdminInterface(QWidget):
         self.refresh_data()
 
     def _on_tab_changed(self, idx: int) -> None:
+        settings_was_built = 7 in self._built_tabs
+        self._ensure_tab_built(idx)
+        if idx == 7 and not settings_was_built:
+            self._render_settings()
         self._render_tab_if_dirty(idx)
 
     def _render_tab_if_dirty(self, idx: int) -> None:
@@ -621,7 +685,7 @@ class AdminInterface(QWidget):
             6: self._render_runs,
         }
         fn = renderers.get(idx)
-        if fn is not None:
+        if fn is not None and self._ensure_tab_built(idx):
             self._dirty_tabs.discard(idx)
             fn(False)
 
@@ -633,19 +697,19 @@ class AdminInterface(QWidget):
         self._in_flight_mutation_seq = req_seq
 
         def _fetch():
-            return (
-                self._client.health(),
-                self._client.get_dashboard(),
-                self._client.get_admin_analytics(),
-                self._client.list_organizations(),
-                self._client.list_rooms(),
-                self._client.list_participants(),
-                self._client.list_meetings(),
-                self._client.list_admin_minutes(),
-                self._client.list_action_items(),
-                self._client.list_admin_agent_runs(limit=120),
-                self._client.list_templates(),
-                self._client.get_settings(),
+            return run_parallel(
+                self._client.health,
+                self._client.get_dashboard,
+                self._client.get_admin_analytics,
+                self._client.list_organizations,
+                self._client.list_rooms,
+                self._client.list_participants,
+                self._client.list_meetings,
+                self._client.list_admin_minutes,
+                self._client.list_action_items,
+                lambda: self._client.list_admin_agent_runs(limit=120),
+                self._client.list_templates,
+                self._client.get_settings,
             )
 
         def _ok(res) -> None:
@@ -1054,6 +1118,8 @@ class AdminInterface(QWidget):
                 self.run_table.setCellWidget(i, 6, btn)
 
     def _render_settings(self) -> None:
+        if 7 not in self._built_tabs:
+            return
         s = self._settings
         self.llm_url.setText(str(s.get("llm_base_url") or ""))
         self.llm_model.setText(str(s.get("llm_model") or ""))
@@ -1067,20 +1133,25 @@ class AdminInterface(QWidget):
 
         raw_mode = str(s.get("asr_mode") or "local").strip().lower()
         norm_mode = (
-            "openai_whisper"
+            "doubao_asr"
+            if raw_mode in {"doubao_asr", "doubao", "volcengine", "volc", "doubao_flash", "bytedance"}
+            else "openai_whisper"
             if raw_mode in {"api", "whisper_api", "openai", "whisper", "external", "openai_whisper"}
             else "faster_whisper"
             if raw_mode in {"faster-whisper", "local_whisper", "faster_whisper"}
             else "local"
         )
+        self.asr_mode.blockSignals(True)
         for i in range(self.asr_mode.count()):
             if self.asr_mode.itemData(i) == norm_mode:
                 self.asr_mode.setCurrentIndex(i)
                 break
+        self.asr_mode.blockSignals(False)
         self.asr_url.setText(str(s.get("asr_base_url") or ""))
         self.asr_model.setText(str(s.get("asr_model") or ""))
+        self.asr_app_id.setText(str(s.get("asr_app_id") or ""))
         self.asr_key.clear()
-        self.asr_key.setPlaceholderText("已配置 ASR 密钥（留空不变）" if s.get("has_asr_api_key") else "云端 ASR API Key")
+        self._refresh_asr_field_hints(norm_mode, has_key=bool(s.get("has_asr_api_key")))
 
         for cb, k in ((self.def_src_lang, "default_language"), (self.def_tgt_lang, "default_target_language")):
             for i in range(cb.count()):
@@ -1094,16 +1165,17 @@ class AdminInterface(QWidget):
         if db_bytes <= 0 and db_path and db_path.exists():
             db_bytes = db_path.stat().st_size
         kb = db_bytes / 1024.0
+        ai_status = "已接入外部 LLM" if s.get("has_llm_api_key") else "尚未配置外部 LLM（请在左侧填入 API Key）"
         if db_path:
             # Insert zero-width break spaces after path separators so long Windows paths wrap inside the card
             wrapped_path = str(db_path).replace("\\", "\\\u200b").replace("/", "/\u200b")
             self.db_info_lbl.setToolTip(str(db_path))
             self.db_info_lbl.setText(
-                f"应用版本：v{ver}\n数据库文件：{wrapped_path}\n当前体积：{kb:.1f} KB\n离线引擎：内置就绪"
+                f"应用版本：v{ver}\nAI 状态：{ai_status}\n数据库文件：{wrapped_path}\n当前体积：{kb:.1f} KB"
             )
         else:
             self.db_info_lbl.setToolTip("")
-            self.db_info_lbl.setText(f"应用版本：v{ver}\n本地 SQLite 数据库运行正常。")
+            self.db_info_lbl.setText(f"应用版本：v{ver}\nAI 状态：{ai_status}")
 
     @staticmethod
     def _crud_btns(on_edit, on_del) -> QWidget:
@@ -1251,13 +1323,74 @@ class AdminInterface(QWidget):
         )
 
     # ---- Settings & Local Maintenance ----
+    def _refresh_asr_field_hints(self, mode: str, *, has_key: bool = False) -> None:
+        if mode == "doubao_asr":
+            self.asr_url.setPlaceholderText("https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash")
+            self.asr_model.setPlaceholderText("volc.bigasr.auc_turbo（或 volc.seedasr.auc_turbo）")
+            self.asr_app_id.setPlaceholderText("可选：豆包旧版鉴权 APP ID（若使用新版单 API Key 请留空）")
+            self.asr_key.setPlaceholderText(
+                "已配置豆包语音密钥（留空不变）" if has_key else "豆包语音 API Key（或旧版 Access Token）"
+            )
+        elif mode == "openai_whisper":
+            self.asr_url.setPlaceholderText("https://api.openai.com/v1")
+            self.asr_model.setPlaceholderText("whisper-1 或 gpt-4o-mini-transcribe")
+            self.asr_app_id.setPlaceholderText("OpenAI Whisper 模式无需填写")
+            self.asr_key.setPlaceholderText("已配置 ASR 密钥（留空不变）" if has_key else "云端 ASR API Key")
+        else:
+            self.asr_url.setPlaceholderText("本地模式无需填写")
+            self.asr_model.setPlaceholderText("留空使用默认本地模型")
+            self.asr_app_id.setPlaceholderText("本地模式无需填写")
+            self.asr_key.setPlaceholderText("本地模式无需密钥")
+
+    def _on_asr_mode_changed(self) -> None:
+        mode = str(self.asr_mode.currentData() or "local")
+        cur_url = self.asr_url.text().strip()
+        cur_model = self.asr_model.text().strip()
+        if mode == "doubao_asr":
+            if not cur_url or "api.openai.com" in cur_url:
+                self.asr_url.setText("https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash")
+            if not cur_model or cur_model in {"whisper-1", "tiny", "small"}:
+                self.asr_model.setText("volc.bigasr.auc_turbo")
+        elif mode == "openai_whisper":
+            if not cur_url or "openspeech.bytedance.com" in cur_url:
+                self.asr_url.setText("https://api.openai.com/v1")
+            if not cur_model or cur_model.startswith("volc."):
+                self.asr_model.setText("whisper-1")
+        self._refresh_asr_field_hints(mode, has_key=bool(self._settings.get("has_asr_api_key")))
+
+    def _apply_ai_preset(self, preset: str) -> None:
+        self._ensure_settings_ready()
+        if preset == "deepseek":
+            self.llm_url.setText("https://api.deepseek.com/v1")
+            self.llm_model.setText("deepseek-chat")
+            toast_info(self, "已填入 DeepSeek LLM 预设", "请填写 DeepSeek API Key 后保存并测试 LLM 连通。")
+        elif preset == "openai":
+            self.llm_url.setText("https://api.openai.com/v1")
+            self.llm_model.setText("gpt-4o-mini")
+            toast_info(self, "已填入 OpenAI 兼容预设", "可直接使用 OpenAI，或将 Base URL 和 Model 改为任意 OpenAI 兼容网关地址与模型名。")
+        elif preset == "doubao_asr":
+            for i in range(self.asr_mode.count()):
+                if self.asr_mode.itemData(i) == "doubao_asr":
+                    self.asr_mode.setCurrentIndex(i)
+                    break
+            self.asr_url.setText("https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash")
+            self.asr_model.setText("volc.bigasr.auc_turbo")
+            toast_info(self, "已填入豆包语音 ASR 预设", "请填写豆包语音 API Key（或旧版 App ID + Access Token），保存后测试 ASR 连通。")
+
+    def _ensure_settings_ready(self) -> None:
+        if 7 not in self._built_tabs:
+            self._ensure_tab_built(7)
+            self._render_settings()
+
     def _build_settings_payload(self) -> dict[str, Any]:
+        self._ensure_settings_ready()
         payload: dict[str, Any] = {
             "llm_base_url": self.llm_url.text().strip(),
             "llm_model": self.llm_model.text().strip(),
             "embedding_base_url": self.emb_url.text().strip(),
             "embedding_model": self.emb_model.text().strip(),
             "asr_mode": self.asr_mode.currentData() or "local",
+            "asr_app_id": self.asr_app_id.text().strip(),
             "asr_base_url": self.asr_url.text().strip(),
             "asr_model": self.asr_model.text().strip(),
             "default_language": self.def_src_lang.currentData() or "zh",
@@ -1272,11 +1405,19 @@ class AdminInterface(QWidget):
         return payload
 
     def _save_settings(self) -> None:
+        self._ensure_settings_ready()
         self.save_cfg_btn.setEnabled(False)
+
+        def _saved(s: dict[str, Any]) -> None:
+            self._settings = s
+            self._render_settings()
+            self.settings_updated.emit(dict(s))
+            toast_success(self, "系统设置已保存")
+
         self._workers.run(
             self._client.update_settings,
             self._build_settings_payload(),
-            on_ok=lambda s: (setattr(self, "_settings", s), self._render_settings(), toast_success(self, "系统设置已保存")),
+            on_ok=_saved,
             on_err=lambda e: toast_error(self, "保存设置失败", format_error(e)),
             on_finally=lambda: self.save_cfg_btn.setEnabled(True),
         )
@@ -1303,6 +1444,7 @@ class AdminInterface(QWidget):
         )
 
     def _clear_api_keys(self) -> None:
+        self._ensure_settings_ready()
         if not confirm_dialog(
             self,
             "清空已存 API 密钥",
@@ -1310,10 +1452,16 @@ class AdminInterface(QWidget):
             yes_text="确认清空",
         ):
             return
+        def _cleared(s: dict[str, Any]) -> None:
+            self._settings = s
+            self._render_settings()
+            self.settings_updated.emit(dict(s))
+            toast_success(self, "已清空所有外部 API 密钥")
+
         self._workers.run(
             self._client.update_settings,
-            {"llm_api_key": "", "embedding_api_key": "", "asr_api_key": ""},
-            on_ok=lambda s: (setattr(self, "_settings", s), self._render_settings(), toast_success(self, "已清空所有外部 API 密钥")),
+            {"llm_api_key": "", "embedding_api_key": "", "asr_api_key": "", "asr_app_id": ""},
+            on_ok=_cleared,
             on_err=lambda e: toast_error(self, "清空密钥失败", format_error(e)),
         )
 

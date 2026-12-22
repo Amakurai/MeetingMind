@@ -23,6 +23,8 @@ def sample_recording() -> Path:
 
 def asr_available(settings: dict[str, Any]) -> bool:
     target = str(settings.get("asr_target") or settings.get("asr_mode") or "local")
+    if target.startswith("doubao_asr") or target in {"doubao", "volcengine", "volc", "doubao_flash", "bytedance"}:
+        return bool(settings.get("has_asr_api_key"))
     if target.startswith("openai_whisper"):
         if settings.get("has_asr_api_key"):
             return True
@@ -46,9 +48,12 @@ def asr_available(settings: dict[str, Any]) -> bool:
 
 
 def engine_description(settings: dict[str, Any]) -> str:
+    target = str(settings.get("asr_target") or settings.get("asr_mode") or "")
     if not asr_available(settings):
         asr = "语音未配置，可用文字"
-    elif str(settings.get("asr_target", "")).startswith("openai_whisper"):
+    elif target.startswith("doubao_asr"):
+        asr = "豆包语音识别"
+    elif target.startswith("openai_whisper"):
         asr = "云端语音已配置"
     else:
         asr = "本地语音识别"

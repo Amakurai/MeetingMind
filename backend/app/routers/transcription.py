@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from collections.abc import Generator
@@ -410,6 +411,54 @@ async def transcribe_voice_snippet_api(
     return AudioSnippetResponse(**res)
 
 
+class TtsSynthesizeRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2500)
+    language: Optional[str] = Field(default="zh")
+    voice: Optional[str] = Field(default=None)
+    rate: Optional[str] = Field(default="+5%")
+
+
+@router.post("/api/asr/tts")
+async def synthesize_speech_tts(
+    payload: TtsSynthesizeRequest,
+    db: Session = Depends(get_db),
+) -> Response:
+    """High-quality neural TTS endpoint powered by edge-tts (returns MP3 audio bytes)."""
+    cleaned = payload.text.replace("#", "").replace("*", "").replace("`", "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="待合成文本不能为空")
+    try:
+        import edge_tts  # type: ignore
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="当前环境未安装 edge-tts，请使用浏览器内置语音播报") from exc
+
+    from app.core.config import get_runtime_settings
+
+    runtime = get_runtime_settings(db)
+    lang = (payload.language or "zh").lower()
+    default_voice = (
+        "en-US-JennyNeural"
+        if lang.startswith("en")
+        else ("ja-JP-NanamiNeural" if lang.startswith("ja") else (runtime.get("tts_voice") or "zh-CN-XiaoxiaoNeural"))
+    )
+    voice = (payload.voice or "").strip() or default_voice
+    rate = (payload.rate or "+5%").strip() or "+5%"
+
+    audio_chunks: list[bytes] = []
+    try:
+        communicate = edge_tts.Communicate(cleaned[:1800], voice=voice, rate=rate)
+        async for chunk in communicate.stream():
+            if chunk.get("type") == "audio" and chunk.get("data"):
+                audio_chunks.append(bytes(chunk["data"]))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"神经网络语音合成暂时不可用：{exc}") from exc
+
+    audio_bytes = b"".join(audio_chunks)
+    if not audio_bytes:
+        raise HTTPException(status_code=502, detail="语音合成未返回音频数据")
+    return Response(content=audio_bytes, media_type="audio/mpeg")
+
+
 @router.post("/api/meetings/{meeting_id}/transcripts/retranscribe", response_model=AudioUploadResponse)
 async def retranscribe_current_audio(
     meeting_id: int,
@@ -765,7 +814,61 @@ async def websocket_meeting_transcript(
     await ws_manager.connect(meeting_id, websocket)
     try:
         while True:
-            raw_text = await websocket.receive_text()
+            packet = await websocket.receive()
+            if packet.get("type") == "websocket.disconnect":
+                break
+
+            # Support full-duplex binary audio frames directly over WebSocket
+            raw_bytes = packet.get("bytes")
+            if raw_bytes is not None:
+                if not raw_bytes or len(raw_bytes) > 25 * 1024 * 1024:
+                    await websocket.send_json({"type": "error", "message": "音频帧为空或超过 25 MB 上限"})
+                    continue
+
+                def _process_ws_binary_audio(payload_bytes: bytes) -> dict[str, Any]:
+                    uploads_dir = get_uploads_dir()
+                    uploads_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_path = uploads_dir / f"tmp_ws_{meeting_id}_{uuid.uuid4().hex[:12]}.wav"
+                    try:
+                        tmp_path.write_bytes(payload_bytes)
+                        with _open_ws_db(websocket) as db:
+                            fresh_meeting = get_meeting_or_none(db, meeting_id)
+                            if fresh_meeting is None:
+                                return {"error": "missing_meeting"}
+                            return transcribe_live_audio_chunk(
+                                db=db,
+                                meeting=fresh_meeting,
+                                saved_chunk_path=tmp_path,
+                                filename="ws_chunk.wav",
+                                content_type="audio/wav",
+                                speaker_name="现场发言",
+                                language=fresh_meeting.language or "zh",
+                                auto_translate=True,
+                            )
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+
+                res = await anyio.to_thread.run_sync(_process_ws_binary_audio, raw_bytes)
+                if res.get("error") == "missing_meeting":
+                    await websocket.send_json({"type": "error", "message": "会议不存在或已被删除"})
+                    break
+                if res.get("segments"):
+                    await ws_manager.broadcast_segments(meeting_id, res["segments"], False)
+                await websocket.send_json(
+                    {
+                        "type": "audio_ack",
+                        "meeting_id": meeting_id,
+                        "engine": res.get("engine"),
+                        "status": res.get("status"),
+                        "segment_count": res.get("segment_count", 0),
+                        "message": res.get("message", ""),
+                    }
+                )
+                continue
+
+            raw_text = packet.get("text")
+            if raw_text is None:
+                continue
             try:
                 message = json.loads(raw_text)
             except json.JSONDecodeError:
@@ -781,6 +884,62 @@ async def websocket_meeting_transcript(
             if msg_type == "ping":
                 await websocket.send_json(
                     {"type": "pong", "meeting_id": meeting_id, "timestamp": utc_now().isoformat()}
+                )
+                continue
+
+            if msg_type == "audio_chunk":
+                b64_data = str(message.get("audio_base64") or "").strip()
+                if not b64_data:
+                    await websocket.send_json({"type": "error", "message": "audio_base64 不能为空"})
+                    continue
+                try:
+                    decoded_audio = base64.b64decode(b64_data)
+                except Exception:
+                    await websocket.send_json({"type": "error", "message": "audio_base64 解码失败"})
+                    continue
+                ext = normalize_audio_extension(str(message.get("filename") or "ws_chunk.wav"), None)
+                if ext not in ALLOWED_AUDIO_EXTENSIONS:
+                    ext = ".wav"
+
+                def _process_ws_b64_audio() -> dict[str, Any]:
+                    uploads_dir = get_uploads_dir()
+                    uploads_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_path = uploads_dir / f"tmp_ws_{meeting_id}_{uuid.uuid4().hex[:12]}{ext}"
+                    try:
+                        tmp_path.write_bytes(decoded_audio)
+                        with _open_ws_db(websocket) as db:
+                            fresh_meeting = get_meeting_or_none(db, meeting_id)
+                            if fresh_meeting is None:
+                                return {"error": "missing_meeting"}
+                            return transcribe_live_audio_chunk(
+                                db=db,
+                                meeting=fresh_meeting,
+                                saved_chunk_path=tmp_path,
+                                filename=f"ws_chunk{ext}",
+                                content_type=None,
+                                speaker_name=str(message.get("speaker_name") or "现场发言"),
+                                language=str(message.get("language") or fresh_meeting.language or "zh"),
+                                auto_translate=bool(message.get("auto_translate", True)),
+                                offset_sec=message.get("offset_sec"),
+                            )
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+
+                res = await anyio.to_thread.run_sync(_process_ws_b64_audio)
+                if res.get("error") == "missing_meeting":
+                    await websocket.send_json({"type": "error", "message": "会议不存在或已被删除"})
+                    break
+                if res.get("segments"):
+                    await ws_manager.broadcast_segments(meeting_id, res["segments"], False)
+                await websocket.send_json(
+                    {
+                        "type": "audio_ack",
+                        "meeting_id": meeting_id,
+                        "engine": res.get("engine"),
+                        "status": res.get("status"),
+                        "segment_count": res.get("segment_count", 0),
+                        "message": res.get("message", ""),
+                    }
                 )
                 continue
 

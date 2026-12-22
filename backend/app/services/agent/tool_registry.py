@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import time
+import wave
 from typing import Any
 
 import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import get_runtime_settings
-from app.services.asr_service import bundled_model, canonical_mode
+from app.services.asr_service import (
+    _doubao_auth_headers,
+    _doubao_endpoint,
+    _doubao_resource_id,
+    bundled_model,
+    canonical_mode,
+)
 from app.services.llm_service import llm_service
 
 TOOL_LABELS: dict[str, str] = {
@@ -24,6 +33,8 @@ TOOL_LABELS: dict[str, str] = {
     "generate_email_draft": "跟进邮件草稿生成",
     "intent_router": "问答意图路由",
     "transcript_search": "会议转写溯源检索",
+    "autonomous_agent": "多工具自主编排 Agent",
+    "admin_audit": "后台管理操作审计",
 }
 
 AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -160,10 +171,12 @@ def test_llm_connection(
     llm_api_key: str | None = None,
     llm_model: str | None = None,
     target: str = "llm",
+    embedding_provider: str | None = None,
     embedding_base_url: str | None = None,
     embedding_api_key: str | None = None,
     embedding_model: str | None = None,
     asr_mode: str | None = None,
+    asr_app_id: str | None = None,
     asr_base_url: str | None = None,
     asr_api_key: str | None = None,
     asr_model: str | None = None,
@@ -182,20 +195,44 @@ def test_llm_connection(
     t0 = time.perf_counter()
 
     if tgt == "embedding":
+        from app.services.rag_service import (
+            GEMINI_DEFAULT_BASE_URL,
+            _normalize_gemini_model_name,
+            _resolve_embedding_model,
+            resolve_embedding_provider,
+        )
+
+        merged_emb = dict(runtime)
+        if embedding_provider is not None:
+            merged_emb["embedding_provider"] = embedding_provider
+        if embedding_base_url is not None:
+            merged_emb["embedding_base_url"] = embedding_base_url
+        if embedding_api_key is not None:
+            merged_emb["embedding_api_key"] = embedding_api_key
+        if embedding_model is not None:
+            merged_emb["embedding_model"] = embedding_model
+        if llm_base_url is not None:
+            merged_emb["llm_base_url"] = llm_base_url
+
+        provider = resolve_embedding_provider(merged_emb)
+        eff_model = _resolve_embedding_model(merged_emb, provider)
+        explicit_emb_base = (merged_emb.get("embedding_base_url") or "").strip().rstrip("/")
         eff_base = (
-            (embedding_base_url if embedding_base_url is not None else runtime.get("embedding_base_url"))
-            or (llm_base_url if llm_base_url is not None else runtime.get("llm_base_url"))
-            or "https://api.openai.com/v1"
-        ).strip().rstrip("/")
-        eff_key = (
-            embedding_api_key if embedding_api_key is not None else runtime.get("embedding_api_key", "")
-        ).strip()
-        if not eff_key and eff_base == (runtime.get("llm_base_url") or "").strip().rstrip("/"):
+            explicit_emb_base
+            or (
+                GEMINI_DEFAULT_BASE_URL
+                if provider == "gemini"
+                else ((merged_emb.get("llm_base_url") or "").strip().rstrip("/") or "https://api.openai.com/v1")
+            )
+        )
+        eff_key = (merged_emb.get("embedding_api_key") or "").strip()
+        if (
+            not eff_key
+            and provider != "gemini"
+            and explicit_emb_base
+            and explicit_emb_base == (runtime.get("llm_base_url") or "").strip().rstrip("/")
+        ):
             eff_key = (runtime.get("llm_api_key") or "").strip()
-        eff_model = (
-            (embedding_model if embedding_model is not None else runtime.get("embedding_model"))
-            or "text-embedding-3-small"
-        ).strip()
         if not eff_key:
             latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
             return {
@@ -207,27 +244,48 @@ def test_llm_connection(
                 "message": "未配置 Embedding API Key，当前已启用内置稀疏混合检索（BM25 + 字符 N-gram TF-IDF）",
             }
         try:
-            with httpx.Client(timeout=8.0) as client:
-                resp = client.post(
-                    f"{eff_base}/embeddings",
-                    headers={"Authorization": f"Bearer {eff_key}", "Content-Type": "application/json"},
-                    json={"model": eff_model, "input": ["MeetingMind connectivity probe"]},
-                )
+            with httpx.Client(timeout=12.0) as client:
+                if provider == "gemini":
+                    gemini_model = _normalize_gemini_model_name(eff_model)
+                    emb_url = f"{eff_base}/{gemini_model}:embedContent"
+                    resp = client.post(
+                        emb_url,
+                        params={"key": eff_key},
+                        headers={"Content-Type": "application/json"},
+                        json={
+                            "model": gemini_model,
+                            "content": {"parts": [{"text": "MeetingMind Gemini embedding probe"}]},
+                            "taskType": "RETRIEVAL_QUERY",
+                        },
+                    )
+                else:
+                    emb_url = eff_base if eff_base.endswith("/embeddings") else f"{eff_base}/embeddings"
+                    resp = client.post(
+                        emb_url,
+                        headers={"Authorization": f"Bearer {eff_key}", "Content-Type": "application/json"},
+                        json={"model": eff_model, "input": ["MeetingMind connectivity probe"]},
+                    )
             latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
             if 200 <= resp.status_code < 300:
                 payload = resp.json()
-                dim = len(payload.get("data", [{}])[0].get("embedding") or [])
+                if provider == "gemini":
+                    dim = len((payload.get("embedding") or {}).get("values") or [])
+                else:
+                    dim = len(payload.get("data", [{}])[0].get("embedding") or [])
                 return {
                     "ok": True,
-                    "mode": "external_embedding",
+                    "mode": "gemini_embedding" if provider == "gemini" else "external_embedding",
                     "model": eff_model,
                     "base_url": eff_base,
                     "latency_ms": latency_ms,
-                    "message": f"Embedding 向量服务连通正常（{eff_model}，维度 {dim}，耗时 {latency_ms}ms）",
+                    "message": (
+                        f"{'Gemini ' if provider == 'gemini' else ''}Embedding 向量服务连通正常"
+                        f"（{eff_model}，维度 {dim}，耗时 {latency_ms}ms）"
+                    ),
                 }
             return {
                 "ok": False,
-                "mode": "external_embedding",
+                "mode": "gemini_embedding" if provider == "gemini" else "external_embedding",
                 "model": eff_model,
                 "base_url": eff_base,
                 "latency_ms": latency_ms,
@@ -237,7 +295,7 @@ def test_llm_connection(
             latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
             return {
                 "ok": False,
-                "mode": "external_embedding",
+                "mode": "gemini_embedding" if provider == "gemini" else "external_embedding",
                 "model": eff_model,
                 "base_url": eff_base,
                 "latency_ms": latency_ms,
@@ -248,6 +306,8 @@ def test_llm_connection(
         merged = dict(runtime)
         if asr_mode is not None:
             merged["asr_mode"] = asr_mode
+        if asr_app_id is not None:
+            merged["asr_app_id"] = asr_app_id
         if asr_base_url is not None:
             merged["asr_base_url"] = asr_base_url
         if asr_api_key is not None:
@@ -255,6 +315,70 @@ def test_llm_connection(
         if asr_model is not None:
             merged["asr_model"] = asr_model
         mode = canonical_mode(merged)
+        if mode == "doubao_asr":
+            eff_base = _doubao_endpoint(merged)
+            eff_model = _doubao_resource_id(merged)
+            headers = _doubao_auth_headers(merged)
+            if not headers:
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                return {
+                    "ok": False,
+                    "mode": "doubao_asr",
+                    "model": eff_model,
+                    "base_url": eff_base,
+                    "latency_ms": latency_ms,
+                    "message": "豆包语音识别缺少 API Key（或 App ID + Access Token），请填写后重试。",
+                }
+            # Synthesize a tiny 0.25s silent 16kHz mono PCM WAV probe to verify auth & resource ID.
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * 4000)
+            probe_payload = {
+                "user": {"uid": "meetingmind-probe"},
+                "audio": {
+                    "format": "wav",
+                    "data": base64.b64encode(wav_buf.getvalue()).decode("ascii"),
+                },
+                "request": {"model_name": "bigmodel", "enable_itn": True, "enable_punc": True},
+            }
+            try:
+                with httpx.Client(timeout=10.0) as client:
+                    resp = client.post(eff_base, headers=headers, json=probe_payload)
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                status_code = (resp.headers.get("X-Api-Status-Code") or "").strip()
+                status_msg = (resp.headers.get("X-Api-Message") or "").strip()
+                if 200 <= resp.status_code < 300 and status_code in {"", "20000000", "20000003"}:
+                    return {
+                        "ok": True,
+                        "mode": "doubao_asr",
+                        "model": eff_model,
+                        "base_url": eff_base,
+                        "latency_ms": latency_ms,
+                        "message": f"豆包语音识别连通正常（{eff_model}，耗时 {latency_ms}ms）",
+                    }
+                reason = status_msg or resp.text[:160].strip() or f"HTTP {resp.status_code}"
+                code_part = f"状态码 {status_code}，" if status_code else f"HTTP {resp.status_code}，"
+                return {
+                    "ok": False,
+                    "mode": "doubao_asr",
+                    "model": eff_model,
+                    "base_url": eff_base,
+                    "latency_ms": latency_ms,
+                    "message": f"豆包语音鉴权或资源配置异常（{code_part}{reason}）",
+                }
+            except Exception as exc:
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                return {
+                    "ok": False,
+                    "mode": "doubao_asr",
+                    "model": eff_model,
+                    "base_url": eff_base,
+                    "latency_ms": latency_ms,
+                    "message": f"无法连接豆包语音服务（{exc}）",
+                }
         eff_base = (merged.get("asr_base_url") or merged.get("llm_base_url") or "https://api.openai.com/v1").strip().rstrip("/")
         eff_model = (merged.get("asr_model") or "whisper-1").strip()
         if mode == "openai_whisper":

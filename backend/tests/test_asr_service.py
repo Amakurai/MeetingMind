@@ -125,3 +125,79 @@ def test_local_generator_never_returns_partial_or_blank_text(
     assert load.return_value.transcribe.call_args.kwargs["language"] is None
     assert result.status == ("unavailable" if fail else "no_speech")
     assert result.segments == []
+
+
+def test_doubao_asr_single_api_key_and_utterances_ms_conversion(recording: Path, remote: Mock) -> None:
+    remote.return_value = httpx.Response(
+        200,
+        headers={"X-Api-Status-Code": "20000000", "X-Api-Message": "OK"},
+        json={
+            "audio_info": {"duration": 4200},
+            "result": {
+                "text": "今天确认上线计划。王主管负责接口联调。",
+                "utterances": [
+                    {"text": "今天确认上线计划。", "start_time": 100, "end_time": 2100},
+                    {"text": "王主管负责接口联调。", "start_time": 2200, "end_time": 4200},
+                ],
+            },
+        },
+    )
+    settings = {
+        "asr_mode": "doubao_asr",
+        "asr_api_key": "volc-api-key-123",
+        "asr_model": "volc.bigasr.auc_turbo",
+    }
+    result = asr.recognize(recording, "audio/wav", "zh", 4.2, settings)
+
+    req = remote.call_args.args[0]
+    assert str(req.url) == asr.DOUBAO_DEFAULT_ENDPOINT
+    assert req.headers["x-api-key"] == "volc-api-key-123"
+    assert req.headers["x-api-resource-id"] == "volc.bigasr.auc_turbo"
+    assert result.engine == "doubao_asr"
+    assert result.status == "transcribed"
+    assert result.segments == [
+        {"text": "今天确认上线计划。", "start_time": 0.1, "end_time": 2.1, "language": "zh", "confidence": 0.0},
+        {"text": "王主管负责接口联调。", "start_time": 2.2, "end_time": 4.2, "language": "zh", "confidence": 0.0},
+    ]
+
+
+def test_doubao_asr_app_id_and_access_token_auth(recording: Path, remote: Mock) -> None:
+    remote.return_value = httpx.Response(
+        200,
+        headers={"X-Api-Status-Code": "20000000"},
+        json={"result": {"text": "豆包语音旧版鉴权测试"}},
+    )
+    settings = {
+        "asr_mode": "doubao",
+        "asr_app_id": "1234567890",
+        "asr_api_key": "access-token-xyz",
+        "asr_model": "volc.seedasr.auc_turbo",
+    }
+    result = asr.recognize(recording, "audio/wav", "zh", 3.0, settings)
+
+    req = remote.call_args.args[0]
+    assert req.headers["x-api-app-key"] == "1234567890"
+    assert req.headers["x-api-access-key"] == "access-token-xyz"
+    assert req.headers["x-api-resource-id"] == "volc.seedasr.auc_turbo"
+    assert result.status == "transcribed"
+    assert result.segments[0]["text"] == "豆包语音旧版鉴权测试"
+
+
+def test_doubao_asr_error_status_code_and_silence(recording: Path, remote: Mock) -> None:
+    remote.return_value = httpx.Response(
+        200,
+        headers={"X-Api-Status-Code": "45000001", "X-Api-Message": "invalid resource"},
+        json={"message": "invalid resource"},
+    )
+    err_res = asr.recognize(recording, "audio/wav", "zh", 2.0, {"asr_mode": "doubao_asr", "asr_api_key": "k"})
+    assert err_res.status == "unavailable"
+    assert "45000001" in err_res.detail
+
+    remote.return_value = httpx.Response(
+        200,
+        headers={"X-Api-Status-Code": "20000003"},
+        json={"result": {"text": ""}},
+    )
+    sil_res = asr.recognize(recording, "audio/wav", "zh", 2.0, {"asr_mode": "doubao_asr", "asr_api_key": "k"})
+    assert sil_res.status == "no_speech"
+    assert sil_res.segments == []

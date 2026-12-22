@@ -188,11 +188,16 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const [outcome, setOutcome] = useState<AudioUploadResult | null>(null);
   const [pendingAudio, setPendingAudio] = useState<File | null>(null);
   const [pendingUrl, setPendingUrl] = useState('');
-  const isCloud = settings?.asr_mode === 'openai_whisper';
-  const cloudUrl = (settings?.asr_base_url || settings?.llm_base_url || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
-  const expectedTarget = isCloud ? 'openai_whisper|' + cloudUrl : settings?.asr_mode;
+  const isDoubao = settings?.asr_mode === 'doubao_asr';
+  const isCloud = settings?.asr_mode === 'openai_whisper' || isDoubao;
+  const cloudUrl = isDoubao
+    ? ((settings?.asr_base_url && !settings.asr_base_url.includes('api.openai.com'))
+      ? settings.asr_base_url
+      : 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash').trim().replace(/\/+$/, '')
+    : (settings?.asr_base_url || settings?.llm_base_url || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+  const expectedTarget = isCloud ? `${settings?.asr_mode}|${cloudUrl}` : settings?.asr_mode;
   const audioOnly = settings?.asr_mode === 'local' && !settings.has_offline_model;
-  const settingsReady = !!settings && ['local', 'faster_whisper', 'openai_whisper'].includes(settings.asr_mode);
+  const settingsReady = !!settings && ['local', 'faster_whisper', 'openai_whisper', 'doubao_asr'].includes(settings.asr_mode);
   const canSelectFile = phase === 'idle' && settingsReady;
   const modeLabel = !settings ? (settingsFailed ? '未能读取语音设置' : '正在读取语音设置…')
     : !settingsReady ? '语音模式无法识别，请前往系统设置重新选择'
@@ -213,6 +218,7 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const [autoTranslate, setAutoTranslate] = useState(true);
   const [sendingLive, setSendingLive] = useState(false);
   const sendingRef = useRef(false);
+  const [viewMode, setViewMode] = useState<'all' | 'audio' | 'live'>('all');
   const [liveInterpreting, setLiveInterpreting] = useState(false);
   const [liveChunkCount, setLiveChunkCount] = useState(0);
   const liveMicStreamRef = useRef<WavChunkStreamHandle | null>(null);
@@ -692,6 +698,7 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
           if (res.status === 'transcribed' && res.segments.length > 0) {
             setLiveChunkCount((c) => c + res.segments.length);
             onSegmentsAdded(res.segments, false);
+            void onMeetingUpdated();
           } else if (res.status === 'audio_only' || res.status === 'unavailable') {
             await stopLiveInterpretation();
             notify(res.message || '当前未配置可用 ASR 识别引擎，请检查系统设置', 'error');
@@ -767,7 +774,16 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
 
     try {
       const rec = new Ctor();
-      rec.lang = meeting.language === 'en' ? 'en-US' : 'zh-CN';
+      const SPEECH_LANG_MAP: Record<string, string> = {
+        zh: 'zh-CN',
+        en: 'en-US',
+        ja: 'ja-JP',
+        ko: 'ko-KR',
+        fr: 'fr-FR',
+        de: 'de-DE',
+      };
+      const baseLang = (meeting.language || 'zh').toLowerCase().split(/[-_]/)[0];
+      rec.lang = SPEECH_LANG_MAP[baseLang] || 'zh-CN';
       rec.continuous = true;
       rec.interimResults = true;
 
@@ -823,9 +839,38 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
   const speakerOptions = Array.from(new Set([...speakers, '主持人', '产品经理', '架构师', '客户代表']));
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+    <div className="space-y-2.5">
+      {/* Compact Focus Mode Bar for Simplified Operation */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="inline-flex items-center gap-1 rounded-xl bg-slate-100/90 p-1 text-[11px] font-medium">
+          {[
+            { id: 'all' as const, label: '完整工作区' },
+            { id: 'audio' as const, label: '专注录音 / 上传' },
+            { id: 'live' as const, label: '专注实时同传 / 输入' },
+          ].map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => setViewMode(m.id)}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${
+                viewMode === m.id
+                  ? 'bg-white text-indigo-700 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11px] text-slate-400">
+          提示：可切换专注视图隐藏无关区域，简化现场操作
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
       {/* Audio File Upload, Local Mic Recording & Playback */}
-      <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200/80 p-4 shadow-soft flex flex-col justify-between gap-3">
+      {viewMode !== 'live' && (
+      <div className={`${viewMode === 'audio' ? 'lg:col-span-12' : 'lg:col-span-5'} bg-white rounded-2xl border border-slate-200/80 p-4 shadow-soft flex flex-col justify-between gap-3`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -1019,9 +1064,11 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Realtime Input, Batch Import & Live Streaming */}
-      <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200/80 p-4 shadow-soft flex flex-col justify-between gap-3">
+      {viewMode !== 'audio' && (
+      <div className={`${viewMode === 'live' ? 'lg:col-span-12' : 'lg:col-span-7'} bg-white rounded-2xl border border-slate-200/80 p-4 shadow-soft flex flex-col justify-between gap-3`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
@@ -1161,6 +1208,8 @@ export const AudioRecorderUploader: React.FC<AudioRecorderUploaderProps> = ({
             语言方向：{meeting.language || 'zh'} → {meeting.target_language || 'en'}
           </span>
         </div>
+      </div>
+      )}
       </div>
 
       {/* Batch Import Text Transcript Modal */}

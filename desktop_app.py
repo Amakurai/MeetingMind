@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -274,28 +275,52 @@ def choose_bind_port(preferred_port: int | None) -> int:
 
 def _configure_logging(logs_dir: Path, debug: bool = False) -> tuple[logging.Logger, dict[str, Any]]:
     logs_dir.mkdir(parents=True, exist_ok=True)
-    log_file = logs_dir / "desktop.log"
     level_name = "DEBUG" if debug else "INFO"
-
-    file_handler = RotatingFileHandler(
-        log_file,
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-    )
     formatter = logging.Formatter(
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    file_handler.setFormatter(formatter)
+
+    def _open_handler(path: Path) -> RotatingFileHandler:
+        handler = RotatingFileHandler(
+            path,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(formatter)
+        return handler
+
+    # A just-closed instance can still own desktop.log for a few milliseconds
+    # while Windows tears down its final log handler. Prefer the standard file,
+    # then move to a unique file instead of failing the whole application start.
+    log_file = logs_dir / "desktop.log"
+    try:
+        file_handler = _open_handler(log_file)
+    except PermissionError:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        log_file = logs_dir / f"desktop-fallback-{stamp}-{os.getpid()}.log"
+        try:
+            file_handler = _open_handler(log_file)
+        except PermissionError:
+            import tempfile
+
+            fallback_dir = Path(tempfile.gettempdir()) / "MeetingMind" / "logs"
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            log_file = fallback_dir / f"desktop-fallback-{stamp}-{os.getpid()}.log"
+            file_handler = _open_handler(log_file)
 
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.DEBUG if debug else logging.INFO)
     # Avoid duplicating handlers if re-invoked in tests
-    if not any(
-        isinstance(h, RotatingFileHandler) and Path(getattr(h, "baseFilename", "")) == log_file.resolve()
-        for h in root_logger.handlers
-    ):
+    existing_handler = next((
+        h for h in root_logger.handlers
+        if getattr(h, "baseFilename", None)
+        and Path(h.baseFilename).resolve() == log_file.resolve()
+    ), None)
+    if existing_handler is not None:
+        file_handler.close()
+    else:
         root_logger.addHandler(file_handler)
 
     desktop_logger = logging.getLogger("meetingmind.desktop")
@@ -543,7 +568,113 @@ class DesktopBridge:
         }
 
 
-def _wait_for_server_health(port: int, server_thread: threading.Thread, timeout_sec: float = 20.0) -> dict[str, Any]:
+def _is_low_integrity_process() -> bool:
+    """Return True when the current Windows process runs below Medium Mandatory Integrity."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        advapi32 = ctypes.windll.advapi32
+        kernel32 = ctypes.windll.kernel32
+        TOKEN_QUERY = 0x0008
+        TOKEN_INTEGRITY_LEVEL = 25
+        SECURITY_MANDATORY_MEDIUM_RID = 0x2000
+
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+            return False
+        try:
+            needed = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL, None, 0, ctypes.byref(needed))
+            if needed.value == 0:
+                return False
+            buf = ctypes.create_string_buffer(needed.value)
+            if not advapi32.GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL, buf, needed.value, ctypes.byref(needed)):
+                return False
+
+            class _SID_AND_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+            class _TOKEN_MANDATORY_LABEL(ctypes.Structure):
+                _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
+
+            label = ctypes.cast(buf, ctypes.POINTER(_TOKEN_MANDATORY_LABEL)).contents
+            advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+            advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+            advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+
+            count_ptr = advapi32.GetSidSubAuthorityCount(label.Label.Sid)
+            if not count_ptr or count_ptr.contents.value == 0:
+                return False
+            rid_ptr = advapi32.GetSidSubAuthority(label.Label.Sid, count_ptr.contents.value - 1)
+            if not rid_ptr:
+                return False
+            return int(rid_ptr.contents.value) < SECURITY_MANDATORY_MEDIUM_RID
+        finally:
+            kernel32.CloseHandle(token)
+    except Exception:
+        return False
+
+
+def _ensure_storage_writable(data_dir: Path, db_path: Path) -> None:
+    """Verify the target data directory and existing SQLite DB are writable before starting uvicorn."""
+    probe = data_dir / f".meetingmind_write_probe_{os.getpid()}.tmp"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        with probe.open("wb") as handle:
+            handle.write(b"ok")
+        probe.unlink(missing_ok=True)
+        if db_path.exists():
+            with db_path.open("r+b"):
+                pass
+    except OSError as exc:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if _is_low_integrity_process():
+            exe_hint = str(Path(sys.executable).resolve()) if is_frozen() else str(Path(__file__).resolve())
+            raise PermissionError(
+                f"当前程序以 Windows 低完整性级别（Low Mandatory Level）运行，无法写入本地数据目录：{data_dir}。\n"
+                f"请重新运行 build_exe.ps1，或在普通 PowerShell 中执行：\n"
+                f'icacls "{exe_hint}" /setintegritylevel Medium'
+            ) from exc
+        raise PermissionError(f"无法写入本地数据目录或数据库文件（{db_path}）：{exc}") from exc
+
+
+class _StartupErrorBuffer(logging.Handler):
+    """Capture the most relevant ERROR record emitted while uvicorn boots."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.last_error: str | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        text = self.format(record) if self.formatter else record.getMessage()
+        if record.exc_info and record.exc_info[1] is not None:
+            exc_type = type(record.exc_info[1]).__name__
+            exc_msg = str(record.exc_info[1]).strip().splitlines()[0] if str(record.exc_info[1]).strip() else ""
+            self.last_error = f"{exc_type}: {exc_msg}" if exc_msg else exc_type
+            return
+        lines = [line.strip() for line in str(text).splitlines() if line.strip()]
+        if not lines:
+            return
+        for line in reversed(lines):
+            if "Error:" in line or "Exception:" in line:
+                self.last_error = line
+                return
+        if not self.last_error:
+            self.last_error = lines[-1]
+
+
+def _wait_for_server_health(
+    port: int,
+    server_thread: threading.Thread,
+    timeout_sec: float = 20.0,
+    startup_error_getter: Callable[[], str | None] | None = None,
+) -> dict[str, Any]:
     import httpx
 
     health_url = f"http://127.0.0.1:{port}/api/health"
@@ -552,7 +683,9 @@ def _wait_for_server_health(port: int, server_thread: threading.Thread, timeout_
     with httpx.Client(timeout=1.5, trust_env=False) as client:
         while time.monotonic() < deadline:
             if not server_thread.is_alive():
-                raise RuntimeError(f"内置服务线程异常退出（最后错误: {last_error or '无'}）")
+                startup_err = startup_error_getter() if startup_error_getter is not None else None
+                detail = startup_err or last_error or "无"
+                raise RuntimeError(f"内置服务线程异常退出（最后错误: {detail}）")
             try:
                 resp = client.get(health_url)
                 if resp.status_code == 200:
@@ -1066,6 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
             port,
             data_dir,
         )
+        _ensure_storage_writable(data_dir, db_path)
 
         # Update settings port/host in case settings was instantiated before port allocation
         app_config.settings.backend_host = "127.0.0.1"
@@ -1090,14 +1224,36 @@ def main(argv: list[str] | None = None) -> int:
         server = uvicorn.Server(uv_config)
         server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
+        startup_err_buf = _StartupErrorBuffer()
+        uvicorn_err_logger = logging.getLogger("uvicorn.error")
+        uvicorn_err_logger.addHandler(startup_err_buf)
+        server_run_error: list[str] = []
+
+        def _run_embedded_server() -> None:
+            try:
+                server.run()
+            except Exception as run_exc:
+                server_run_error.append(f"{type(run_exc).__name__}: {run_exc}")
+                logger.exception("Embedded uvicorn server thread crashed")
+
         server_thread = threading.Thread(
-            target=server.run,
+            target=_run_embedded_server,
             name="meetingmind-uvicorn",
             daemon=True,
         )
         server_thread.start()
 
-        health = _wait_for_server_health(port, server_thread, timeout_sec=20.0)
+        try:
+            health = _wait_for_server_health(
+                port,
+                server_thread,
+                timeout_sec=20.0,
+                startup_error_getter=lambda: (
+                    server_run_error[-1] if server_run_error else startup_err_buf.last_error
+                ),
+            )
+        finally:
+            uvicorn_err_logger.removeHandler(startup_err_buf)
         logger.info("Embedded backend healthy: %s", health)
 
         # 5. Smoke test mode (headless verification for CI / packaging QA)
@@ -1160,7 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _show_native_message(
                 "MeetingMind 启动失败",
-                f"应用启动时发生异常：\n{exc}\n\n请查看本地日志 desktop.log 或尝试使用 --browser 模式启动。",
+                f"应用启动时发生异常：\n{exc}\n\n请查看本地日志目录中的 desktop*.log 或尝试使用 --browser 模式启动。",
                 icon_flag=0x10,
             )
         return 1

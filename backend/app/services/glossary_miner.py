@@ -280,9 +280,14 @@ def suggest_glossary_terms(
             "suggestions": [],
         }
 
-    # Build exclusion set from existing GlossaryTerm entries & Participant names
+    # Build exclusion set from existing GlossaryTerm entries (scoped to org + global) & Participant names
     existing_lower: set[str] = set()
-    existing_terms = db.query(GlossaryTerm).all()
+    term_query = db.query(GlossaryTerm)
+    if effective_org_id is not None:
+        term_query = term_query.filter(
+            (GlossaryTerm.organization_id == effective_org_id) | (GlossaryTerm.organization_id.is_(None))
+        )
+    existing_terms = term_query.all()
     for gt in existing_terms:
         if gt.source_term:
             existing_lower.add(_normalize_text(gt.source_term).strip().lower())

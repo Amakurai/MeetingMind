@@ -47,9 +47,65 @@ def _is_sqlite_url(database_url: str | URL) -> bool:
     return str(database_url).startswith("sqlite")
 
 
+def _is_mysql_url(database_url: str | URL) -> bool:
+    if isinstance(database_url, URL):
+        return database_url.drivername.startswith("mysql")
+    return str(database_url).startswith("mysql")
+
+
+def _ensure_mysql_database_exists(database_url: str | URL) -> None:
+    """Create the target MySQL schema automatically if it does not yet exist."""
+    if not _is_mysql_url(database_url):
+        return
+    try:
+        from sqlalchemy.engine import make_url
+
+        parsed = database_url if isinstance(database_url, URL) else make_url(str(database_url))
+        db_name = (parsed.database or "").strip()
+        if not db_name or not db_name.replace("_", "").isalnum():
+            return
+        admin_url = URL.create(
+            drivername=parsed.drivername,
+            username=parsed.username,
+            password=parsed.password,
+            host=parsed.host,
+            port=parsed.port,
+            database=None,
+            query=dict(parsed.query),
+        )
+        tmp_engine = create_engine(admin_url, future=True)
+        try:
+            with tmp_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                        "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                    )
+                )
+        finally:
+            tmp_engine.dispose()
+    except Exception as exc:
+        logger.warning("Skipping automatic MySQL database creation check: %s", exc)
+
+
 def _make_engine(database_url: str | URL) -> Engine:
-    connect_args = {"check_same_thread": False, "timeout": 15} if _is_sqlite_url(database_url) else {}
-    return create_engine(database_url, connect_args=connect_args, future=True)
+    if _is_sqlite_url(database_url):
+        return create_engine(
+            database_url,
+            connect_args={"check_same_thread": False, "timeout": 15},
+            future=True,
+        )
+    if _is_mysql_url(database_url):
+        _ensure_mysql_database_exists(database_url)
+        return create_engine(
+            database_url,
+            pool_pre_ping=True,
+            pool_recycle=1800,
+            pool_size=10,
+            max_overflow=20,
+            future=True,
+        )
+    return create_engine(database_url, pool_pre_ping=True, future=True)
 
 
 engine: Engine = _make_engine(settings.database_url)
@@ -90,8 +146,28 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def _ensure_schema_columns(target_engine: Engine) -> None:
+    """Idempotently add newly introduced optional columns to pre-existing SQLite or MySQL tables."""
+    migrations: tuple[tuple[str, str, str], ...] = (
+        ("meetings", "duration_min", "INTEGER NOT NULL DEFAULT 60"),
+        ("knowledge_documents", "stored_file_path", "VARCHAR(500)"),
+    )
+    try:
+        insp = inspect(target_engine)
+        existing_tables = set(insp.get_table_names())
+        with target_engine.begin() as conn:
+            for table_name, col_name, col_ddl in migrations:
+                if table_name not in existing_tables:
+                    continue
+                cols = {c["name"] for c in insp.get_columns(table_name)}
+                if col_name not in cols:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}"))
+    except Exception as exc:
+        logger.warning("Skipping optional schema column migration: %s", exc)
+
+
 def _ensure_performance_indexes(target_engine: Engine) -> None:
-    """Idempotently create performance indexes for both brand-new and upgraded existing SQLite DBs."""
+    """Idempotently create performance indexes for both brand-new and upgraded existing DBs."""
     if not str(target_engine.dialect.name).lower().startswith("sqlite"):
         return
     try:
@@ -109,7 +185,7 @@ def init_db(
 ) -> None:
     """Ensure the schema exists and initialize only databases that had no tables."""
     ensure_data_dirs()
-    # Import entities so SQLAlchemy metadata registers all 15 tables
+    # Import entities so SQLAlchemy metadata registers all tables
     import app.models.entities  # noqa: F401
 
     target_engine = bind_engine or engine
@@ -123,6 +199,7 @@ def init_db(
         Base.metadata.create_all(bind=conn)
         if is_new and on_create is not None:
             on_create(conn)
+    _ensure_schema_columns(target_engine)
     _ensure_performance_indexes(target_engine)
 
 

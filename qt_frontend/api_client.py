@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode
@@ -71,6 +72,25 @@ def _unwrap_list(data: Any) -> list[Any]:
             if isinstance(val, list):
                 return val
     return []
+
+
+def run_parallel(*calls: Callable[[], Any]) -> list[Any]:
+    """Run independent read requests concurrently and preserve their result order.
+
+    Each page previously fetched six to twelve endpoints one after another from its
+    background worker. The local backend serves these reads independently, so a small
+    bounded pool removes most of the accumulated request latency.
+    """
+    if not calls:
+        return []
+    if len(calls) == 1:
+        return [calls[0]()]
+    with ThreadPoolExecutor(
+        max_workers=min(8, len(calls)),
+        thread_name_prefix="mm-fetch",
+    ) as pool:
+        futures = [pool.submit(call) for call in calls]
+        return [future.result() for future in futures]
 
 
 class BackendClient:

@@ -84,3 +84,50 @@ def test_realtime_translation_uses_displayed_text(db_session, monkeypatch):
         auto_translate=True,
     )
     assert saved[0].translated_text == "Translated 修订句"
+
+
+def test_terminology_correction_rules_do_not_requery_per_segment(db_session):
+    from sqlalchemy import event
+
+    db = db_session
+    meeting = Meeting(title="术语纠偏性能", language="zh", target_language="en")
+    db.add(meeting)
+    db.add_all(
+        [
+            GlossaryTerm(source_term="WMS", target_term="仓储管理系统", aliases="仓储系统"),
+            GlossaryTerm(source_term="ERP", target_term="企业资源计划", aliases="企业资源系统"),
+        ]
+    )
+    db.flush()
+    for i in range(80):
+        db.add(
+            TranscriptSegment(
+                meeting_id=meeting.id,
+                seq_no=i + 1,
+                text="wms 与仓储系统、erp 需要联调。",
+                language="zh",
+                start_time=i * 2,
+                end_time=i * 2 + 1,
+                source="import",
+            )
+        )
+    db.commit()
+
+    selects: list[str] = []
+
+    def _before_cursor_execute(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", _before_cursor_execute)
+    try:
+        result = agent.correct_terminology(db, meeting.id)
+        db.commit()
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_cursor_execute)
+
+    assert result["updated_segments"] == 80
+    assert len(selects) < 20  # query count is independent of segment count
+    first = db.query(TranscriptSegment).filter_by(meeting_id=meeting.id, seq_no=1).one()
+    assert first.cleaned_text == "WMS 与WMS、ERP 需要联调。"

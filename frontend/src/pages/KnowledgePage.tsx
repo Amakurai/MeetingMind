@@ -22,12 +22,15 @@ import {
   Hash,
   Check,
   Archive,
+  Download,
+  Eye,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   GlossarySuggestion,
   GlossaryTerm,
   KnowledgeDocument,
+  KnowledgeDocumentChunksResponse,
   KnowledgeStats,
   Meeting,
   MeetingTemplate,
@@ -59,6 +62,11 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
   const { notify } = useToast();
   const confirm = useConfirm();
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const glossaryCsvInputRef = useRef<HTMLInputElement | null>(null);
+  const [importingGlossaryCsv, setImportingGlossaryCsv] = useState(false);
+  const [chunksModalOpen, setChunksModalOpen] = useState(false);
+  const [chunksLoading, setChunksLoading] = useState(false);
+  const [chunksPreview, setChunksPreview] = useState<KnowledgeDocumentChunksResponse | null>(null);
 
   const [activeTab, setActiveTab] = useState<KnowledgeTab>('project_doc');
   const [loading, setLoading] = useState(true);
@@ -257,6 +265,34 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
       notify(`文件上传入库失败：${(err as Error).message}`, 'error');
     } finally {
       setUploadingFile(false);
+    }
+  };
+
+  const handleGlossaryCsvImport = async (file: File) => {
+    setImportingGlossaryCsv(true);
+    try {
+      const res = await api.importGlossaryCsv(file, orgs[0]?.id);
+      await loadAll();
+      notify(`CSV 导入完成：新增 ${res.created} 条、更新 ${res.updated} 条（跳过 ${res.skipped} 条）`, 'success');
+    } catch (err) {
+      notify(`导入术语 CSV 失败：${(err as Error).message}`, 'error');
+    } finally {
+      setImportingGlossaryCsv(false);
+    }
+  };
+
+  const openChunksModal = async (doc: KnowledgeDocument) => {
+    setChunksModalOpen(true);
+    setChunksLoading(true);
+    setChunksPreview(null);
+    try {
+      const data = await api.getKnowledgeDocChunks(doc.id);
+      setChunksPreview(data);
+    } catch (err) {
+      notify(`读取文档切片失败：${(err as Error).message}`, 'error');
+      setChunksModalOpen(false);
+    } finally {
+      setChunksLoading(false);
     }
   };
 
@@ -573,9 +609,9 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
           <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
             会议知识库中心
             <span className="px-2 py-0.5 rounded-full bg-violet-50 text-violet-700 border border-violet-200 text-[11px] font-medium">
-              {stats?.scoring_mode === 'hybrid_bm25_tfidf_embedding'
-                ? 'Hybrid RAG (BM25 + TF-IDF + Embedding)'
-                : 'Hybrid RAG (BM25 + TF-IDF 向量)'}
+              {stats?.scoring_mode?.includes('embedding')
+                ? `Hybrid RAG · ${stats.embedding_provider === 'gemini' ? 'Gemini' : 'OpenAI'} (${stats.embedding_model || 'gemini-embedding-001'})${stats.rerank_enabled ? ' + Rerank' : ''}`
+                : 'Hybrid RAG (BM25 + TF-IDF · 支持接入 Gemini 向量)'}
             </span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
@@ -621,13 +657,16 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
             </div>
             <div className="bg-white rounded-2xl border border-slate-200/80 p-3.5 shadow-soft">
               <div className="text-[11px] text-slate-500 flex items-center gap-1">
-                <FileText className="w-3.5 h-3.5 text-violet-500" /> 平均块长
+                <FileText className="w-3.5 h-3.5 text-violet-500" /> 向量化覆盖
               </div>
               <div className="text-xl font-bold font-mono text-slate-900 mt-1">
-                {Math.round(stats.avg_chunk_length ?? 0)}
-                <span className="text-xs font-normal text-slate-400 ml-0.5">字</span>
+                {stats.vector_coverage_pct != null ? `${Math.round(stats.vector_coverage_pct)}%` : `${Math.round(stats.avg_chunk_length ?? 0)}字`}
               </div>
-              <div className="text-[10px] text-slate-400 mt-0.5">Overlap 智能切片</div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                {stats.vectorized_chunks != null
+                  ? `${stats.vectorized_chunks}/${stats.total_chunks ?? 0} 块已向量化 · 均长 ${Math.round(stats.avg_chunk_length ?? 0)} 字`
+                  : 'Overlap 智能切片'}
+              </div>
             </div>
             <div className="bg-white rounded-2xl border border-slate-200/80 p-3.5 shadow-soft">
               <div className="text-[11px] text-slate-500 flex items-center gap-1">
@@ -1024,7 +1063,7 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
                 <input
                   ref={uploadInputRef}
                   type="file"
-                  accept=".txt,.md,.json,.csv,.pdf,.docx"
+                  accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.pptx"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -1035,6 +1074,7 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
                 <button
                   onClick={() => uploadInputRef.current?.click()}
                   disabled={uploadingFile}
+                  title="支持 TXT / MD / PDF / DOCX / XLSX / PPTX / CSV / JSON"
                   className="h-8 px-3 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
                   {uploadingFile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
@@ -1050,12 +1090,35 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
             )}
 
             {activeTab === 'glossary' && (
-              <button
-                onClick={() => openGlossModal()}
-                className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1"
-              >
-                <Plus className="w-3.5 h-3.5" /> 新增术语
-              </button>
+              <>
+                <input
+                  ref={glossaryCsvInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleGlossaryCsvImport(f);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => glossaryCsvInputRef.current?.click()}
+                  disabled={importingGlossaryCsv}
+                  title="CSV 列：source_term, target_term, aliases, category, description"
+                  className="h-8 px-3 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {importingGlossaryCsv ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                  CSV 批量导入
+                </button>
+                <button
+                  onClick={() => openGlossModal()}
+                  className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" /> 新增术语
+                </button>
+              </>
             )}
 
             {activeTab === 'templates' && (
@@ -1125,6 +1188,24 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
                       </div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void openChunksModal(doc)}
+                        title="查看文档切片与向量化状态"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-violet-600 hover:bg-violet-50"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                      {doc.has_attachment && (
+                        <a
+                          href={api.getKnowledgeDocDownloadUrl(doc.id)}
+                          download={doc.source_filename || undefined}
+                          title="下载原始上传文件"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      )}
                       <button
                         onClick={() => openDocModal(doc)}
                         className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50"
@@ -1617,6 +1698,48 @@ export const KnowledgePage: React.FC<KnowledgePageProps> = ({ onOpenMeeting }) =
             设为该场景默认模板
           </label>
         </div>
+      </Modal>
+
+      {/* Document Chunks & Vector Preview Modal */}
+      <Modal
+        open={chunksModalOpen}
+        onClose={() => setChunksModalOpen(false)}
+        size="lg"
+        title={chunksPreview ? `文档切片与向量状态 · ${chunksPreview.title}` : '文档切片与向量状态'}
+        subtitle={
+          chunksPreview
+            ? `共 ${chunksPreview.total_chunks} 个切片 · 已向量化 ${chunksPreview.vectorized_chunks}/${chunksPreview.total_chunks} · 引擎：${chunksPreview.embedding_provider} (${chunksPreview.embedding_model})`
+            : undefined
+        }
+      >
+        {chunksLoading ? (
+          <div className="py-12 flex items-center justify-center gap-2 text-slate-500 text-xs">
+            <Loader2 className="w-4 h-4 animate-spin" /> 正在加载文档切片...
+          </div>
+        ) : chunksPreview ? (
+          <div className="space-y-2.5 max-h-[60vh] overflow-y-auto pr-1 text-xs">
+            {chunksPreview.chunks.map((ch) => (
+              <div key={ch.chunk_id} className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-mono font-semibold text-indigo-700">Chunk #{ch.index + 1}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-500 font-mono">{ch.length} 字</span>
+                    {ch.has_embedding ? (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-mono">
+                        已向量化 · {ch.embedding_dim}d
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200 text-[10px]">
+                        仅词法索引（配置 Gemini Key 后重建即可向量化）
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">{ch.text}</p>
+              </div>
+            ))}
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

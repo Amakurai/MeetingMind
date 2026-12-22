@@ -620,3 +620,57 @@ def test_browser_tray_exit_invokes_owned_process_cleanup(monkeypatch: pytest.Mon
         logging.getLogger("test.qt-review"),
     )
     assert stopped == [proc]
+
+
+def test_live_transcript_updates_are_incremental_and_preserve_drafts(qtbot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A live segment must patch its row instead of rebuilding both tables and losing cell widgets."""
+    from qt_frontend.views.workbench_view import WorkbenchInterface
+
+    wb = WorkbenchInterface(_DummyClient())
+    qtbot.addWidget(wb)
+
+    def segment(i: int, text: str | None = None) -> dict[str, Any]:
+        return {
+            "id": i,
+            "meeting_id": 1,
+            "seq_no": i,
+            "speaker_name": "甲" if i % 2 else "乙",
+            "start_time": i * 2.0,
+            "end_time": i * 2.0 + 1.5,
+            "text": text or f"第{i}句发言",
+            "cleaned_text": None,
+            "translated_text": f"Sentence {i}",
+            "language": "zh",
+            "source": "realtime",
+        }
+
+    wb._meeting_id = 1
+    wb._meeting = _meeting_dict(1, [segment(i) for i in range(1, 4)])
+    wb._segments = list(wb._meeting["transcripts"])
+    wb._render_transcripts()
+    wb._render_bilingual()
+    wb.bi_table.item(0, 2).setText("手工校对译文")
+    widgets_before = [wb.bi_table.cellWidget(i, 3) for i in range(3)]
+
+    def fail_full_render() -> None:
+        raise AssertionError("incremental merge unexpectedly rebuilt the full table")
+
+    monkeypatch.setattr(wb, "_render_transcripts", fail_full_render)
+    monkeypatch.setattr(wb, "_render_bilingual", fail_full_render)
+
+    wb._merge_incoming([segment(4)])
+    assert len(wb._segments) == wb.tr_table.rowCount() == wb.bi_table.rowCount() == 4
+    assert wb.tr_table.item(3, 3).text() == "第4句发言"
+    assert wb.bi_table.item(3, 2).text() == "Sentence 4"
+    assert wb.bi_table.item(0, 2).text() == "手工校对译文"
+    assert all(wb.bi_table.cellWidget(i, 3) is widgets_before[i] for i in range(3))
+
+    changed = segment(2, "已更正的发言")
+    changed["cleaned_text"] = "已更正的发言"
+    changed["translated_text"] = "Corrected sentence"
+    wb._merge_incoming([changed])
+    assert wb.tr_table.item(1, 3).text() == "已更正的发言"
+    assert wb.bi_table.item(1, 2).text() == "Corrected sentence"
+    assert wb.bi_table.item(0, 2).text() == "手工校对译文"
+    assert wb.bi_table.cellWidget(0, 3) is widgets_before[0]
+    wb.shutdown()

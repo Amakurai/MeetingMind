@@ -471,7 +471,7 @@ class VoiceQADialog(QDialog):
 
     def _confirm_voice(self) -> bool:
         target = str(self._settings.get("asr_target") or "")
-        if target.startswith("openai_whisper|"):
+        if target.startswith(("openai_whisper|", "doubao_asr|")):
             return confirm_dialog(self, "使用云端识别？", f"提问录音将发送到 {target.partition('|')[2]} 识别。", yes_text="继续")
         if self._settings and not asr_available(self._settings):
             toast_warning(self, "语音未配置，请用文字提问")

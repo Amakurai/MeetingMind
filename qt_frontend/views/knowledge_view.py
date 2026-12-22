@@ -45,7 +45,7 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
-from qt_frontend.api_client import BackendClient
+from qt_frontend.api_client import BackendClient, run_parallel
 from qt_frontend.theme import (
     MINUTES_STATUS_LABELS,
     RAG_SOURCE_LABELS,
@@ -316,13 +316,14 @@ class KnowledgeInterface(QWidget):
         self._in_flight_mutation_seq = req_seq
 
         def _fetch():
-            orgs = self._client.list_organizations()
-            docs = self._client.list_knowledge_docs()
-            mins = self._client.list_admin_minutes()
-            glos = self._client.list_glossary()
-            tpls = self._client.list_templates()
-            stats = self._client.get_knowledge_stats()
-            return orgs, docs, mins, glos, tpls, stats
+            return run_parallel(
+                self._client.list_organizations,
+                self._client.list_knowledge_docs,
+                self._client.list_admin_minutes,
+                self._client.list_glossary,
+                self._client.list_templates,
+                self._client.get_knowledge_stats,
+            )
 
         def _ok(res) -> None:
             if request_id != self._fetch_id:
@@ -518,11 +519,13 @@ class KnowledgeInterface(QWidget):
                 )
 
     def _render_all_tables(self, reset_page: bool = False) -> None:
-        self._dirty_tabs.clear()
-        self._render_docs(reset_page)
-        self._render_minutes(reset_page)
-        self._render_glossary(reset_page)
-        self._render_templates(reset_page)
+        # Build the visible tab plus the lightweight glossary summary immediately.
+        # Historical minutes and templates stay deferred until their first visit.
+        current = self.stack.currentIndex()
+        self._dirty_tabs = {idx: False for idx in range(4) if idx not in (current, 2)}
+        self._render_tab(current, reset_page=reset_page)
+        if current != 2:
+            self._render_glossary(reset_page=reset_page)
 
     @staticmethod
     def _action_cell(on_edit, on_del) -> QWidget:

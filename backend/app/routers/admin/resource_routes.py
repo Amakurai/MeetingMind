@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import csv
+import io
 import json
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -102,7 +104,10 @@ def _validate_organization_ref(db: Session, organization_id: Optional[int]) -> N
 # ---------------------------------------------------------------------------
 @router.get("/api/admin/organizations", response_model=list[OrganizationRead])
 def list_organizations(
+    response: Response,
     q: Optional[str] = Query(default=None),
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[OrganizationRead]:
     query = db.query(Organization)
@@ -115,7 +120,12 @@ def list_organizations(
                 Organization.description.ilike(like),
             )
         )
-    rows = query.order_by(Organization.id.asc()).all()
+    total = query.count()
+    response.headers["X-Total-Count"] = str(total)
+    ordered = query.order_by(Organization.id.asc())
+    if limit is not None:
+        ordered = ordered.offset(offset).limit(limit)
+    rows = ordered.all()
     return [OrganizationRead.model_validate(r) for r in rows]
 
 
@@ -409,4 +419,58 @@ def delete_participant(participant_id: int, db: Session = Depends(get_db)) -> di
     db.commit()
     _invalidate_rag_cache()
     return {"deleted": True, "id": participant_id}
+
+
+@router.post("/api/admin/participants/import-csv")
+async def import_participants_csv(
+    file: UploadFile = File(...),
+    organization_id: Optional[int] = Form(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Bulk import participants from CSV (columns: name, email, role_title, department, aliases, expertise)."""
+    _validate_organization_ref(db, organization_id)
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传 CSV 文件为空")
+    try:
+        content = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        content = raw.decode("gb18030", errors="replace")
+    reader = csv.DictReader(io.StringIO(content))
+    existing_keys = {
+        ((r[0] or "").strip().lower(), (r[1] or "").strip().lower())
+        for r in db.query(Participant.name, Participant.email).all()
+    }
+    created = 0
+    skipped = 0
+    for row in reader:
+        norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        name = norm.get("name") or norm.get("姓名") or ""
+        email = norm.get("email") or norm.get("邮箱") or ""
+        if not name or (name.lower(), email.lower()) in existing_keys:
+            skipped += 1
+            continue
+        db.add(
+            Participant(
+                name=name[:120],
+                email=email[:200],
+                role_title=(norm.get("role_title") or norm.get("职位") or norm.get("角色") or "")[:120],
+                department=(norm.get("department") or norm.get("部门") or "")[:120],
+                aliases=norm.get("aliases") or norm.get("别名") or "",
+                expertise=norm.get("expertise") or norm.get("专长") or "",
+                organization_id=organization_id,
+            )
+        )
+        existing_keys.add((name.lower(), email.lower()))
+        created += 1
+    db.commit()
+    if created:
+        _invalidate_rag_cache()
+    return {
+        "imported": created,
+        "created": created,
+        "updated": 0,
+        "skipped": skipped,
+        "total_rows": created + skipped,
+    }
 

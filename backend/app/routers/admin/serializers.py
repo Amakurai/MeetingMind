@@ -82,11 +82,12 @@ from app.schemas.api_schemas import (
 
 
 class ExtendedHealthResponse(HealthResponse):
-    """Health response extending HealthResponse with desktop packaging metadata."""
+    """Health response extending HealthResponse with desktop packaging & database dialect metadata."""
 
     desktop_mode: bool = False
     data_dir: str = ""
     db_size_bytes: int = 0
+    db_dialect: str = "sqlite"
     app_version: str = ""
 
 
@@ -108,9 +109,18 @@ def _invalidate_rag_cache() -> None:
 
 
 def _get_active_db_size_bytes(db: Session) -> int:
-    """Return active SQLite database file size in bytes (0 if in-memory or missing)."""
+    """Return active database size in bytes (supports both SQLite files and MySQL schemas)."""
     try:
         bind = db.get_bind()
+        dialect_name = str(bind.dialect.name).lower() if bind is not None else ""
+        if "mysql" in dialect_name:
+            val = db.execute(
+                text(
+                    "SELECT COALESCE(SUM(data_length + index_length), 0) "
+                    "FROM information_schema.tables WHERE table_schema = DATABASE()"
+                )
+            ).scalar()
+            return int(val or 0)
         db_name = getattr(getattr(bind, "url", None), "database", None)
         if db_name and db_name != ":memory:":
             candidate = Path(db_name)
@@ -125,6 +135,31 @@ def _get_active_db_size_bytes(db: Session) -> int:
     except Exception:
         pass
     return 0
+
+
+def _record_admin_audit(db: Session, action: str, summary: str, detail: dict[str, Any] | None = None) -> None:
+    """Persist an admin CRUD audit entry into AgentRunLog without failing the main operation."""
+    try:
+        db.add(
+            AgentRunLog(
+                meeting_id=None,
+                task_type="admin_audit",
+                status="completed",
+                input_summary=action[:300],
+                output_summary=summary[:500],
+                tool_traces_json=json.dumps(
+                    [{"step": 1, "tool": action, "status": "completed", "summary": summary, "detail": detail or {}}],
+                    ensure_ascii=False,
+                ),
+                created_at=utc_now(),
+            )
+        )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +222,7 @@ def _serialize_meeting(
         audio_file_path=meeting.audio_file_path,
         audio_duration_sec=meeting.audio_duration_sec,
         scheduled_start=meeting.scheduled_start,
+        duration_min=int(getattr(meeting, "duration_min", None) or 60),
         created_at=meeting.created_at,
         updated_at=meeting.updated_at,
         organization_name=meeting.organization.name if meeting.organization else None,
@@ -331,13 +367,20 @@ def _sync_meeting_participants(
 
 def _build_settings_response(raw: dict[str, str]) -> SystemSettingsRead:
     extra = {k: v for k, v in raw.items() if k not in SETTING_KEYS}
+    smtp_host = raw.get("smtp_host", "").strip()
+    smtp_user = raw.get("smtp_username", "").strip()
+    smtp_pass = raw.get("smtp_password", "").strip()
     return SystemSettingsRead(
-        # Keys are write-only. UI clients use has_* for their placeholders.
+        # Keys & passwords are write-only. UI clients use has_* for their placeholders.
         llm_base_url=raw.get("llm_base_url", "https://api.openai.com/v1"),
         llm_model=raw.get("llm_model", "gpt-4o-mini"),
+        embedding_provider=raw.get("embedding_provider", "auto") or "auto",
         embedding_base_url=raw.get("embedding_base_url", ""),
-        embedding_model=raw.get("embedding_model", "text-embedding-3-small"),
+        embedding_model=raw.get("embedding_model", "gemini-embedding-001"),
+        rerank_base_url=raw.get("rerank_base_url", ""),
+        rerank_model=raw.get("rerank_model", "BAAI/bge-reranker-v2-m3"),
         asr_mode=raw.get("asr_mode", "local"),
+        asr_app_id=raw.get("asr_app_id", ""),
         has_offline_model=bundled_model() is not None,
         offline_translation_pairs=[
             f"{src}-{dst}" for src, dst in (("zh", "en"), ("en", "zh")) if model_path(src, dst)
@@ -345,11 +388,20 @@ def _build_settings_response(raw: dict[str, str]) -> SystemSettingsRead:
         asr_target=recognition_target(raw),
         asr_base_url=raw.get("asr_base_url", "https://api.openai.com/v1"),
         asr_model=raw.get("asr_model", "whisper-1"),
+        tts_voice=raw.get("tts_voice", "zh-CN-XiaoxiaoNeural") or "zh-CN-XiaoxiaoNeural",
+        smtp_host=smtp_host,
+        smtp_port=raw.get("smtp_port", "465") or "465",
+        smtp_username=smtp_user,
+        smtp_from=raw.get("smtp_from", ""),
+        smtp_use_tls=raw.get("smtp_use_tls", "true") or "true",
         default_language=raw.get("default_language", "zh"),
         default_target_language=raw.get("default_target_language", "en"),
         has_llm_api_key=bool(raw.get("llm_api_key", "").strip()),
         has_embedding_api_key=bool(raw.get("embedding_api_key", "").strip()),
+        has_rerank_api_key=bool(raw.get("rerank_api_key", "").strip()),
         has_asr_api_key=bool(raw.get("asr_api_key", "").strip()),
+        has_smtp_password=bool(smtp_pass),
+        has_smtp_configured=bool(smtp_host and smtp_user and smtp_pass),
         extra=extra,
     )
 
@@ -426,7 +478,7 @@ def _find_room_schedule_conflict(
     if room_id is None or scheduled_start is None:
         return None
     start = _normalize_dt_naive(scheduled_start)
-    slot_sec = max(float(duration_sec or 0.0), 3600.0)
+    slot_sec = max(float(duration_sec or 0.0), 300.0)
     end = start + timedelta(seconds=slot_sec)
 
     query = db.query(Meeting).filter(
@@ -441,7 +493,8 @@ def _find_room_schedule_conflict(
         if other.scheduled_start is None:
             continue
         other_start = _normalize_dt_naive(other.scheduled_start)
-        other_end = other_start + timedelta(seconds=max(float(other.audio_duration_sec or 0.0), 3600.0))
+        other_dur = max(float((getattr(other, "duration_min", None) or 60) * 60), float(other.audio_duration_sec or 0.0))
+        other_end = other_start + timedelta(seconds=other_dur)
         if other_start < end and start < other_end:
             return other
     return None

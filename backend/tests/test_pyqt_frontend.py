@@ -138,6 +138,10 @@ def test_main_window_loads_meetings_navigates_and_toggles_theme(qtbot, live_pyqt
         win.admin_view.objectName(),
     }
     assert len(names) == 4 and all(names)
+    # Heavyweight workspaces stay unbuilt until their first navigation.
+    assert win.workbench_view.is_built is False
+    assert win.knowledge_view.is_built is False
+    assert win.admin_view.is_built is False
 
     # Meetings lobby loads seeded rows via QThread
     qtbot.waitUntil(lambda: win.meetings_view.table.rowCount() >= 6, timeout=8000)
@@ -147,6 +151,7 @@ def test_main_window_loads_meetings_navigates_and_toggles_theme(qtbot, live_pyqt
     win.switchTo(win.knowledge_view)
     qtbot.waitUntil(lambda: win.knowledge_view.docs_table.rowCount() >= 1, timeout=8000)
     assert win.knowledge_view.glos_table.rowCount() >= 1
+    assert win.knowledge_view.is_built is True
 
     # Navigate to Admin & Data Insights Center
     win.switchTo(win.admin_view)
@@ -162,6 +167,69 @@ def test_main_window_loads_meetings_navigates_and_toggles_theme(qtbot, live_pyqt
     assert isDarkTheme() is initial_dark
 
     win.close()
+
+
+def test_lazy_views_build_on_demand_and_inherit_current_theme(qtbot, live_pyqt_server: str) -> None:
+    """Theme changes must not force hidden pages to build, yet a later build uses the active palette."""
+    from qfluentwidgets import isDarkTheme
+    from qt_frontend.main_window import MeetingMindMainWindow
+
+    win = MeetingMindMainWindow(live_pyqt_server, dark=False, auto_load=False)
+    qtbot.addWidget(win)
+    try:
+        assert not win.knowledge_view.is_built
+        win.toggle_app_theme()
+        assert not win.knowledge_view.is_built
+        assert isDarkTheme() is True
+
+        win.switchTo(win.knowledge_view)
+        assert win.knowledge_view.is_built is True
+        assert "#1E2025" in win.knowledge_view.built_view().styleSheet()
+        qtbot.waitUntil(lambda: win.knowledge_view.docs_table.rowCount() >= 1, timeout=8000)
+        assert win.knowledge_view.mins_table.rowCount() == 0
+
+        win.knowledge_view.tabs.setCurrentItem("minutes")
+        win.knowledge_view.stack.setCurrentIndex(1)
+        qtbot.waitUntil(lambda: win.knowledge_view.mins_table.rowCount() >= 1, timeout=4000)
+    finally:
+        win.close()
+
+
+def test_lobby_filter_reuses_row_widgets_and_routes_current_meeting(qtbot, live_pyqt_server: str) -> None:
+    """Filtering must update pooled rows in place while action buttons follow the new row data."""
+    from qt_frontend.api_client import BackendClient
+    from qt_frontend.views.meetings_view import MeetingsInterface
+
+    client = BackendClient(live_pyqt_server)
+    try:
+        view = MeetingsInterface(client)
+        qtbot.addWidget(view)
+        view.refresh_data()
+        qtbot.waitUntil(lambda: view.table.rowCount() >= 6, timeout=8000)
+        assert len(view._meeting_rows) == 6
+        actions_before = view.table.cellWidget(0, 7)
+        first = view._meetings[0]
+
+        view.search_edit.setText(str(first["title"]))
+        visible = [row for row in range(view.table.rowCount()) if not view.table.isRowHidden(row)]
+        assert visible == [0]
+        assert view.table.item(0, 0).text() == first["title"]
+        assert view.table.cellWidget(0, 7) is actions_before
+
+        selected: list[int] = []
+        view.meeting_selected.connect(selected.append)
+        view._meeting_rows[0]["open_btn"].click()
+        assert selected == [int(first["id"])]
+        assert int(view._meeting_rows[0]["edit_btn"].property("meeting_id")) == int(first["id"])
+
+        view.search_edit.setText("")
+        visible = [row for row in range(view.table.rowCount()) if not view.table.isRowHidden(row)]
+        assert len(visible) == len(view._meetings) >= 6
+        assert view.table.cellWidget(0, 7) is actions_before
+        view.shutdown()
+        view.close()
+    finally:
+        client.close()
 
 
 def test_workbench_sse_minutes_and_floating_caption(qtbot, live_pyqt_server: str) -> None:
@@ -551,6 +619,7 @@ def test_module_switch_optimizations_and_lazy_rendering(qtbot, live_pyqt_server:
 
         # Hidden admin tabs are lazily deferred until visited
         assert 1 in win.admin_view._dirty_tabs
+        assert win.admin_view._built_tabs == {0}
         for key, idx, table_attr in (
             ("rooms", 1, "room_table"),
             ("participants", 2, "part_table"),
@@ -562,7 +631,16 @@ def test_module_switch_optimizations_and_lazy_rendering(qtbot, live_pyqt_server:
             win.admin_view.pivot.setCurrentItem(key)
             win.admin_view.stack.setCurrentIndex(idx)
             assert idx not in win.admin_view._dirty_tabs
+            assert idx in win.admin_view._built_tabs
             assert getattr(win.admin_view, table_attr).rowCount() >= 1
+        win.admin_view.pivot.setCurrentItem("settings")
+        win.admin_view.stack.setCurrentIndex(7)
+        assert 7 in win.admin_view._built_tabs
+        assert win.admin_view.db_info_lbl.text().startswith("应用版本")
+        win.admin_view.llm_model.setText("unsaved-local-edit")
+        win.admin_view.stack.setCurrentIndex(0)
+        win.admin_view.stack.setCurrentIndex(7)
+        assert win.admin_view.llm_model.text() == "unsaved-local-edit"
 
         # Revisiting views without mutations skips redundant refresh_data calls
         calls = {"meetings": 0, "knowledge": 0, "admin": 0}

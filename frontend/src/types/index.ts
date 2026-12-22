@@ -12,6 +12,7 @@ export interface HealthInfo {
   version?: string;
   app_version?: string;
   database?: string;
+  db_dialect?: string;
   loaded_routers?: string[];
   port?: number;
   environment?: string;
@@ -93,6 +94,7 @@ export interface Meeting {
   audio_file_path?: string | null;
   audio_duration_sec?: number | null;
   scheduled_start?: string | null;
+  duration_min?: number;
   created_at?: string;
   updated_at?: string;
   organization_name?: string | null;
@@ -245,8 +247,31 @@ export interface KnowledgeDocument {
   content: string;
   tags?: string | null;
   source_filename?: string | null;
+  stored_file_path?: string | null;
+  has_attachment?: boolean;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface KnowledgeChunkPreview {
+  chunk_id: string;
+  index: number;
+  length: number;
+  text: string;
+  has_embedding: boolean;
+  embedding_dim: number;
+}
+
+export interface KnowledgeDocumentChunksResponse {
+  document_id: number;
+  title: string;
+  source_filename?: string | null;
+  has_attachment: boolean;
+  embedding_provider: string;
+  embedding_model: string;
+  total_chunks: number;
+  vectorized_chunks: number;
+  chunks: KnowledgeChunkPreview[];
 }
 
 export interface GlossaryTerm {
@@ -353,6 +378,11 @@ export interface KnowledgeStats {
   template_by_scene?: { scene_type: string; count: number }[];
   avg_chunk_length?: number;
   scoring_mode?: string;
+  embedding_provider?: string;
+  embedding_model?: string;
+  rerank_enabled?: boolean;
+  vectorized_chunks?: number;
+  vector_coverage_pct?: number;
 }
 
 export interface DashboardStats {
@@ -428,17 +458,32 @@ export interface SystemSettings {
   llm_base_url: string;
   llm_api_key?: string;
   llm_model: string;
+  embedding_provider?: string;
   embedding_base_url?: string;
   embedding_api_key?: string;
   embedding_model?: string;
   has_embedding_api_key?: boolean;
+  rerank_api_key?: string;
+  rerank_base_url?: string;
+  rerank_model?: string;
+  has_rerank_api_key?: boolean;
   asr_mode: string;
+  asr_app_id?: string;
   asr_base_url?: string;
   asr_api_key?: string;
   asr_model?: string;
   has_asr_api_key?: boolean;
   has_llm_api_key?: boolean;
   has_offline_model?: boolean;
+  tts_voice?: string;
+  smtp_host?: string;
+  smtp_port?: string;
+  smtp_username?: string;
+  smtp_password?: string;
+  smtp_from?: string;
+  smtp_use_tls?: string;
+  has_smtp_password?: boolean;
+  has_smtp_configured?: boolean;
   default_language?: string;
   default_target_language?: string;
 }

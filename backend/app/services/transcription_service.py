@@ -682,18 +682,37 @@ def transcribe_uploaded_audio(
             else:
                 first = int(existing.with_entities(func.max(TranscriptSegment.seq_no)).scalar() or 0) + 1
 
-            # Whisper does not identify speakers. Only a single explicitly
-            # supplied speaker is an attribution, never cycle participants.
+            # Use provider-supplied speaker diarization when available (e.g. Doubao ASR);
+            # otherwise only a single explicitly supplied speaker hint is attributed.
             hints = _split_csv_hints(speaker_hints)
-            speaker = hints[0] if len(hints) == 1 else "未标注"
-            participant_id = resolve_participant_id(db, meeting, speaker) if len(hints) == 1 else None
-            created = [
-                TranscriptSegment(
-                    meeting_id=meeting_id, seq_no=first + index, speaker_name=speaker,
-                    participant_id=participant_id, source="whisper", **segment,
+            default_speaker = hints[0] if len(hints) == 1 else "未标注"
+            default_pid = resolve_participant_id(db, meeting, default_speaker) if len(hints) == 1 else None
+            diarized_map: dict[str, tuple[str, Optional[int]]] = {}
+            created = []
+            for index, raw_segment in enumerate(result.segments):
+                seg_data = dict(raw_segment)
+                detected_speaker = str(seg_data.pop("speaker_name", "") or "").strip()
+                if detected_speaker:
+                    if detected_speaker not in diarized_map:
+                        hint_idx = len(diarized_map)
+                        mapped_name = hints[hint_idx] if hint_idx < len(hints) else detected_speaker
+                        diarized_map[detected_speaker] = (
+                            mapped_name,
+                            resolve_participant_id(db, meeting, mapped_name),
+                        )
+                    seg_speaker, seg_pid = diarized_map[detected_speaker]
+                else:
+                    seg_speaker, seg_pid = default_speaker, default_pid
+                created.append(
+                    TranscriptSegment(
+                        meeting_id=meeting_id,
+                        seq_no=first + index,
+                        speaker_name=seg_speaker,
+                        participant_id=seg_pid,
+                        source="whisper",
+                        **seg_data,
+                    )
                 )
-                for index, segment in enumerate(result.segments)
-            ]
             db.add_all(created)
             db.flush()
 
@@ -1065,6 +1084,52 @@ def update_transcript_segment(
     return TranscriptSegmentRead.model_validate(segment)
 
 
+def _append_live_wav_recording(db: Session, meeting: Meeting, chunk_path: Path) -> None:
+    """Append PCM WAV chunk frames to a meeting's live recording without overwriting an existing uploaded file."""
+    live_name = f"meeting_{meeting.id}_live.wav"
+    existing_path = (meeting.audio_file_path or "").strip()
+    if existing_path and Path(existing_path).name != live_name:
+        return  # Never overwrite an already-attached uploaded recording
+    try:
+        with wave.open(str(chunk_path), "rb") as src_w:
+            params = src_w.getparams()
+            frames = src_w.readframes(src_w.getnframes())
+            if not frames or not params.framerate:
+                return
+        uploads_dir = get_uploads_dir()
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = (uploads_dir / live_name).resolve()
+        if dest_path.is_file():
+            with wave.open(str(dest_path), "rb") as old_w:
+                old_params = old_w.getparams()
+                old_frames = old_w.readframes(old_w.getnframes())
+            if (
+                old_params.nchannels == params.nchannels
+                and old_params.sampwidth == params.sampwidth
+                and old_params.framerate == params.framerate
+            ):
+                combined = old_frames + frames
+            else:
+                combined = frames
+        else:
+            combined = frames
+        tmp_dest = uploads_dir / f".tmp_{live_name}"
+        with wave.open(str(tmp_dest), "wb") as out_w:
+            out_w.setnchannels(params.nchannels)
+            out_w.setsampwidth(params.sampwidth)
+            out_w.setframerate(params.framerate)
+            out_w.writeframes(combined)
+        tmp_dest.replace(dest_path)
+        frame_bytes = max(1, params.nchannels * params.sampwidth)
+        total_sec = round(len(combined) / (frame_bytes * params.framerate), 2)
+        meeting.audio_file_path = dest_path.as_posix()
+        meeting.audio_duration_sec = total_sec
+        meeting.updated_at = utc_now()
+        db.commit()
+    except Exception as exc:
+        logger.debug("Live WAV append skipped: %s", exc)
+
+
 def transcribe_live_audio_chunk(
     db: Session,
     meeting: Meeting,
@@ -1076,7 +1141,7 @@ def transcribe_live_audio_chunk(
     auto_translate: bool = True,
     offset_sec: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Recognize an incremental microphone audio chunk without overwriting meeting.audio_file_path."""
+    """Recognize an incremental microphone audio chunk and persist live WAV audio when no recording exists."""
     ext = normalize_audio_extension(filename, content_type)
     if ext not in ALLOWED_AUDIO_EXTENSIONS:
         raise ValueError("不支持的音频格式")
@@ -1150,6 +1215,8 @@ def transcribe_live_audio_chunk(
         if items
         else []
     )
+    if created and ext == ".wav":
+        _append_live_wav_recording(db, meeting, chunk_path)
     return {
         "status": "transcribed" if created else "no_speech",
         "engine": result.engine,

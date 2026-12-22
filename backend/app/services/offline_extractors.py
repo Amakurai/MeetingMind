@@ -101,7 +101,7 @@ _DECISION = re.compile(
     r"\bdecision\s*:", re.I,
 )
 _TENTATIVE = re.compile(
-    r"[?？]|是否|能否|要不要|尚未|并未|没有|还没|未曾|不确定|不批准|未批准|未决定|未达成|未定稿|"
+    r"[?？]|是否|能否|要不要|尚未|并未|没有(?!异议|反对|意见|分歧|问题|阻)|还没|未曾|不确定|不批准|未批准|未决定|未达成|未定稿|"
     r"未通过|待定|待确认|待批准|再讨论|建议|考虑|如果|假如|可能|拟议|尚待|"
     r"(?:需要|准备|尚无|尚待|未作出|再|请|将|如何|等待)(?:做出|作出)?决定|"
     r"\b(?:if|whether|might|maybe|perhaps|considering|pending|undecided|(?:has|have|was|were)n['’]t)\b|"

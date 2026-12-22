@@ -6,12 +6,12 @@ MeetingMind 是一套面向日常项目会议、技术培训课程与客户访�
 
 ## 核心功能
 
-- **原生桌面工作台与可选 Web 前端**：默认基于 PyQt6 与 PyQt6-Fluent-Widgets 构建 Windows 桌面界面，内置 FastAPI 与 SQLite 后端；支持浅色/深色主题、全局搜索（`Ctrl+K`）、新建会议（`Ctrl+N`）、页面切换（`Ctrl+1` ~ `Ctrl+4`）以及使用指南（`F1`）。同时保留 React + TypeScript 网页前端。
-- **语音转写与实时字幕**：支持 16 kHz 单声道 PCM 麦克风采集与静音跳过分片提交，经 WebSocket 同步至悬浮字幕窗口。支持 WAV、MP3、M4A、OGG、WEBM 和 FLAC 上传，支持 SRT、TXT 与 JSON 导出。
-- **统一知识库与混合检索**：索引项目资料、历史纪要、专业术语表、参会人档案和会议模板五类来源，支持 PDF 与 DOCX 解析抽取，采用 BM25 与 TF-IDF 余弦组合打分，并支持配置外部 Embedding 服务精排。
-- **纪要流水线与会议问答**：按“转写整理 → 术语纠偏 → 知识检索 → 纪要生成 → 待办抽取”五阶段通过 SSE 推送进度。无外部文本模型时使用本地规则与只读 SQL 查询降级；配置 OpenAI 兼容服务后可启用大模型推理与工具调用。
-- **版本修订与待办闭环**：支持卡片与 Markdown 双模式编辑，保存后自动生成不可变快照，支持双版本 Diff、回滚、归档入库与 Markdown/HTML 报告导出；任务状态与历史纪要快照分离维护。
-- **后台管理与系统设置**：维护组织架构、会议室（含排期冲突检测）、参会人、会议、纪要与待办事项，提供统计图表、Agent 调用审计与动态模型配置。
+- **原生桌面工作台与可选 Web 前端**：默认基于 PyQt6 与 PyQt6-Fluent-Widgets 构建 Windows 桌面界面，内置 FastAPI，同时支持 **MySQL 8.0**（通过 `.env` 一键切换，附带无损迁移脚本）与零配置 SQLite；支持浅色/深色主题、全局搜索（`Ctrl+K`）、新建会议（`Ctrl+N`）、页面切换（`Ctrl+1` ~ `Ctrl+4`）以及使用指南（`F1`）。同时提供经过精简优化的 React + TypeScript 网页前端。
+- **语音转写、实时同传与神经语音播报**：支持 16 kHz 单声道 PCM 麦克风采集与静音跳过分片提交，实时录音自动持久化为 `meeting_{id}_live.wav`，经 WebSocket 双工音视频帧同步至悬浮字幕/同传大屏；支持豆包 ASR 说话人分离、WAV/MP3/M4A/OGG/WEBM/FLAC 上传、SRT/TXT/JSON 导出，以及基于 `edge-tts` 的自然人声问答播报（`POST /api/asr/tts`）。
+- **统一知识库与 Google Gemini 向量混合 RAG**：索引项目资料、历史纪要、专业术语表、参会人档案和会议模板五类来源；支持 `.pdf`、`.docx`、`.xlsx`、`.pptx`、`.md`/`.txt`/`.csv` 文件解析、原文件持久化下载、切片与向量化预览及术语 CSV 批量导入；采用 **Google Gemini 原生向量模型（`gemini-embedding-001` / `:batchEmbedContents`）** 持久化全库向量 + **BM25 + TF-IDF + 全库稠密向量 RRF 混合召回**，并支持外部 Rerank 精排 API。
+- **纪要流水线、长会议 Map-Reduce 与邮件直发**：按“转写整理 → 术语纠偏 → 知识检索 → 纪要生成（含长会议 Map-Reduce 归并 & 事实时间戳核验） → 待办抽取”五阶段通过 SSE 推送进度，并封装 9 工具自主编排 Agent；支持通过后台配置的 SMTP 直接发送跟进邮件或导出标准 `.eml`。
+- **版本修订与待办闭环**：支持卡片与 Markdown 双模式编辑、独立「历史版本」全量快照预览/Diff/回滚、归档入库、Markdown/HTML 报告导出及待办 CSV 导出。
+- **后台管理与系统设置**：维护组织架构（含层级树）、会议室（含基于 `duration_min` 的排期冲突检测与日程总览）、参会人（支持 CSV 批量导入）、会议模板、会议、纪要与待办事项，提供统计图表、Agent 运行审计、MySQL 数据库状态面板与动态模型/SMTP 配置。
 
 ## 系统架构
 
@@ -95,15 +95,26 @@ MeetingMind 是一套面向日常项目会议、技术培训课程与客户访�
 
 > 示例音频由 Windows SAPI 离线语音合成，可通过 `python scripts\generate_demo_speech.py` 重新生成。后台“重置数据”会清空当前工作区，执行前请退出程序并备份完整数据目录（含 `data` 与 `uploads`）。
 
-## 外部模型与环境变量
+## 数据库切换（MySQL 8.0）与环境变量
 
-在「后台管理 → 系统设置」中可分别配置 LLM、Embedding 与 ASR 参数并测试连通性；设置接口不回显明文密钥。也支持以下环境变量：
+系统支持 **MySQL 8.0**（推荐生产/演示部署）与零配置 SQLite 自动回退：
 
+1. 复制项目根目录的 `.env.example` 为 `.env`，填入 `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`（或直接设置 `DATABASE_URL=mysql+pymysql://root:密码@127.0.0.1:3306/meetingmind?charset=utf8mb4`）。启动时后端将自动建库建表。
+2. 如需将已有 SQLite 数据无损迁移到 MySQL 8.0，运行：
+   ```powershell
+   python scripts/migrate_sqlite_to_mysql.py
+   ```
+
+在「后台管理 → 系统设置」中可分别配置 LLM、Google Gemini Embedding（推荐 `gemini-embedding-001`）、Rerank 精排、ASR、edge-tts 音色与 SMTP 邮件发信参数并测试连通性；设置接口不回显明文密钥。也支持以下环境变量：
+
+- `DATABASE_URL` 或 `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`
 - `MEETINGMIND_DATA_DIR` / `MEETINGMIND_SKIP_SEED`
 - `MEETINGMIND_HOST`（默认 `127.0.0.1`） / `MEETINGMIND_PORT`（默认 `18080`）
 - `LLM_API_KEY` / `OPENAI_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`
-- `EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`
-- `ASR_MODE`（`local`、`openai_whisper`、`faster_whisper`）、`ASR_API_KEY`、`ASR_BASE_URL`、`ASR_MODEL`
+- `GEMINI_API_KEY` / `EMBEDDING_API_KEY`、`EMBEDDING_PROVIDER`（`auto`/`gemini`/`openai`）、`EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`（默认 `gemini-embedding-001`）
+- `RERANK_API_KEY`、`RERANK_BASE_URL`、`RERANK_MODEL`
+- `ASR_MODE`（`doubao_asr`、`openai_whisper`、`local`、`faster_whisper`）、`ASR_API_KEY`、`ASR_BASE_URL`、`ASR_MODEL`
+- `SMTP_HOST`、`SMTP_PORT`、`SMTP_USERNAME`、`SMTP_PASSWORD`、`SMTP_FROM`、`TTS_VOICE`
 - `MEETINGMIND_OFFLINE_MODEL_DIR`、`MEETINGMIND_TRANSLATION_DIR`
 
 ## 自动化测试

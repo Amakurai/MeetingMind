@@ -13,6 +13,7 @@ import {
   ExternalLink,
   Eye,
   Code2,
+  Send,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { EmailDraft, Participant } from '../types';
@@ -47,6 +48,7 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [deleting, setDeleting] = useState(false);
+  const [sendingEmail, setSendingEmail] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [drafts, setDrafts] = useState<EmailDraft[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -186,6 +188,9 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
     setRecipients(d.recipients || '');
     setSubject(d.subject || '');
     setBody(d.body_markdown || '');
+    if (d.language === 'zh' || d.language === 'en' || d.language === 'bilingual') {
+      setLanguage(d.language);
+    }
   };
 
   const toggleRecipientEmail = (email: string) => {
@@ -225,6 +230,26 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
       notify(res.path ? `标准邮件文件已保存至：${res.path}` : '已导出标准 .eml 邮件文件', 'success');
     } else {
       notify(res.error || '导出 .eml 失败', 'error');
+    }
+  };
+
+  const handleSendSmtp = async () => {
+    if (!activeId || savingRef.current || sendingEmail) return;
+    if (hasEdits) {
+      const saved = await handleSave();
+      if (!saved) return;
+    }
+    setSendingEmail(true);
+    try {
+      const res = await api.sendEmailDraft(meetingId, activeId);
+      if (res.draft) {
+        setDrafts((prev) => prev.map((d) => (d.id === res.draft.id ? res.draft : d)));
+      }
+      notify(res.message || '邮件已通过 SMTP 成功发送', 'success');
+    } catch (err) {
+      notify(`SMTP 发送失败：${(err as Error).message}`, 'error');
+    } finally {
+      setSendingEmail(false);
     }
   };
 
@@ -275,6 +300,16 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
                 >
                   {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
                   保存修改
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendSmtp()}
+                  disabled={saving || generating || deleting || sendingEmail}
+                  className="h-9 px-3 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                  title="通过后台配置的 SMTP 服务器直接发送该邮件"
+                >
+                  {sendingEmail ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  {activeDraft?.status === 'sent' ? '重新 SMTP 发送' : 'SMTP 直接发送'}
                 </button>
                 <button
                   type="button"
@@ -439,6 +474,11 @@ export const EmailDraftModal: React.FC<EmailDraftModalProps> = ({
                 <div className="flex items-center justify-between mb-1">
                   <label className="font-medium text-slate-700">
                     邮件正文 {hasEdits && <span className="text-amber-600 ml-1">· 有未保存修改</span>}
+                    {activeDraft?.status === 'sent' && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">
+                        已通过 SMTP 发送
+                      </span>
+                    )}
                   </label>
                   <button
                     type="button"

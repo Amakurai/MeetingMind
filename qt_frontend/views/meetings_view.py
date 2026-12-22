@@ -31,9 +31,9 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
-from qt_frontend.api_client import ApiError, BackendClient
+from qt_frontend.api_client import ApiError, BackendClient, run_parallel
 from qt_frontend.dialogs.meeting_dialog import MeetingEditDialog
-from qt_frontend.meeting_flow import asr_available, engine_description, sample_recording
+from qt_frontend.meeting_flow import asr_available, sample_recording
 from qt_frontend.theme import (
     LANG_LABELS,
     MEETING_STATUS_LABELS,
@@ -63,6 +63,7 @@ class MeetingsInterface(QWidget):
     meeting_selected = pyqtSignal(int)
     sample_requested = pyqtSignal(str)
     meeting_deleted = pyqtSignal(int)
+    open_settings_requested = pyqtSignal()
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -80,6 +81,7 @@ class MeetingsInterface(QWidget):
         self._last_loaded_at = 0.0
         self._in_flight_mutation_seq: int | None = None
         self._last_render_snapshot: Any = None
+        self._meeting_rows: list[dict[str, Any]] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
@@ -88,12 +90,7 @@ class MeetingsInterface(QWidget):
         # Top header
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        title_col.addWidget(TitleLabel("会议大厅", self))
-        self.engine_label = CaptionLabel("正在检查语音与翻译配置…", self)
-        title_col.addWidget(self.engine_label)
-        hdr.addLayout(title_col, 1)
+        hdr.addWidget(TitleLabel("会议大厅", self), 1)
 
         self.refresh_btn = PushButton(FIF.SYNC, "刷新", self)
         self.refresh_btn.clicked.connect(self.refresh_data)
@@ -115,11 +112,15 @@ class MeetingsInterface(QWidget):
         self.example_note.setWordWrap(True)
         copy.addWidget(self.example_note)
         row.addLayout(copy, 1)
+        self.config_ai_btn = PushButton(FIF.SETTING, "配置 AI 服务", example)
+        self.config_ai_btn.clicked.connect(self.open_settings_requested.emit)
+        self.config_ai_btn.hide()
         self.sample_text_btn = PushButton(FIF.DOCUMENT, "用示例文字", example)
         self.sample_audio_btn = PrimaryPushButton(FIF.PLAY, "识别示例录音", example)
         self.sample_text_btn.clicked.connect(lambda: self.sample_requested.emit("text"))
         self.sample_audio_btn.clicked.connect(lambda: self.sample_requested.emit("audio"))
         self.sample_audio_btn.setEnabled(False)
+        row.addWidget(self.config_ai_btn)
         row.addWidget(self.sample_text_btn)
         row.addWidget(self.sample_audio_btn)
         root.addWidget(example)
@@ -233,6 +234,20 @@ class MeetingsInterface(QWidget):
             return
         self.refresh_data()
 
+    def apply_settings(self, settings: dict[str, Any]) -> None:
+        self._settings = dict(settings or {})
+        ready = asr_available(self._settings) and sample_recording().is_file()
+        needs_ai_setup = (not ready) or (not bool(self._settings.get("has_llm_api_key")))
+        self.config_ai_btn.setVisible(needs_ai_setup)
+        self.sample_audio_btn.setEnabled(ready)
+        self.sample_audio_btn.setToolTip(
+            "用当前配置的语音识别服务处理 25 秒示例录音" if ready else "请先在系统设置中接入豆包语音或 OpenAI 语音服务"
+        )
+        self.example_note.setText(
+            "用 25 秒示例录音或示例文本新建会议，体验语音转写、AI 纪要、翻译与待办确认。"
+            if ready else "前往系统设置接入豆包语音与 LLM（DeepSeek / OpenAI 兼容），即可使用语音转写与 AI Agent 全流程；也可先用示例文字体验。"
+        )
+
     def refresh_data(self) -> None:
         self.refresh_btn.setEnabled(False)
         self._fetch_id += 1
@@ -242,12 +257,14 @@ class MeetingsInterface(QWidget):
         scene, status = self._scene_filter, self._status_filter
 
         def _fetch():
-            dash = self._client.get_dashboard()
-            meetings = self._client.list_meetings(
-                scene_type=scene or None,
-                status=status or None,
+            return run_parallel(
+                self._client.get_dashboard,
+                lambda: self._client.list_meetings(
+                    scene_type=scene or None,
+                    status=status or None,
+                ),
+                self._client.get_settings,
             )
-            return dash, meetings, self._client.get_settings()
 
         def _ok(res) -> None:
             if request_id != self._fetch_id:
@@ -255,15 +272,8 @@ class MeetingsInterface(QWidget):
             self._loaded_once = True
             self._loaded_mutation_seq = req_seq
             self._last_loaded_at = time.monotonic()
-            dash, meetings, self._settings = res
-            self.engine_label.setText(engine_description(self._settings))
-            ready = asr_available(self._settings) and sample_recording().is_file()
-            self.sample_audio_btn.setEnabled(ready)
-            self.sample_audio_btn.setToolTip("用当前识别服务处理 25 秒示例录音" if ready else "需要示例录音和可用的语音识别服务")
-            self.example_note.setText(
-                "用 25 秒示例录音或示例文本新建会议，快速体验转写、纪要、翻译与待办确认。"
-                if ready else "语音识别或示例音频不可用。用示例文字可直接体验纪要生成和待办确认。"
-            )
+            dash, meetings, settings = res
+            self.apply_settings(settings)
             total_m = int(dash.get("meetings", 0) or 0)
             total_min = int(dash.get("minutes", 0) or 0)
             cov = int(round((total_min / total_m) * 100)) if total_m > 0 else 0
@@ -344,42 +354,41 @@ class MeetingsInterface(QWidget):
         if snapshot == self._last_render_snapshot:
             return
         self._last_render_snapshot = snapshot
-        # Reset to 0 rows first so Qt cleanly destroys previous cellWidgets (prevents ghost badges on theme switch)
+        # Keep a small reusable row pool. Search and paging then only patch text
+        # and tags instead of destroying/recreating ~5 widgets on every keystroke.
         with freeze_table(self.table):
-            self.table.setRowCount(0)
-            self.table.setRowCount(len(rows))
+            self.table.clearSelection()
             for idx, m in enumerate(rows):
                 self.table.setRowHeight(idx, 48)
                 mid = int(m["id"])
+                row = self._ensure_meeting_row(idx)
 
-                title_item = QTableWidgetItem(str(m.get("title") or ""))
-                title_item.setData(Qt.ItemDataRole.UserRole, mid)
-                title_item.setToolTip(
+                row["title"].setText(str(m.get("title") or ""))
+                row["title"].setData(Qt.ItemDataRole.UserRole, mid)
+                row["title"].setToolTip(
                     str(m.get("title") or "") + (f"\n主持人：{m['host_name']}" if m.get("host_name") else "")
                 )
-                self.table.setItem(idx, 0, title_item)
 
                 scene = str(m.get("scene_type") or "meeting")
-                self.table.setCellWidget(
-                    idx, 1, self._wrap_cell(make_tag(SCENE_LABELS.get(scene, scene), "accent" if scene == "meeting" else "neutral"))
+                self._set_row_tag(
+                    row["scene"],
+                    SCENE_LABELS.get(scene, scene),
+                    "accent" if scene == "meeting" else "neutral",
                 )
 
                 st = str(m.get("status") or "scheduled")
                 tone = {"completed": "success", "in_progress": "accent", "archived": "neutral"}.get(st, "warning")
-                self.table.setCellWidget(idx, 2, self._wrap_cell(make_tag(MEETING_STATUS_LABELS.get(st, st), tone)))
+                self._set_row_tag(row["status"], MEETING_STATUS_LABELS.get(st, st), tone)
 
                 src_code = str(m.get("language") or "zh").upper()
                 tgt_code = str(m.get("target_language") or "en").upper()
-                lang_item = QTableWidgetItem(f"{src_code} → {tgt_code}")
-                lang_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.table.setItem(idx, 3, lang_item)
+                row["language"].setText(f"{src_code} → {tgt_code}")
 
                 org_room = " / ".join(x for x in [m.get("organization_name"), m.get("room_name")] if x) or "未指定"
-                self.table.setItem(idx, 4, QTableWidgetItem(org_room))
+                row["org_room"].setText(org_room)
 
-                time_item = QTableWidgetItem(format_datetime(m.get("scheduled_start") or m.get("created_at")))
-                time_item.setToolTip("排期时间" if m.get("scheduled_start") else "创建时间")
-                self.table.setItem(idx, 5, time_item)
+                row["time"].setText(format_datetime(m.get("scheduled_start") or m.get("created_at")))
+                row["time"].setToolTip("排期时间" if m.get("scheduled_start") else "创建时间")
 
                 t_cnt = int(m.get("transcript_count") or 0)
                 a_cnt = int(m.get("action_item_count") or 0)
@@ -389,26 +398,81 @@ class MeetingsInterface(QWidget):
                 progress = f"已生成 · {a_cnt} 项" if m.get("has_minutes") else (
                     f"转写 {t_cnt} 句" if t_cnt else ("已存录音" if m.get("audio_file_path") else "待录入")
                 )
-                progress_item = QTableWidgetItem(progress)
-                progress_item.setToolTip(meta)
-                self.table.setItem(idx, 6, progress_item)
+                row["progress"].setText(progress)
+                row["progress"].setToolTip(meta)
+                row["open_btn"].setProperty("meeting_id", mid)
+                row["edit_btn"].setProperty("meeting_id", mid)
+                row["del_btn"].setProperty("meeting_id", mid)
+                row["del_btn"].setProperty("meeting_title", str(m.get("title") or ""))
+                self.table.setRowHidden(idx, False)
+            for idx in range(len(rows), len(self._meeting_rows)):
+                self.table.setRowHidden(idx, True)
 
-                # Action buttons cell
-                act = QWidget(self.table)
-                act.setObjectName("TableCellWrap")
-                act_lay = QHBoxLayout(act)
-                act_lay.setContentsMargins(6, 4, 6, 4)
-                act_lay.setSpacing(4)
-                open_btn = make_cell_button("进入", act, height=28)
-                open_btn.clicked.connect(lambda _=False, x=mid: self.meeting_selected.emit(x))
-                edit_btn = make_cell_icon_button(FIF.EDIT, act, tooltip="编辑会议信息")
-                edit_btn.clicked.connect(lambda _=False, x=mid: self.open_edit_dialog(x))
-                del_btn = make_cell_icon_button(FIF.DELETE, act, tooltip="删除会议")
-                del_btn.clicked.connect(lambda _=False, x=mid, t=str(m.get("title") or ""): self._delete_meeting(x, t))
-                act_lay.addWidget(open_btn)
-                act_lay.addWidget(edit_btn)
-                act_lay.addWidget(del_btn)
-                self.table.setCellWidget(idx, 7, act)
+    def _ensure_meeting_row(self, idx: int) -> dict[str, Any]:
+        while len(self._meeting_rows) <= idx:
+            row_idx = len(self._meeting_rows)
+            self.table.insertRow(row_idx)
+            title = QTableWidgetItem()
+            language = QTableWidgetItem()
+            language.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            scene = make_tag("", "neutral")
+            status = make_tag("", "neutral")
+            act = QWidget(self.table)
+            act.setObjectName("TableCellWrap")
+            act_lay = QHBoxLayout(act)
+            act_lay.setContentsMargins(6, 4, 6, 4)
+            act_lay.setSpacing(4)
+            open_btn = make_cell_button("进入", act, height=28)
+            edit_btn = make_cell_icon_button(FIF.EDIT, act, tooltip="编辑会议信息")
+            del_btn = make_cell_icon_button(FIF.DELETE, act, tooltip="删除会议")
+            open_btn.clicked.connect(
+                lambda _=False, b=open_btn: self.meeting_selected.emit(int(b.property("meeting_id")))
+            )
+            edit_btn.clicked.connect(
+                lambda _=False, b=edit_btn: self.open_edit_dialog(int(b.property("meeting_id")))
+            )
+            del_btn.clicked.connect(
+                lambda _=False, b=del_btn: self._delete_meeting(
+                    int(b.property("meeting_id")),
+                    str(b.property("meeting_title") or ""),
+                )
+            )
+            act_lay.addWidget(open_btn)
+            act_lay.addWidget(edit_btn)
+            act_lay.addWidget(del_btn)
+
+            row = {
+                "title": title,
+                "scene": scene,
+                "status": status,
+                "language": language,
+                "org_room": QTableWidgetItem(),
+                "time": QTableWidgetItem(),
+                "progress": QTableWidgetItem(),
+                "open_btn": open_btn,
+                "edit_btn": edit_btn,
+                "del_btn": del_btn,
+            }
+            self.table.setItem(row_idx, 0, title)
+            self.table.setCellWidget(row_idx, 1, self._wrap_cell(scene))
+            self.table.setCellWidget(row_idx, 2, self._wrap_cell(status))
+            self.table.setItem(row_idx, 3, language)
+            self.table.setItem(row_idx, 4, row["org_room"])
+            self.table.setItem(row_idx, 5, row["time"])
+            self.table.setItem(row_idx, 6, row["progress"])
+            self.table.setCellWidget(row_idx, 7, act)
+            self._meeting_rows.append(row)
+        return self._meeting_rows[idx]
+
+    @staticmethod
+    def _set_row_tag(label: QWidget, text: str, tone: str) -> None:
+        if label.text() != text:
+            label.setText(text)
+        if label.property("tagTone") != tone:
+            label.setProperty("tagTone", tone)
+            label.style().unpolish(label)
+            label.style().polish(label)
+            label.update()
 
     def reapply_theme(self) -> None:
         self._last_render_snapshot = None
@@ -434,13 +498,19 @@ class MeetingsInterface(QWidget):
 
     def _load_dialog_lookups(self, meeting_id: int | None, on_ready) -> None:
         def _fetch():
-            orgs = self._client.list_organizations()
-            rooms = self._client.list_rooms()
-            parts = self._client.list_participants()
-            tpls = self._client.list_templates()
-            settings = self._client.get_settings()
-            meeting = self._client.get_meeting(meeting_id) if meeting_id is not None else None
-            return orgs, rooms, parts, tpls, settings, meeting
+            calls = [
+                self._client.list_organizations,
+                self._client.list_rooms,
+                self._client.list_participants,
+                self._client.list_templates,
+                self._client.get_settings,
+            ]
+            if meeting_id is not None:
+                calls.append(lambda: self._client.get_meeting(meeting_id))
+            results = run_parallel(*calls)
+            if meeting_id is None:
+                results.append(None)
+            return results
 
         self._workers.run(
             _fetch,

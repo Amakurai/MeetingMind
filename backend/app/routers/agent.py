@@ -6,6 +6,8 @@ import asyncio
 from email.message import EmailMessage
 from email.utils import format_datetime
 import json
+import smtplib
+import ssl
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -23,6 +25,8 @@ from app.prompts.templates import list_prompts
 from app.schemas.api_schemas import (
     ActionItemRead,
     AgentRunLogRead,
+    AutonomousAgentRequest,
+    AutonomousAgentResponse,
     EmailDraftRead,
     EmailDraftUpdate,
     KnowledgeDocumentRead,
@@ -82,10 +86,12 @@ class TestConnectionRequest(BaseModel):
     llm_base_url: Optional[str] = None
     llm_api_key: Optional[str] = None
     llm_model: Optional[str] = None
+    embedding_provider: Optional[str] = None
     embedding_base_url: Optional[str] = None
     embedding_api_key: Optional[str] = None
     embedding_model: Optional[str] = None
     asr_mode: Optional[str] = None
+    asr_app_id: Optional[str] = None
     asr_base_url: Optional[str] = None
     asr_api_key: Optional[str] = None
     asr_model: Optional[str] = None
@@ -709,9 +715,137 @@ def export_email_draft_eml(
     )
 
 
+@router.post("/meetings/{meeting_id}/email-drafts/{draft_id}/send")
+def send_email_draft_smtp(
+    meeting_id: int,
+    draft_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Send an email draft via configured SMTP server (supports SSL 465 and STARTTLS 587)."""
+    from app.core.config import get_runtime_settings
+
+    draft = (
+        db.query(EmailDraft)
+        .filter(EmailDraft.id == draft_id, EmailDraft.meeting_id == meeting_id)
+        .first()
+    )
+    if not draft:
+        raise HTTPException(status_code=404, detail=f"未找到会议 #{meeting_id} 下的邮件草稿 #{draft_id}")
+
+    recipients_list = [
+        addr.strip()
+        for addr in (draft.recipients or "").replace(";", ",").replace("，", ",").split(",")
+        if addr.strip() and "@" in addr
+    ]
+    if not recipients_list:
+        raise HTTPException(status_code=400, detail="收件人邮箱为空或格式无效，请先填写至少一个有效邮箱地址")
+
+    runtime = get_runtime_settings(db)
+    smtp_host = (runtime.get("smtp_host") or "").strip()
+    smtp_port_str = (runtime.get("smtp_port") or "465").strip()
+    smtp_user = (runtime.get("smtp_username") or "").strip()
+    smtp_pass = (runtime.get("smtp_password") or "").strip()
+    smtp_from = (runtime.get("smtp_from") or smtp_user).strip()
+    use_tls = (runtime.get("smtp_use_tls") or "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    if not smtp_host or not smtp_user or not smtp_pass:
+        raise HTTPException(
+            status_code=400,
+            detail="尚未配置 SMTP 发信服务器，请在「后台管理 → 系统设置」中填写 SMTP 主机、账号和授权码后重试",
+        )
+    try:
+        smtp_port = int(smtp_port_str)
+    except ValueError:
+        smtp_port = 465
+
+    msg = EmailMessage()
+    msg["Subject"] = " ".join((draft.subject or "Meeting Follow-Up").splitlines()).strip()[:300]
+    msg["From"] = smtp_from
+    msg["To"] = ", ".join(recipients_list)
+    msg["Date"] = format_datetime(utc_now())
+    plain_body = draft.body_markdown or ""
+    msg.set_content(plain_body, charset="utf-8")
+    body_html = MarkdownIt("js-default").disable("image").render(plain_body)
+    msg.add_alternative(
+        f'<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="font-family:sans-serif;line-height:1.65;">{body_html}</body></html>',
+        subtype="html",
+        charset="utf-8",
+    )
+
+    try:
+        context = ssl.create_default_context()
+        if smtp_port == 465 and use_tls:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15, context=context) as server:
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg, from_addr=smtp_from, to_addrs=recipients_list)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                if use_tls:
+                    server.starttls(context=context)
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg, from_addr=smtp_from, to_addrs=recipients_list)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"SMTP 邮件发送失败：{exc}") from exc
+
+    draft.status = "sent"
+    db.add(
+        AgentRunLog(
+            meeting_id=meeting_id,
+            task_type="send_email",
+            status="completed",
+            input_summary=f"发送会议邮件至 {len(recipients_list)} 位收件人",
+            output_summary=f"已成功发送《{draft.subject[:80]}》",
+            tool_traces_json=json.dumps(
+                [{"step": 1, "tool": "smtp_send", "status": "completed", "summary": f"发送至 {', '.join(recipients_list[:5])}"}],
+                ensure_ascii=False,
+            ),
+            created_at=utc_now(),
+        )
+    )
+    db.commit()
+    db.refresh(draft)
+    return {
+        "ok": True,
+        "sent": True,
+        "status": "sent",
+        "draft": EmailDraftRead.model_validate(draft),
+        "recipients": recipients_list,
+        "message": f"邮件已成功发送给 {len(recipients_list)} 位收件人",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Agent Run Logs & Prompt Library Inspection
 # ---------------------------------------------------------------------------
+@router.post("/meetings/{meeting_id}/autonomous-run", response_model=AutonomousAgentResponse)
+def run_autonomous_agent_api(
+    meeting_id: int,
+    payload: AutonomousAgentRequest,
+    db: Session = Depends(get_db),
+) -> AutonomousAgentResponse:
+    try:
+        res = agent_service.run_autonomous_meeting_agent(
+            db,
+            meeting_id=meeting_id,
+            instruction=payload.instruction,
+            max_steps=payload.max_steps,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return AutonomousAgentResponse(
+        meeting_id=res["meeting_id"],
+        instruction=res["instruction"],
+        mode=res["mode"],
+        executed_tools=res["executed_tools"],
+        answer=res["answer"],
+        artifacts=res["artifacts"],
+        tool_traces=res["tool_traces"],
+        run_log=AgentRunLogRead.model_validate(res["run_log"]) if res.get("run_log") else None,
+    )
+
+
 @router.get("/meetings/{meeting_id}/runs", response_model=list[AgentRunLogRead])
 def list_agent_runs(
     meeting_id: int, db: Session = Depends(get_db)
@@ -768,10 +902,12 @@ def test_llm_connectivity(
         llm_api_key=req.llm_api_key,
         llm_model=req.llm_model,
         target=req.target or "llm",
+        embedding_provider=req.embedding_provider,
         embedding_base_url=req.embedding_base_url,
         embedding_api_key=req.embedding_api_key,
         embedding_model=req.embedding_model,
         asr_mode=req.asr_mode,
+        asr_app_id=req.asr_app_id,
         asr_base_url=req.asr_base_url,
         asr_api_key=req.asr_api_key,
         asr_model=req.asr_model,

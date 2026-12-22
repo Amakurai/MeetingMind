@@ -189,6 +189,26 @@ if (-not (Test-Path $ExePath)) {
 $ExeItem = Get-Item $ExePath
 $SizeMB = [Math]::Round($ExeItem.Length / 1MB, 2)
 
+# Normalize inherited Windows Low Mandatory Level (e.g. from sandboxed workspace folders)
+# so double-clicking the built EXE always launches at Medium integrity and can write %LOCALAPPDATA%\MeetingMind.
+$aclText = (icacls $ExePath 2>&1) -join "`n"
+if ($aclText -match "Low Mandatory Level") {
+    Write-Host "      [INFO] 检测到构建产物继承了 Windows Low Mandatory Level 标签，正在恢复为 Medium 完整性级别..." -ForegroundColor Yellow
+    if ($Mode -eq "onedir") {
+        $OnedirRoot = Join-Path $DistDir "MeetingMind"
+        & icacls $OnedirRoot /setintegritylevel "(OI)(CI)Medium" /Q 2>$null | Out-Null
+        & icacls $OnedirRoot /setintegritylevel Medium /T /Q 2>$null | Out-Null
+    } else {
+        & icacls $ExePath /setintegritylevel Medium /Q 2>$null | Out-Null
+    }
+    $aclText = (icacls $ExePath 2>&1) -join "`n"
+    if ($aclText -match "Low Mandatory Level") {
+        Write-Host "      [WARN] 当前环境无法提升文件完整性级别；如需直接双击运行，请在普通终端执行: icacls `"$ExePath`" /setintegritylevel Medium" -ForegroundColor Yellow
+    } else {
+        Write-Host "      [OK] 已将构建产物恢复为 Medium Mandatory Level" -ForegroundColor Green
+    }
+}
+
 # Step 4: Automated headless smoke test on the built EXE
 if (-not $SkipSmokeTest) {
     Write-Host "[4/4] 对打包产物执行无窗口自检 (--smoke-test) ..." -ForegroundColor Green
@@ -203,7 +223,7 @@ if (-not $SkipSmokeTest) {
     $SmokeTargetExe = $ExePath
     $UsedStage = $false
     if ($aclText -match "Low Mandatory Level") {
-        Write-Host "      [INFO] 检测到构建产物继承了 Windows Low Mandatory Level 标签，将复制至正常完整性临时目录执行自检..." -ForegroundColor Yellow
+        Write-Host "      [INFO] 构建产物仍带 Low Mandatory Level 标签，将复制至正常完整性临时目录执行自检..." -ForegroundColor Yellow
         if (Test-Path $SmokeStageDir) { Remove-Item -Recurse -Force $SmokeStageDir }
         New-Item -ItemType Directory -Path $SmokeStageDir -Force | Out-Null
         if ($Mode -eq "onefile") {

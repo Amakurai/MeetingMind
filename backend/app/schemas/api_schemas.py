@@ -484,9 +484,15 @@ class KnowledgeDocumentRead(ORMBase):
     content: str
     tags: str
     source_filename: Optional[str] = None
+    stored_file_path: Optional[str] = None
     created_at: datetime
     updated_at: datetime
     organization_name: Optional[str] = None
+
+    @computed_field
+    @property
+    def has_attachment(self) -> bool:
+        return bool(self.stored_file_path)
 
 
 class GlossaryTermCreate(BaseModel):
@@ -627,6 +633,22 @@ class QARequest(BaseModel):
     include_rag: bool = True
 
 
+class AutonomousAgentRequest(BaseModel):
+    instruction: str = Field(..., min_length=1, max_length=2000)
+    max_steps: int = Field(default=6, ge=1, le=10)
+
+
+class AutonomousAgentResponse(BaseModel):
+    meeting_id: int
+    instruction: str
+    mode: str
+    executed_tools: list[str] = Field(default_factory=list)
+    answer: str
+    artifacts: dict[str, Any] = Field(default_factory=dict)
+    tool_traces: list[dict[str, Any]] = Field(default_factory=list)
+    run_log: Optional[AgentRunLogRead] = None
+
+
 # ---------------------------------------------------------------------------
 # Meeting & MeetingParticipant
 # ---------------------------------------------------------------------------
@@ -662,6 +684,7 @@ class MeetingBase(BaseModel):
     template_id: Optional[int] = None
     host_id: Optional[int] = None
     scheduled_start: Optional[MeetingStart] = None
+    duration_min: int = Field(default=60, ge=5, le=720)
 
 
 class MeetingCreate(MeetingBase):
@@ -685,6 +708,7 @@ class MeetingUpdate(StrictUpdateModel):
     template_id: Optional[int] = None
     host_id: Optional[int] = None
     scheduled_start: Optional[MeetingStart] = None
+    duration_min: Optional[int] = Field(default=None, ge=5, le=720)
     participant_ids: Optional[list[int]] = None
     participants: Optional[list[MeetingParticipantInput]] = None
     force_schedule: bool = False
@@ -725,13 +749,25 @@ class SystemSettingsUpdate(BaseModel):
     llm_api_key: Optional[str] = None
     llm_base_url: Optional[str] = None
     llm_model: Optional[str] = None
+    embedding_provider: Optional[str] = None
     embedding_api_key: Optional[str] = None
     embedding_base_url: Optional[str] = None
     embedding_model: Optional[str] = None
+    rerank_api_key: Optional[str] = None
+    rerank_base_url: Optional[str] = None
+    rerank_model: Optional[str] = None
     asr_mode: Optional[str] = None
+    asr_app_id: Optional[str] = None
     asr_api_key: Optional[str] = None
     asr_base_url: Optional[str] = None
     asr_model: Optional[str] = None
+    tts_voice: Optional[str] = None
+    smtp_host: Optional[str] = None
+    smtp_port: Optional[str] = None
+    smtp_username: Optional[str] = None
+    smtp_password: Optional[str] = None
+    smtp_from: Optional[str] = None
+    smtp_use_tls: Optional[str] = None
     default_language: Optional[str] = None
     default_target_language: Optional[str] = None
     extra: Optional[dict[str, str]] = None
@@ -741,18 +777,33 @@ class SystemSettingsRead(BaseModel):
     llm_api_key: str = ""
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
+    embedding_provider: str = "auto"
     embedding_api_key: str = ""
     embedding_base_url: str = ""
-    embedding_model: str = "text-embedding-3-small"
+    embedding_model: str = "gemini-embedding-001"
+    rerank_api_key: str = ""
+    rerank_base_url: str = ""
+    rerank_model: str = "BAAI/bge-reranker-v2-m3"
     asr_mode: str = "local"
+    asr_app_id: str = ""
     asr_api_key: str = ""
     asr_base_url: str = "https://api.openai.com/v1"
     asr_model: str = "whisper-1"
+    tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    smtp_host: str = ""
+    smtp_port: str = "465"
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: str = "true"
     default_language: str = "zh"
     default_target_language: str = "en"
     has_llm_api_key: bool = False
     has_embedding_api_key: bool = False
+    has_rerank_api_key: bool = False
     has_asr_api_key: bool = False
+    has_smtp_password: bool = False
+    has_smtp_configured: bool = False
     has_offline_model: bool = False
     offline_translation_pairs: list[str] = Field(default_factory=list)
     asr_target: str = ""

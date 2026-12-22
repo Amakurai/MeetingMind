@@ -38,6 +38,7 @@ FORBIDDEN_TABLE_PREFIXES: tuple[str, ...] = (
 FORBIDDEN_TABLE_NAMES: frozenset[str] = frozenset(
     {
         "system_settings",
+        "knowledge_embedding_cache",
         "sqlite_master",
         "sqlite_schema",
         "sqlite_temp_master",
@@ -450,7 +451,7 @@ def validate_readonly_sql(sql: str) -> str:
         raise SqlSafetyError("安全拦截：仅允许执行只读 SELECT / WITH SELECT 查询语句")
 
     has_select = False
-    for kind, val, quoted in tokens:
+    for idx_tok, (kind, val, quoted) in enumerate(tokens):
         if kind != "IDENT":
             continue
         low = val.strip().lower()
@@ -458,7 +459,12 @@ def validate_readonly_sql(sql: str) -> str:
         if not quoted and upper == "SELECT":
             has_select = True
         if not quoted and upper in FORBIDDEN_SQL_KEYWORDS:
-            raise SqlSafetyError(f"安全拦截：检测到禁止的非只读关键字 `{upper}`")
+            # Allow SQLite scalar function REPLACE(x, y, z), while blocking REPLACE INTO / OR REPLACE
+            next_tok = tokens[idx_tok + 1] if idx_tok + 1 < len(tokens) else None
+            if upper == "REPLACE" and next_tok is not None and next_tok[0] == "LPAREN":
+                pass
+            else:
+                raise SqlSafetyError(f"安全拦截：检测到禁止的非只读关键字 `{upper}`")
         if low in FORBIDDEN_TABLE_NAMES or any(low.startswith(pfx) for pfx in FORBIDDEN_TABLE_PREFIXES):
             raise SqlSafetyError(f"安全拦截：禁止访问敏感或 SQLite 系统表 `{val}`")
 
@@ -556,10 +562,50 @@ def _execute_readonly_sql(
             ro_conn.close()
         return columns, rows_dicts
 
-    # Fallback for `:memory:` SQLite or non-SQLite engines: rollback on error & verify PRAGMA query_only reset
+    # Fallback for `:memory:` SQLite or MySQL/non-SQLite engines
     bind = db.get_bind()
-    is_sqlite = bool(bind is not None and "sqlite" in str(bind.dialect.name).lower())
+    dialect_name = str(bind.dialect.name).lower() if bind is not None else ""
+    is_sqlite = "sqlite" in dialect_name
+    is_mysql = "mysql" in dialect_name
     raw_conn = None
+    if is_mysql:
+        # Execute on an isolated read-only MySQL transaction and ALWAYS restore pooled session state
+        with bind.connect() as ro_conn:
+            try:
+                ro_conn.rollback()
+                ro_conn.execute(sa_text("START TRANSACTION READ ONLY"))
+                try:
+                    ro_conn.execute(
+                        sa_text(f"SET SESSION MAX_EXECUTION_TIME = {max(1000, int(timeout_sec * 1000))}")
+                    )
+                except Exception:
+                    pass
+                result = ro_conn.execute(sa_text(safe_sql))
+                columns = list(result.keys())
+                fetched = result.fetchmany(max_rows)
+                for row in fetched:
+                    mapping = dict(row._mapping)
+                    rows_dicts.append(
+                        {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in mapping.items()}
+                    )
+            except Exception as exc:
+                if "max_execution_time" in str(exc).lower() or "3024" in str(exc):
+                    raise SqlSafetyError(
+                        f"安全拦截：只读查询执行超过 {timeout_sec:g} 秒上限，已中止"
+                    ) from exc
+                raise
+            finally:
+                try:
+                    ro_conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    ro_conn.execute(sa_text("SET SESSION MAX_EXECUTION_TIME = 0"))
+                    ro_conn.execute(sa_text("SET SESSION TRANSACTION READ WRITE"))
+                    ro_conn.commit()
+                except Exception:
+                    pass
+        return columns, rows_dicts
     try:
         if is_sqlite:
             db.execute(sa_text("PRAGMA query_only = ON"))

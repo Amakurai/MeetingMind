@@ -66,6 +66,9 @@ def test_mixed_tokenizer_chinese_english_and_protected_terms():
     assert "检索" in tokens
     assert "优化" in tokens
     assert "效率" in tokens
+    cjk_tokens = tokenize("仓储系统告警，需检查仓储系统连接。", protected_terms={"仓储系统", "poc"})
+    assert "__term__:仓储系统" in cjk_tokens
+    assert "__term__:poc" not in cjk_tokens
 
     # English lightweight stemming aligns inflections
     stem_a = tokenize("optimizing deployments and architectures")

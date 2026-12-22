@@ -328,13 +328,48 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={openCreateModal}
-          className="h-10 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-2 shadow-sm transition-all"
-        >
-          <Plus className="w-4 h-4" />
-          新建会议
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void (async () => {
+                try {
+                  const created = await api.createMeeting({
+                    title: '快速体验：智能仓储接口联调评审会',
+                    scene_type: 'meeting',
+                    status: 'in_progress',
+                    language: 'zh',
+                    target_language: 'en',
+                  });
+                  await api.importTranscriptText(created.id, {
+                    raw_text: [
+                      '[00:05] 张经理：大家好，今天确认仓储系统新版扫码入库和 WMS 接口联调安排。',
+                      '[00:20] 李工：我们决定本周五前在华东仓正式上线新版波次拣货接口，没有异议。',
+                      '[00:38] 王主管：当前的风险是旧款 PDA 扫码枪在弱网下偶尔断连，需要补充离线队列机制。',
+                      '[00:55] 张经理：请李工在周四前提交接口压测报告，请王主管在下周一前准备离线扫码方案。',
+                    ].join('\n'),
+                    language: 'zh',
+                  });
+                  notify('已创建快速体验会议并导入示例转写，正在进入工作台...', 'success');
+                  onSelectMeeting(created.id);
+                } catch (err) {
+                  notify(`创建示例会议失败：${(err as Error).message}`, 'error');
+                }
+              })();
+            }}
+            className="h-10 px-3.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            一键快速体验
+          </button>
+          <button
+            onClick={openCreateModal}
+            className="h-10 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white text-xs font-medium inline-flex items-center gap-2 shadow-sm transition-all"
+          >
+            <Plus className="w-4 h-4" />
+            新建会议
+          </button>
+        </div>
       </div>
 
       {/* KPI Metrics Grid */}

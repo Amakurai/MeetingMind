@@ -16,10 +16,14 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.mysql import DATETIME as MYSQL_DATETIME, LONGTEXT as MYSQL_LONGTEXT
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.config import utc_now
 from app.core.database import Base
+
+LONG_TEXT = Text().with_variant(MYSQL_LONGTEXT(), "mysql")
+PRECISE_DT = DateTime().with_variant(MYSQL_DATETIME(fsp=6), "mysql")
 
 
 class Organization(Base):
@@ -140,10 +144,11 @@ class Meeting(Base):
     )
     audio_file_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     audio_duration_sec: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    scheduled_start: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    scheduled_start: Mapped[Optional[datetime]] = mapped_column(PRECISE_DT, nullable=True)
+    duration_min: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    created_at: Mapped[datetime] = mapped_column(PRECISE_DT, nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=utc_now, onupdate=utc_now
+        PRECISE_DT, nullable=False, default=utc_now, onupdate=utc_now
     )
 
     organization: Mapped[Optional[Organization]] = relationship(
@@ -245,8 +250,8 @@ class MinutesDocument(Base):
     sections_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     decisions_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     risks_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
-    markdown_content: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    translated_markdown: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    markdown_content: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
+    translated_markdown: Mapped[Optional[str]] = mapped_column(LONG_TEXT, nullable=True)
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="draft")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -279,7 +284,7 @@ class MinutesVersion(Base):
     sections_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     decisions_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     risks_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
-    markdown_content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    markdown_content: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     change_note: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     created_by: Mapped[str] = mapped_column(String(120), nullable=False, default="agent")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
@@ -336,9 +341,10 @@ class KnowledgeDocument(Base):
     meeting_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("meetings.id", ondelete="SET NULL"), nullable=True
     )
-    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    content: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     tags: Mapped[str] = mapped_column(Text, nullable=False, default="")
     source_filename: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    stored_file_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utc_now, onupdate=utc_now
@@ -379,7 +385,7 @@ class AgentRunLog(Base):
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="completed")
     input_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     output_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    tool_traces_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    tool_traces_json: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
 
     meeting: Mapped[Optional[Meeting]] = relationship("Meeting", back_populates="agent_runs")
@@ -394,7 +400,7 @@ class EmailDraft(Base):
     )
     subject: Mapped[str] = mapped_column(String(300), nullable=False)
     recipients: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    body_markdown: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    body_markdown: Mapped[str] = mapped_column(LONG_TEXT, nullable=False, default="")
     language: Mapped[str] = mapped_column(String(32), nullable=False, default="zh")
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="draft")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
@@ -407,6 +413,18 @@ class SystemSetting(Base):
 
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     value: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class KnowledgeEmbeddingCache(Base):
+    __tablename__ = "knowledge_embedding_cache"
+
+    cache_key: Mapped[str] = mapped_column(String(180), primary_key=True)
+    model: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    vector_json: Mapped[str] = mapped_column(LONG_TEXT, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utc_now, onupdate=utc_now
     )

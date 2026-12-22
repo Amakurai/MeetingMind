@@ -45,6 +45,7 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
   const { notify } = useToast();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const micStreamRef = useRef<WavChunkStreamHandle | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
   const [fontScale, setFontScale] = useState<FontScale>('large');
   const [autoScroll, setAutoScroll] = useState(true);
   const [autoTranslate, setAutoTranslate] = useState(true);
@@ -92,22 +93,33 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
     let ws: WebSocket | null = null;
     try {
       ws = new WebSocket(api.getTranscriptWsUrl(meeting.id));
+      wsRef.current = ws;
       ws.onmessage = (ev) => {
         if (closed) return;
         try {
           const msg = JSON.parse(String(ev.data || '{}'));
           if (msg.type === 'transcript' || msg.type === 'segment' || msg.type === 'segments') {
+            if (Array.isArray(msg.segments) && msg.segments.length > 0) {
+              setLiveMicChunks((n) => n + msg.segments.length);
+            }
             void onRefreshRef.current();
+          } else if (msg.type === 'audio_chunk_status' && (msg.status === 'audio_only' || msg.status === 'unavailable')) {
+            void stopLiveMic();
+            notify(msg.message || '当前未配置可用 ASR 识别引擎，请在「后台管理 → 系统设置」配置后重试', 'error');
           }
         } catch {
           // ignore malformed messages
         }
+      };
+      ws.onclose = () => {
+        if (wsRef.current === ws) wsRef.current = null;
       };
     } catch {
       // ignore ws init failure
     }
     return () => {
       closed = true;
+      if (wsRef.current === ws) wsRef.current = null;
       try {
         ws?.close();
       } catch {
@@ -184,11 +196,62 @@ export const LiveCaptionModal: React.FC<LiveCaptionModalProps> = ({
     liveStartingRef.current = true;
     const generation = ++liveStartGenerationRef.current;
     try {
+      try {
+        const runtime = await api.getSettings();
+        const asrTarget = (runtime.asr_mode || 'local').toLowerCase();
+        const hasCloudAsr =
+          (asrTarget.startsWith('doubao') && runtime.has_asr_api_key) ||
+          (asrTarget.startsWith('openai_whisper') && (runtime.has_asr_api_key || runtime.has_llm_api_key)) ||
+          (asrTarget === 'faster_whisper' && Boolean(runtime.asr_model && runtime.asr_model !== 'whisper-1'));
+        if (!hasCloudAsr && !runtime.has_offline_model) {
+          liveStartingRef.current = false;
+          notify('当前未配置语音识别引擎（无云端 ASR Key 且未安装离线模型），请先在「后台管理 → 系统设置」配置后再开启同传收音', 'info');
+          return;
+        }
+      } catch {
+        // Proceed if settings endpoint is mocked/unavailable
+      }
+      if (generation !== liveStartGenerationRef.current) {
+        liveStartingRef.current = false;
+        return;
+      }
       setLiveMicChunks(0);
+      const blobToBase64 = (blob: Blob) =>
+        new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const resStr = String(reader.result || '');
+            const idx = resStr.indexOf(',');
+            resolve(idx >= 0 ? resStr.slice(idx + 1) : resStr);
+          };
+          reader.onerror = () => reject(new Error('音频编码失败'));
+          reader.readAsDataURL(blob);
+        });
+
       const handle = await startWavChunkStream({
-        chunkDurationMs: 4000,
+        chunkDurationMs: 4500,
         onChunk: async (wavBlob, offsetSec) => {
           if (generation !== liveStartGenerationRef.current) return;
+          const activeWs = wsRef.current;
+          if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+            try {
+              const audio_base64 = await blobToBase64(wavBlob);
+              if (generation !== liveStartGenerationRef.current) return;
+              activeWs.send(
+                JSON.stringify({
+                  type: 'audio_chunk',
+                  audio_base64,
+                  speaker_name: speakerRef.current,
+                  language: meeting.language || 'zh',
+                  auto_translate: autoTranslateRef.current,
+                  offset_sec: offsetSec,
+                })
+              );
+              return;
+            } catch {
+              // Fall back to HTTP chunk upload
+            }
+          }
           const res = await api.uploadLiveAudioChunk(meeting.id, wavBlob, {
             speaker_name: speakerRef.current,
             language: meeting.language || 'zh',

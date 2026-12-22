@@ -152,10 +152,17 @@ from app.services.offline_lexicon import (
 # ---------------------------------------------------------------------------
 # Unified LLM Service
 # ---------------------------------------------------------------------------
+def _chat_completions_url(base_url: str) -> str:
+    cleaned = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    return f"{cleaned}/chat/completions"
+
+
 class LLMService:
     """Unified LLM adapter with OpenAI-compatible Chat/SSE API and intelligent offline NLP fallback."""
 
-    def __init__(self, timeout: float = 25.0) -> None:
+    def __init__(self, timeout: float = 60.0) -> None:
         self.timeout = timeout
         self._client_lock = threading.Lock()
         self._sync_client: Optional[httpx.Client] = None
@@ -197,7 +204,7 @@ class LLMService:
         llm_base_url: str | None = None,
         llm_api_key: str | None = None,
         llm_model: str | None = None,
-        timeout: float = 6.0,
+        timeout: float = 15.0,
     ) -> dict[str, Any]:
         """Probe external LLM connectivity or verify built-in offline NLP engine without throwing 500."""
         t0 = time.perf_counter()
@@ -223,14 +230,14 @@ class LLMService:
                 "model": "MeetingMind Local NLP Engine",
                 "base_url": effective_base,
                 "latency_ms": latency_ms,
-                "message": "当前未配置外部 API Key，已启用内置高质量离线引擎（全功能稳定可用）",
+                "message": "当前未配置外部 LLM API Key，正运行在本地离线规则降级模式（配置 DeepSeek / OpenAI 等兼容接口可解锁大模型摘要、精准翻译与自主工具调用）",
             }
 
-        url = f"{cfg.base_url}/chat/completions"
+        url = _chat_completions_url(cfg.base_url)
         payload = {
             "model": cfg.model,
             "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 5,
+            "max_tokens": 16,
             "temperature": 0.0,
         }
         try:
@@ -291,19 +298,33 @@ class LLMService:
         cfg = llm_config if llm_config is not None else get_llm_config(db)
         if not cfg.is_configured:
             return None
-        url = f"{cfg.base_url}/chat/completions"
+        url = _chat_completions_url(cfg.base_url)
         payload = {
             "model": cfg.model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        try:
-            client = self._get_sync_client()
-            resp = client.post(url, headers=self._headers(cfg), json=payload, timeout=self.timeout)
-            resp.raise_for_status()
-        except Exception as exc:
-            logger.warning("LLM sync API unavailable (%s).", exc)
+        resp = None
+        for attempt in range(2):
+            try:
+                client = self._get_sync_client()
+                resp = client.post(url, headers=self._headers(cfg), json=payload, timeout=self.timeout)
+                if resp.status_code in {429, 500, 502, 503, 504} and attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                resp.raise_for_status()
+                break
+            except httpx.TimeoutException as exc:
+                if attempt == 0:
+                    time.sleep(0.3)
+                    continue
+                logger.warning("LLM sync API timed out (%s).", exc)
+                return None
+            except Exception as exc:
+                logger.warning("LLM sync API unavailable (%s).", exc)
+                return None
+        if resp is None:
             return None
 
         try:
@@ -314,7 +335,7 @@ class LLMService:
             content = message.get("content")
             if message.get("refusal") or message.get("tool_calls") or message.get("function_call"):
                 reason = "non_text_response"
-            if reason == "stop" and isinstance(content, str) and content.strip():
+            if isinstance(reason, str) and reason.lower() == "stop" and isinstance(content, str) and content.strip():
                 return content.strip()
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             reason = "invalid_response"
@@ -334,7 +355,7 @@ class LLMService:
         cfg = llm_config if llm_config is not None else get_llm_config(db)
         if not cfg.is_configured:
             return None
-        url = f"{cfg.base_url}/chat/completions"
+        url = _chat_completions_url(cfg.base_url)
         payload = {
             "model": cfg.model,
             "messages": messages,
@@ -368,7 +389,7 @@ class LLMService:
         emitted_any = False
 
         if cfg.is_configured:
-            url = f"{cfg.base_url}/chat/completions"
+            url = _chat_completions_url(cfg.base_url)
             payload = {
                 "model": cfg.model,
                 "messages": messages,
@@ -391,11 +412,10 @@ class LLMService:
                                 break
                             try:
                                 chunk_obj = json.loads(data_str)
-                                delta = (
-                                    chunk_obj.get("choices", [{}])[0]
-                                    .get("delta", {})
-                                    .get("content")
-                                )
+                                choices = chunk_obj.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = (choices[0].get("delta") or {}).get("content")
                                 if delta:
                                     emitted_any = True
                                     yield delta
@@ -419,13 +439,13 @@ class LLMService:
         tools: list[dict[str, Any]],
         db: Session | None = None,
         llm_config: LLMConfig | None = None,
-        timeout: float = 15.0,
+        timeout: float = 30.0,
     ) -> Optional[dict[str, Any]]:
         """Invoke an OpenAI-compatible model with tool schemas; return parsed tool_calls or None on fallback."""
         cfg = llm_config if llm_config is not None else get_llm_config(db)
         if not cfg.is_configured or not tools:
             return None
-        url = f"{cfg.base_url}/chat/completions"
+        url = _chat_completions_url(cfg.base_url)
         payload = {
             "model": cfg.model,
             "messages": messages,
@@ -579,6 +599,125 @@ class LLMService:
             return None
         return {"corrected_text": corrected, "replacements": replacements}
 
+    def organize_utterances_batch(
+        self,
+        items: list[tuple[int, str, str]],
+        language: str = "zh",
+        llm_config: LLMConfig | None = None,
+    ) -> dict[int, str]:
+        """Batch-clean up to 15 utterances in one LLM call to avoid N+1 API requests."""
+        cfg = llm_config if llm_config is not None else get_llm_config(None)
+        if not cfg.is_configured or not items:
+            return {}
+        out: dict[int, str] = {}
+        batch_size = 15
+        for start in range(0, len(items), batch_size):
+            batch = [(idx, spk, txt) for idx, spk, txt in items[start : start + batch_size] if 4 <= len(txt) <= 1500]
+            if not batch:
+                continue
+            payload = [{"index": idx, "speaker": spk, "text": txt} for idx, spk, txt in batch]
+            sys_prompt = (
+                "你是专业会议速记整理助手。请批量整理下列口语转写，去除口头禅、重复卡顿并补全标点，"
+                "严禁改变原意、数字、人名、日期或新增未说内容。"
+                "严格输出 JSON 数组，每项格式为 {\"index\": 整数, \"cleaned_text\": \"整理后文本\"}。"
+                if not (language or "zh").lower().startswith("en")
+                else "You clean spoken meeting utterances in batch without changing facts, names, dates, or numbers. "
+                "Output strict JSON array: [{\"index\": int, \"cleaned_text\": str}]."
+            )
+            llm_out = self.chat_completion_sync(
+                [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                db=None,
+                temperature=0.1,
+                max_tokens=2200,
+                llm_config=cfg,
+            )
+            parsed = extract_json_payload(llm_out or "")
+            if isinstance(parsed, list):
+                valid_indices = {idx for idx, _, _ in batch}
+                for row in parsed:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        r_idx = int(row.get("index"))
+                    except (TypeError, ValueError):
+                        continue
+                    cleaned = str(row.get("cleaned_text") or "").strip()
+                    if r_idx in valid_indices and cleaned:
+                        out[r_idx] = cleaned
+        return out
+
+    def correct_terminology_batch(
+        self,
+        items: list[tuple[int, str]],
+        glossary_terms: list[dict[str, Any]],
+        language: str = "zh",
+        llm_config: LLMConfig | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        """Batch contextual terminology correction across up to 12 utterances per LLM call."""
+        cfg = llm_config if llm_config is not None else get_llm_config(None)
+        if not cfg.is_configured or not items or not glossary_terms:
+            return {}
+        glossary_lines = []
+        for g in glossary_terms[:60]:
+            src = str(g.get("source_term") or "").strip()
+            tgt = str(g.get("target_term") or "").strip()
+            aliases = str(g.get("aliases") or "").strip()
+            if not src:
+                continue
+            entry = src + (f" ({tgt})" if tgt else "") + (f" | 误识别: {aliases}" if aliases else "")
+            glossary_lines.append(f"- {entry}")
+        if not glossary_lines:
+            return {}
+        glossary_block = "\n".join(glossary_lines)
+        out: dict[int, dict[str, Any]] = {}
+        batch_size = 12
+        for start in range(0, len(items), batch_size):
+            batch = [(idx, txt) for idx, txt in items[start : start + batch_size] if 2 <= len(txt) <= 1500]
+            if not batch:
+                continue
+            payload = [{"index": idx, "text": txt} for idx, txt in batch]
+            sys_prompt = (
+                "你是会议专业术语纠偏专家。仅依据给定术语表修正语音识别同音/近音错词，未涉及术语的句子保持原样。"
+                "严格输出 JSON 数组，格式为 "
+                "[{\"index\": 整数, \"corrected_text\": \"修正后文本\", \"replacements\": [{\"original\": \"原词\", \"corrected\": \"标准术语\", \"term\": \"标准术语\"}]}]。"
+            )
+            usr_prompt = f"术语表：\n{glossary_block}\n\n待纠偏句子：\n{json.dumps(payload, ensure_ascii=False)}"
+            llm_out = self.chat_completion_sync(
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": usr_prompt}],
+                db=None,
+                temperature=0.0,
+                max_tokens=2400,
+                llm_config=cfg,
+            )
+            parsed = extract_json_payload(llm_out or "")
+            if isinstance(parsed, list):
+                valid_indices = {idx for idx, _ in batch}
+                for row in parsed:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        r_idx = int(row.get("index"))
+                    except (TypeError, ValueError):
+                        continue
+                    corrected = str(row.get("corrected_text") or "").strip()
+                    if r_idx not in valid_indices or not corrected:
+                        continue
+                    reps = []
+                    if isinstance(row.get("replacements"), list):
+                        for rep in row["replacements"]:
+                            if not isinstance(rep, dict):
+                                continue
+                            orig = str(rep.get("original") or "").strip()
+                            corr = str(rep.get("corrected") or "").strip()
+                            term = str(rep.get("term") or corr).strip()
+                            if orig and corr and orig != corr:
+                                reps.append({"original": orig, "corrected": corr, "term": term})
+                    out[r_idx] = {"corrected_text": corrected, "replacements": reps}
+        return out
+
     # -----------------------------------------------------------------------
     # High-Level Task Methods (Online LLM -> Seamless Offline NLP Engine)
     # -----------------------------------------------------------------------
@@ -618,6 +757,28 @@ class LLMService:
             if llm_out and llm_out.strip():
                 summaries.append(llm_out.strip())
         if summaries:
+            if len(summaries) > 1:
+                reduce_sys = (
+                    "你是资深会议纪要主编。请将多段分段会议摘要合并精炼为一份连贯、不重复的全局执行摘要（200~400字），保留关键决议、数字、负责人与核心结论。"
+                    if not (language or "zh").lower().startswith("en")
+                    else "You are an executive meeting editor. Consolidate these multi-part summaries into one cohesive, non-redundant executive summary preserving key decisions, figures, and owners."
+                )
+                reduced = self.chat_completion_sync(
+                    [
+                        {"role": "system", "content": reduce_sys},
+                        {
+                            "role": "user",
+                            "content": f"会议标题：{meeting_title}\n\n分段摘要：\n"
+                            + "\n\n---\n\n".join(summaries),
+                        },
+                    ],
+                    db=db,
+                    temperature=0.15,
+                    max_tokens=1024,
+                    llm_config=llm_config,
+                )
+                if reduced and reduced.strip():
+                    return reduced.strip()
             return "\n\n".join(summaries)
 
         return self._offline_generate_summary(
@@ -646,6 +807,7 @@ class LLMService:
         tpl_str = json.dumps(template_sections or [], ensure_ascii=False)
         normalized_all: list[dict[str, Any]] = []
         seen_sections: set[tuple[str, str, tuple[str, ...]]] = set()
+        llm_parsed_ok = False
         for batch in self._transcript_batches(transcript_text):
             sys_p, usr_p = render_prompt(
                 SECTIONS_PROMPT,
@@ -665,6 +827,7 @@ class LLMService:
             parsed = extract_json_payload(llm_out or "")
             if not isinstance(parsed, list):
                 continue
+            llm_parsed_ok = True
             for item in parsed:
                 if not isinstance(item, dict):
                     continue
@@ -684,7 +847,7 @@ class LLMService:
                     continue
                 seen_sections.add(key)
                 normalized_all.append(section)
-        if normalized_all:
+        if normalized_all or llm_parsed_ok:
             return normalized_all
 
         return self._offline_generate_sections(
@@ -706,6 +869,7 @@ class LLMService:
         transcript_text = self._format_transcript_lines(segments)
         out: list[dict[str, Any]] = []
         seen_decisions: set[str] = set()
+        llm_parsed_ok = False
         for batch in self._transcript_batches(transcript_text):
             sys_p, usr_p = render_prompt(
                 DECISIONS_PROMPT,
@@ -723,6 +887,7 @@ class LLMService:
             parsed = extract_json_payload(llm_out or "")
             if not isinstance(parsed, list):
                 continue
+            llm_parsed_ok = True
             for item in parsed:
                 if isinstance(item, str) and item.strip():
                     candidate = {"decision": item.strip(), "owner": "", "rationale": "", "timestamp": ""}
@@ -742,7 +907,7 @@ class LLMService:
                 if dedupe_key not in seen_decisions:
                     seen_decisions.add(dedupe_key)
                     out.append(candidate)
-        if out:
+        if out or llm_parsed_ok:
             return out
 
         return self._offline_extract_decisions(segments)
@@ -759,6 +924,7 @@ class LLMService:
         transcript_text = self._format_transcript_lines(segments)
         out: list[dict[str, Any]] = []
         seen_risks: set[str] = set()
+        llm_parsed_ok = False
         for batch in self._transcript_batches(transcript_text):
             sys_p, usr_p = render_prompt(
                 RISKS_PROMPT,
@@ -776,6 +942,7 @@ class LLMService:
             parsed = extract_json_payload(llm_out or "")
             if not isinstance(parsed, list):
                 continue
+            llm_parsed_ok = True
             for item in parsed:
                 if isinstance(item, str) and item.strip():
                     candidate = {
@@ -799,7 +966,7 @@ class LLMService:
                 if dedupe_key not in seen_risks:
                     seen_risks.add(dedupe_key)
                     out.append(candidate)
-        if out:
+        if out or llm_parsed_ok:
             return out
 
         return self._offline_extract_risks(segments)
@@ -818,6 +985,7 @@ class LLMService:
         p_names = [p.get("name", "") for p in participants if p.get("name")]
         results: list[dict[str, Any]] = []
         seen_tasks: set[tuple[str, str]] = set()
+        llm_parsed_ok = False
         for batch in self._transcript_batches(transcript_text):
             sys_p, usr_p = render_prompt(
                 ACTION_ITEMS_PROMPT,
@@ -836,6 +1004,7 @@ class LLMService:
             parsed = extract_json_payload(llm_out or "")
             if not isinstance(parsed, list):
                 continue
+            llm_parsed_ok = True
             for item in parsed:
                 if not isinstance(item, dict):
                     continue
@@ -862,7 +1031,7 @@ class LLMService:
                 if dedupe_key not in seen_tasks:
                     seen_tasks.add(dedupe_key)
                     results.append(task)
-        if results:
+        if results or llm_parsed_ok:
             return results
 
         return self._offline_extract_action_items(segments, participants, meeting_date)
@@ -959,7 +1128,48 @@ class LLMService:
         if isinstance(parsed, dict) and parsed.get("sql"):
             return str(parsed["sql"]).strip(), str(parsed.get("explanation") or "由 LLM SQL Agent 生成")
 
-        return self._offline_question_to_sql(question, meeting_id)
+        return self._offline_question_to_sql(question, meeting_id, db=db)
+
+    def repair_sql_from_error(
+        self,
+        db: Session | None,
+        question: str,
+        failed_sql: str,
+        error_msg: str,
+        meeting_id: int | None = None,
+        llm_config: LLMConfig | None = None,
+    ) -> Optional[tuple[str, str]]:
+        """Ask the LLM once to fix an invalid SQLite SELECT query using the execution error."""
+        cfg = llm_config if llm_config is not None else get_llm_config(db)
+        if not cfg.is_configured:
+            return None
+        sys_p, usr_p = render_prompt(
+            SQL_AGENT_PROMPT,
+            language="zh",
+            schema=DATABASE_SCHEMA_DESCRIPTION,
+            question=question,
+            meeting_id=str(meeting_id) if meeting_id is not None else "全局（未指定）",
+        )
+        repair_msg = (
+            f"上一条生成的 SQL 执行失败，请修正并仅返回合法只读 SQLite SELECT：\n"
+            f"失败 SQL：{failed_sql}\n"
+            f"报错信息：{error_msg}\n"
+            "请以 JSON 返回 {\"sql\": \"...\", \"explanation\": \"...\"}"
+        )
+        llm_out = self.chat_completion_sync(
+            [
+                {"role": "system", "content": sys_p},
+                {"role": "user", "content": usr_p},
+                {"role": "user", "content": repair_msg},
+            ],
+            db=db,
+            temperature=0.0,
+            llm_config=cfg,
+        )
+        parsed = extract_json_payload(llm_out or "")
+        if isinstance(parsed, dict) and parsed.get("sql"):
+            return str(parsed["sql"]).strip(), str(parsed.get("explanation") or "由 LLM SQL Agent 自动修正")
+        return None
 
     def generate_email_draft(
         self,
@@ -974,6 +1184,7 @@ class LLMService:
         language: str = "zh",
         custom_note: str | None = None,
         llm_config: LLMConfig | None = None,
+        glossary_terms: list[dict[str, Any]] | None = None,
     ) -> tuple[str, str]:
         dec_str = "\n".join(f"- {self._stringify_item(d, ('decision', 'content', 'title'))}" for d in decisions) or "无"
         risk_str = "\n".join(f"- {self._stringify_item(r, ('risk', 'content', 'title'))}" for r in risks) or "无"
@@ -1017,6 +1228,7 @@ class LLMService:
             risks=risks,
             language=language,
             custom_note=custom_note,
+            glossary_terms=glossary_terms or [],
         )
 
     def build_qa_messages(
@@ -1568,7 +1780,7 @@ class LLMService:
         return "[词表参考] " + "\n".join(out_lines)
 
     def _offline_question_to_sql(
-        self, question: str, meeting_id: int | None = None
+        self, question: str, meeting_id: int | None = None, db: Session | None = None
     ) -> tuple[str, str]:
         q = question.strip()
         ql = q.lower().replace("代办", "待办")
@@ -1576,6 +1788,25 @@ class LLMService:
             k in ql for k in ("本次", "这次", "当前", "这场", "本场", "这个会议", "本次会议", "this meeting", "current meeting")
         )
         mid = int(meeting_id) if (scoped and meeting_id is not None) else None
+
+        # Detect explicit assignee / participant name mentioned in question
+        matched_assignee: str | None = None
+        if db is not None:
+            try:
+                from app.models.entities import Participant
+
+                names = [
+                    str(row[0]).strip()
+                    for row in db.query(Participant.name).all()
+                    if row[0] and len(str(row[0]).strip()) >= 2
+                ]
+                names.sort(key=len, reverse=True)
+                for pname in names:
+                    if pname.lower() in ql:
+                        matched_assignee = pname
+                        break
+            except Exception:
+                matched_assignee = None
 
         # 1. Action items per assignee leaderboard (check before general priority/status counts)
         if any(k in ql for k in ("待办", "任务", "行动", "action")) and any(
@@ -1590,13 +1821,19 @@ class LLMService:
                 "按负责人统计待办总数、已完成数与待确认数排行",
             )
 
-        # 2. Detailed list of high-priority / urgent / pending / incomplete action items
-        if any(k in ql for k in ("待办", "行动项", "任务", "action", "todo")) and any(
-            k in ql for k in ("列出", "明细", "清单", "哪些", "查询", "谁负责", "列一下", "未完成", "高优", "高优先级", "紧急", "未确认", "待确认", "list")
+        # 2. Detailed list of high-priority / urgent / pending / incomplete / assignee action items
+        if any(k in ql for k in ("待办", "行动项", "任务", "action", "todo")) and (
+            matched_assignee is not None
+            or any(
+                k in ql for k in ("列出", "明细", "清单", "哪些", "查询", "谁负责", "列一下", "未完成", "高优", "高优先级", "紧急", "未确认", "待确认", "list")
+            )
         ) and not any(k in ql for k in ("各优先级", "各状态", "按优先级", "按状态")):
             conds = []
             if mid:
                 conds.append(f"a.meeting_id = {mid}")
+            if matched_assignee:
+                safe_name = matched_assignee.replace("'", "''")
+                conds.append(f"a.assignee_name LIKE '%{safe_name}%'")
             if any(k in ql for k in ("紧急", "urgent")) and any(k in ql for k in ("高优", "高优先级", "high")):
                 conds.append("a.priority IN ('urgent', 'high')")
             elif any(k in ql for k in ("紧急", "urgent")):
@@ -1612,12 +1849,17 @@ class LLMService:
             elif any(k in ql for k in ("未完成", "open", "incomplete")):
                 conds.append("a.status NOT IN ('completed', 'cancelled')")
             where = ("WHERE " + " AND ".join(conds) + " ") if conds else ""
+            desc = (
+                f"查询负责人「{matched_assignee}」的待办明细"
+                if matched_assignee
+                else ("查询本场会议的待办明细" if mid else "查询全部会议的待办明细")
+            )
             return (
                 "SELECT a.id, a.title, a.assignee_name, a.due_date, a.priority, a.status, m.title AS meeting_title "
                 f"FROM action_items a LEFT JOIN meetings m ON a.meeting_id = m.id {where}"
                 "ORDER BY CASE a.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, "
                 "a.due_date ASC LIMIT 50",
-                "查询本场会议的待办明细" if mid else "查询全部会议的待办明细",
+                desc,
             )
 
         # 3. Action items by priority
@@ -1642,13 +1884,19 @@ class LLMService:
                 "按状态统计待办事项分布",
             )
 
-        # 5. Overdue action items
+        # 5. Overdue action items (dialect-aware: CURDATE() for MySQL, date('now') for SQLite)
         if any(k in ql for k in ("逾期", "过期", "超期", "overdue")):
             where = f"AND a.meeting_id = {mid} " if mid else ""
+            is_mysql = bool(
+                db is not None
+                and db.get_bind() is not None
+                and "mysql" in str(db.get_bind().dialect.name).lower()
+            )
+            today_expr = "CURDATE()" if is_mysql else "date('now')"
             return (
                 "SELECT a.id, a.title, a.assignee_name, a.due_date, a.priority, a.status, m.title AS meeting_title "
                 "FROM action_items a LEFT JOIN meetings m ON a.meeting_id = m.id "
-                f"WHERE a.due_date IS NOT NULL AND a.due_date < date('now') AND a.status NOT IN ('completed', 'cancelled') {where}"
+                f"WHERE a.due_date IS NOT NULL AND a.due_date < {today_expr} AND a.status NOT IN ('completed', 'cancelled') {where}"
                 "ORDER BY a.due_date ASC LIMIT 50",
                 "查询当前已逾期的未完成待办事项",
             )
@@ -1772,10 +2020,23 @@ class LLMService:
         risks: list[Any],
         language: str = "zh",
         custom_note: str | None = None,
+        glossary_terms: list[dict[str, Any]] | None = None,
     ) -> tuple[str, str]:
         lang = (language or "zh").lower()
         dec_list = [self._stringify_item(d, ("decision", "content", "title")) for d in decisions]
         risk_list = [self._stringify_item(r, ("risk", "content", "title")) for r in risks]
+        glossary = glossary_terms or []
+        note_clean = (custom_note or "").strip()
+        # Avoid leaking AI tone/formatting prompt instructions verbatim into the email body
+        is_tone_directive = bool(
+            note_clean
+            and re.search(
+                r"^(?:语气|风格|请以|请用|用.*语气|tone\s*:|style\s*:|keep it\b|make it\b)",
+                note_clean,
+                re.I,
+            )
+        )
+        effective_note = "" if is_tone_directive else note_clean
 
         def build_zh() -> tuple[str, str]:
             subject = f"【会议纪要与跟进】{meeting_title}（{meeting_date}）"
@@ -1813,9 +2074,9 @@ class LLMService:
                     lines.append(f"- {r}")
                 lines.append("")
 
-            if custom_note:
+            if effective_note:
                 lines.append("### 补充说明")
-                lines.append(custom_note)
+                lines.append(effective_note)
                 lines.append("")
 
             lines.extend(
@@ -1828,9 +2089,14 @@ class LLMService:
             )
             return subject, "\n".join(lines)
 
+        def _maybe_en(text: str) -> str:
+            if not text or not re.search(r"[\u4e00-\u9fff]", text):
+                return text
+            return self._offline_translate(text, "zh", "en", glossary)
+
         def build_en() -> tuple[str, str]:
-            en_title = self._offline_translate(meeting_title, "zh", "en", [])
-            en_summary = self._offline_translate(summary, "zh", "en", []) if summary else (
+            en_title = _maybe_en(meeting_title)
+            en_summary = _maybe_en(summary) if summary else (
                 "The meeting concluded as scheduled. Please find the key takeaways and action items below."
             )
             subject = f"[Meeting Follow-Up] {en_title} ({meeting_date})"
@@ -1846,7 +2112,7 @@ class LLMService:
             if dec_list:
                 lines.append("### 2. Key Decisions")
                 for idx, d in enumerate(dec_list, 1):
-                    lines.append(f"{idx}. {self._offline_translate(d, 'zh', 'en', [])}")
+                    lines.append(f"{idx}. {_maybe_en(d)}")
                 lines.append("")
 
             lines.append("### 3. Action Items")
@@ -1854,7 +2120,7 @@ class LLMService:
                 lines.append("| Task | Owner | Due Date | Priority | Status |")
                 lines.append("| --- | --- | --- | --- | --- |")
                 for a in action_items:
-                    en_task = self._offline_translate(str(a.get("title", "")), "zh", "en", [])
+                    en_task = _maybe_en(str(a.get("title", "")))
                     lines.append(
                         f"| {en_task} | {a.get('assignee_name') or 'TBD'} | "
                         f"{a.get('due_date') or 'TBD'} | {a.get('priority', 'medium')} | {a.get('status', 'pending_confirm')} |"
@@ -1866,12 +2132,12 @@ class LLMService:
             if risk_list:
                 lines.append("### 4. Risks & Blockers")
                 for r in risk_list:
-                    lines.append(f"- {self._offline_translate(r, 'zh', 'en', [])}")
+                    lines.append(f"- {_maybe_en(r)}")
                 lines.append("")
 
-            if custom_note:
+            if effective_note:
                 lines.append("### Additional Notes")
-                lines.append(self._offline_translate(custom_note, "zh", "en", []))
+                lines.append(_maybe_en(effective_note))
                 lines.append("")
 
             lines.extend(

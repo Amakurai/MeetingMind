@@ -18,8 +18,8 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
    - 支持实时文本/语音片段推流（REST + WebSocket `/ws/meetings/{id}/transcript`）、人工逐句校对（含参会人关联、起止时间微调、批量替换说话人、合并相邻片段）、单段与纪要译文内联校对、音频时间戳联动回放及 SRT/TXT/JSON 字幕导出。
 2. **FR-2 统一会议知识库与混合 RAG 检索（Knowledge & Hybrid RAG）**
    - 统一覆盖五大知识源：**项目资料**、**历史纪要**、**专业术语表**、**参会人档案**、**会议模板**。
-   - 支持真实二进制 `.pdf`（`pypdf` / `PyMuPDF`）与 `.docx`（`python-docx`）文件文本抽取入库，并支持将已发布会议纪要一键归档固化至知识库「历史纪要」（`POST /api/agent/meetings/{id}/minutes/archive-to-knowledge`，与已发布纪要自动去重避免双索引）。
-   - 纯 Python 中英文混合分词 + 段落 overlap 智能切片 + **BM25 + TF-IDF 余弦向量混合打分**（可选 Embedding API 增强）。
+   - 支持真实二进制 `.pdf`（`pypdf` / `PyMuPDF`）、`.docx`（`python-docx` 段落表格交错保序）、`.xlsx`（`openpyxl`）、`.pptx`（`python-pptx`）文件解析入库，原文件持久化于 `uploads/knowledge_files/` 并支持原文件下载（`GET /api/knowledge/documents/{id}/download`）与切片/向量状态预览（`GET /api/knowledge/documents/{id}/chunks`）；支持术语表 CSV 批量导入与已发布纪要一键归档固化。
+   - 优先接入 **Google Gemini 原生向量模型（`gemini-embedding-001` / `text-embedding-004` via `:batchEmbedContents`）** 并持久化存储于 `knowledge_embedding_cache`，实现**全库稠密向量召回 + BM25 + TF-IDF RRF 融合 + 可选外部 Rerank 精排**（零配置时自动回退本地 BM25 + TF-IDF）。
    - 支持文档增删改查、文件上传入库、术语别名维护、智能术语挖掘、模板管理、统一检索调试与索引重建。
 3. **FR-3 大模型服务、提示词工程与纪要 Agent 编排（LLM & Agent）**
    - 完整提示词库（口语转写整理 `TRANSCRIPT_ORGANIZE_PROMPT`、上下文术语纠偏 `TERMINOLOGY_CORRECTION_PROMPT`、摘要、章节、决议、待办、风险、双语翻译润色、SQL Agent、流式问答、邮件草稿），可在「Agent 审计 → 提示词与工具」查看模板。配置兼容服务后可使用文本大模型。默认离线模式使用规则提取、转写及知识检索和 SQL 查询，候选资料供人工核对。
@@ -33,8 +33,8 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
 
 ### 1.3 非功能需求（NFR）
 - **离线能力**。带模型构建可使用 Whisper small 和 OPUS-MT 中英互译。无模型构建保留文字稿导入、规则提取与本地检索。词表参考与模型译文在界面中区分，详见[离线工作流](offline-workflow.md)。
-- **数据安全与防注入**：SQL Agent 强制只读 `SELECT` 白名单与 AST/正则防注入校验，严禁任何写操作、`PRAGMA`、`ATTACH` 或多语句拼接。
-- **跨平台轻量部署**：后端兼容 Python 3.11+（含 Python 3.14 Windows），核心依赖纯 Python 或官方预编译轮子，避免强制编译 C 扩展。
+- **数据持久化与安全**：同时支持 **MySQL 8.0**（PyMySQL 连接池 + `DATETIME(6)` 乐观锁 + `LONGTEXT` + `CREATE DATABASE IF NOT EXISTS` 自动建库 + `scripts/migrate_sqlite_to_mysql.py` 迁移脚本）与 SQLite 零配置模式；SQL Agent 支持双数据库方言（MySQL 只读事务 `SET SESSION TRANSACTION READ ONLY` + `CURDATE()` / SQLite `date('now')`）并强制只读 `SELECT` 白名单防注入。
+- **Web 前端与全链路增强**：专注视图模式切换（简化现场录音/上传/实时发言操作）、WebSocket 双工音频分片传输与 `meeting_{id}_live.wav` 持久化、神经人声 `edge-tts` 播报、长会议 Map-Reduce 摘要归并、纪要事实与时间戳回检、SMTP 邮件直发、独立「历史版本」页签、参会人/术语 CSV 批量导入、待办 CSV 导出、文档切片向量可视化与原文件下载。
 
 ---
 
@@ -194,6 +194,7 @@ erDiagram
 | 13 | `AgentRunLog` | `agent_run_logs` | `id, meeting_id, task_type, status, input_summary, output_summary, tool_traces_json, created_at` | Agent 运行日志与工具调用轨迹 |
 | 14 | `EmailDraft` | `email_drafts` | `id, meeting_id, subject, recipients, body_markdown, language, status, created_at` | 会议跟进邮件草稿 |
 | 15 | `SystemSetting` | `system_settings` | `key(PK), value, updated_at` | 动态键值配置（LLM/Embedding/ASR 参数覆盖环境变量） |
+| 16 | `KnowledgeEmbeddingCache` | `knowledge_embedding_cache` | `cache_key(PK), model, content_hash, vector_json, updated_at` | SQLite 持久化向量缓存表，支持零词法重合稠密语义召回（受 SQL 沙箱禁用保护） |
 
 ---
 
@@ -226,7 +227,7 @@ erDiagram
 | `POST /api/meetings/{id}/transcripts/import-text` | 批量对话文本解析导入（兼容 `[00:15] 说话人：内容` 与多行格式） |
 | `GET /api/meetings/{id}/transcripts/stats` | 发言人时长占比、句数、字数、语速与语种分布统计 |
 | `GET /api/meetings/{id}/transcripts/sample-audio` | 一键生成下载含 3 段能量脉冲的真实 PCM-16 WAV 测试音频 |
-| `WS /ws/meetings/{id}/transcript` | 全双工实时字幕推流与心跳 |
+| `WS /ws/meetings/{id}/transcript` | 全双工实时字幕推流（支持 JSON 文本、`audio_chunk` Base64 及原生二进制音频帧）与心跳 |
 | `GET /api/meetings/{id}/transcripts`, `PUT/DELETE /api/meetings/{id}/transcripts/{seg_id}` | 转写查询、校对编辑与删除 |
 | `GET /api/meetings/{id}/audio` | 获取会议音频流供前端播放（含预置演示 WAV） |
 | `GET /api/meetings/{id}/transcripts/export?format=srt\|txt\|json` | 导出 SRT/TXT/JSON 字幕文件 |
@@ -250,6 +251,7 @@ erDiagram
 | `POST /api/agent/meetings/{id}/organize-transcript` | Tool 1: 转写整理 |
 | `POST /api/agent/meetings/{id}/correct-terminology` | Tool 3: 术语纠偏 |
 | `POST /api/agent/meetings/{id}/translate` | Tool 7: 双语翻译与润色（支持中→英与英→中双向） |
+| `POST /api/agent/meetings/{id}/autonomous-run` | 多工具自主编排 Agent：基于 9 大 Function-Calling 工具自主规划并执行复合任务（离线自动切意图规划器） |
 | `POST /api/agent/meetings/{id}/generate-minutes` | Tool 5: 一键全流程纪要 Agent 编排 |
 | `GET/PUT /api/agent/meetings/{id}/minutes` | 读取或编辑纪要（自动创建新 `MinutesVersion`） |
 | `GET /api/agent/meetings/{id}/minutes/export?format=md\|html` | 导出标准 Markdown 或自带打印样式的独立 HTML 会议纪要报告 |

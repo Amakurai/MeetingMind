@@ -6,6 +6,7 @@ from app.models.entities import (
     EmailDraft,
     GlossaryTerm,
     KnowledgeDocument,
+    KnowledgeEmbeddingCache,
     Meeting,
     MeetingParticipant,
     MeetingRoom,

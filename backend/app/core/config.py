@@ -31,6 +31,30 @@ BACKEND_DIR: Path = _resolve_backend_dir()
 PROJECT_ROOT: Path = BACKEND_DIR.parent
 
 
+def _load_dotenv_file(path: Path) -> None:
+    """Load key=value pairs from a local .env file without overriding existing OS env vars."""
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
+_load_dotenv_file(PROJECT_ROOT / ".env")
+_load_dotenv_file(BACKEND_DIR / ".env")
+
+
 def get_bundle_dir() -> Path:
     """Return read-only bundled resource root (`sys._MEIPASS` when frozen, else project root)."""
     if is_frozen():
@@ -89,13 +113,25 @@ SETTING_KEYS: tuple[str, ...] = (
     "llm_api_key",
     "llm_base_url",
     "llm_model",
+    "embedding_provider",
     "embedding_api_key",
     "embedding_base_url",
     "embedding_model",
+    "rerank_api_key",
+    "rerank_base_url",
+    "rerank_model",
     "asr_mode",
+    "asr_app_id",
     "asr_api_key",
     "asr_base_url",
     "asr_model",
+    "tts_voice",
+    "smtp_host",
+    "smtp_port",
+    "smtp_username",
+    "smtp_password",
+    "smtp_from",
+    "smtp_use_tls",
     "default_language",
     "default_target_language",
 )
@@ -114,11 +150,26 @@ def desktop_time(value: datetime) -> datetime:
 
 
 def get_database_url(db_path: Path | None = None) -> URL | str:
-    """Return a SQLAlchemy database URL safe for Windows Unicode/Chinese and special-char paths."""
+    """Return MySQL 8.0 URL when DATABASE_URL/MYSQL_* is configured, else local SQLite URL."""
     if db_path is None:
         env_url = os.getenv("DATABASE_URL", "").strip()
         if env_url:
+            if env_url.startswith("mysql://"):
+                env_url = "mysql+pymysql://" + env_url[len("mysql://") :]
             return env_url
+        mysql_host = os.getenv("MYSQL_HOST", "").strip()
+        mysql_db = os.getenv("MYSQL_DATABASE", "").strip()
+        mysql_user = os.getenv("MYSQL_USER", "").strip()
+        if mysql_host or mysql_db or mysql_user:
+            return URL.create(
+                "mysql+pymysql",
+                username=mysql_user or "root",
+                password=os.getenv("MYSQL_PASSWORD", ""),
+                host=mysql_host or "127.0.0.1",
+                port=_env_int("MYSQL_PORT", 3306),
+                database=mysql_db or "meetingmind",
+                query={"charset": "utf8mb4"},
+            )
     target = (db_path or DATABASE_PATH).resolve()
     return URL.create("sqlite", database=str(target))
 
@@ -192,12 +243,24 @@ class Settings:
         or "https://api.openai.com/v1"
     )
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL") or "gpt-4o-mini")
-    embedding_api_key: str = field(default_factory=lambda: os.getenv("EMBEDDING_API_KEY") or "")
+    embedding_provider: str = field(
+        default_factory=lambda: (os.getenv("EMBEDDING_PROVIDER") or "auto").strip().lower()
+    )
+    embedding_api_key: str = field(
+        default_factory=lambda: os.getenv("EMBEDDING_API_KEY")
+        or os.getenv("GEMINI_API_KEY")
+        or os.getenv("GOOGLE_API_KEY")
+        or ""
+    )
     embedding_base_url: str = field(default_factory=lambda: os.getenv("EMBEDDING_BASE_URL") or "")
     embedding_model: str = field(
-        default_factory=lambda: os.getenv("EMBEDDING_MODEL") or "text-embedding-3-small"
+        default_factory=lambda: os.getenv("EMBEDDING_MODEL") or "gemini-embedding-001"
     )
+    rerank_api_key: str = field(default_factory=lambda: os.getenv("RERANK_API_KEY") or "")
+    rerank_base_url: str = field(default_factory=lambda: os.getenv("RERANK_BASE_URL") or "")
+    rerank_model: str = field(default_factory=lambda: os.getenv("RERANK_MODEL") or "BAAI/bge-reranker-v2-m3")
     asr_mode: str = field(default_factory=lambda: os.getenv("ASR_MODE") or "local")
+    asr_app_id: str = field(default_factory=lambda: os.getenv("ASR_APP_ID") or "")
     asr_api_key: str = field(default_factory=lambda: os.getenv("ASR_API_KEY") or "")
     asr_base_url: str = field(
         default_factory=lambda: os.getenv("ASR_BASE_URL")
@@ -205,6 +268,13 @@ class Settings:
         or "https://api.openai.com/v1"
     )
     asr_model: str = field(default_factory=lambda: os.getenv("ASR_MODEL") or "whisper-1")
+    tts_voice: str = field(default_factory=lambda: os.getenv("TTS_VOICE") or "zh-CN-XiaoxiaoNeural")
+    smtp_host: str = field(default_factory=lambda: os.getenv("SMTP_HOST") or "")
+    smtp_port: str = field(default_factory=lambda: os.getenv("SMTP_PORT") or "465")
+    smtp_username: str = field(default_factory=lambda: os.getenv("SMTP_USERNAME") or "")
+    smtp_password: str = field(default_factory=lambda: os.getenv("SMTP_PASSWORD") or "")
+    smtp_from: str = field(default_factory=lambda: os.getenv("SMTP_FROM") or "")
+    smtp_use_tls: str = field(default_factory=lambda: os.getenv("SMTP_USE_TLS") or "true")
     default_language: str = field(default_factory=lambda: os.getenv("DEFAULT_LANGUAGE") or "zh")
     default_target_language: str = field(
         default_factory=lambda: os.getenv("DEFAULT_TARGET_LANGUAGE") or "en"

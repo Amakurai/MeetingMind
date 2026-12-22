@@ -36,6 +36,7 @@ from app.core.config import get_runtime_settings, utc_now
 from app.models.entities import (
     GlossaryTerm,
     KnowledgeDocument,
+    KnowledgeEmbeddingCache,
     Meeting,
     MeetingParticipant,
     MeetingTemplate,
@@ -296,8 +297,12 @@ def tokenize(
         if len(term) < 2:
             continue
         if term in lower:
-            if _build_term_pattern(term).search(norm):
-                tokens.append(f"__term__:{term}")
+            # Pure CJK/Cyrillic/etc. terms need no ASCII word-boundary regex:
+            # the substring check above already proves a case-insensitive match.
+            if _is_ascii_alnum(term[0]) or _is_ascii_alnum(term[-1]):
+                if not _build_term_pattern(term).search(norm):
+                    continue
+            tokens.append(f"__term__:{term}")
 
     # 2. English & alphanumeric tokens (with hyphen/dot subparts, camelCase split, and stemming)
     for match in _ASCII_WORD_RE.finditer(norm):
@@ -454,6 +459,7 @@ def chunk_text(
             acc_heading = blk_heading
             acc_start = blk["char_start"]
             if prev_tail and len(blk_text) + len(prev_tail) <= chunk_size:
+                acc_start = max(0, blk["char_start"] - len(prev_tail))
                 acc_parts.append(prev_tail)
                 acc_len = len(prev_tail)
 
@@ -535,6 +541,7 @@ def chunk_text(
             acc_heading = blk_heading
             acc_start = blk["char_start"]
             if prev_tail and prev_tail != blk_text and len(prev_tail) + len(blk_text) + 2 <= chunk_size:
+                acc_start = max(0, blk["char_start"] - len(prev_tail))
                 acc_parts.append(prev_tail)
                 acc_len = len(prev_tail)
 
@@ -584,6 +591,103 @@ def _make_full_preview(text: str, max_len: int = 1200) -> str:
 MAX_EMBEDDING_CACHE_SIZE = 2048
 
 
+GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
+
+
+def resolve_embedding_provider(runtime_settings: dict[str, str]) -> str:
+    """Resolve active embedding provider ('gemini' or 'openai') with backward compatibility."""
+    explicit = (runtime_settings.get("embedding_provider") or "auto").strip().lower()
+    if explicit in {"gemini", "google", "google_gemini"}:
+        return "gemini"
+    if explicit in {"openai", "openai_compatible", "custom"}:
+        return "openai"
+    base_url = (runtime_settings.get("embedding_base_url") or "").strip().lower()
+    model = (runtime_settings.get("embedding_model") or "").strip().lower()
+    if base_url and "generativelanguage.googleapis.com" not in base_url:
+        return "openai"
+    if (
+        "generativelanguage.googleapis.com" in base_url
+        or model.startswith(("gemini-embedding", "models/gemini-embedding", "text-embedding-004", "embedding-001"))
+        or not base_url
+    ):
+        return "gemini"
+    return "openai"
+
+
+def _normalize_gemini_model_name(model: str) -> str:
+    cleaned = (model or GEMINI_DEFAULT_EMBEDDING_MODEL).strip()
+    if not cleaned:
+        cleaned = GEMINI_DEFAULT_EMBEDDING_MODEL
+    return cleaned if cleaned.startswith("models/") else f"models/{cleaned}"
+
+
+def _resolve_embedding_model(runtime_settings: dict[str, str], provider: str) -> str:
+    raw = (runtime_settings.get("embedding_model") or "").strip()
+    if raw:
+        return raw
+    return GEMINI_DEFAULT_EMBEDDING_MODEL if provider == "gemini" else "text-embedding-3-small"
+
+
+def _call_rerank_api(
+    query: str,
+    documents: list[str],
+    runtime_settings: dict[str, str],
+) -> Optional[list[float]]:
+    """Call optional external Rerank API (SiliconFlow / Jina / Cohere compatible)."""
+    api_key = (runtime_settings.get("rerank_api_key") or "").strip()
+    base_url = (runtime_settings.get("rerank_base_url") or "").strip().rstrip("/")
+    if not api_key or not base_url or not documents:
+        return None
+    model = (runtime_settings.get("rerank_model") or "").strip() or "BAAI/bge-reranker-v2-m3"
+    url = base_url if base_url.endswith("/rerank") else f"{base_url}/rerank"
+    try:
+        with httpx.Client(timeout=12.0) as client:
+            resp = client.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": model, "query": query[:1500], "documents": [d[:1500] for d in documents], "top_n": len(documents)},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        results = data.get("results") or data.get("data") or []
+        if not isinstance(results, list) or not results:
+            return None
+        scores = [0.0] * len(documents)
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            idx = row.get("index")
+            sc = row.get("relevance_score", row.get("score"))
+            if isinstance(idx, int) and 0 <= idx < len(documents) and sc is not None:
+                scores[idx] = float(sc)
+        return scores
+    except Exception as exc:
+        logger.warning("Optional Rerank API unavailable, keeping RRF hybrid ranking: %s", exc)
+        return None
+
+
+def _load_persisted_vectors_for_model(db: Session, model: str) -> dict[str, list[float]]:
+    """Load all persisted vectors for a given model from MySQL/SQLite."""
+    out: dict[str, list[float]] = {}
+    try:
+        rows = (
+            db.query(KnowledgeEmbeddingCache.content_hash, KnowledgeEmbeddingCache.vector_json)
+            .filter(KnowledgeEmbeddingCache.model == model)
+            .all()
+        )
+        for chash, vjson in rows:
+            try:
+                vec = json.loads(vjson)
+                if isinstance(vec, list) and vec:
+                    out[str(chash)] = [float(v) for v in vec]
+            except Exception:
+                continue
+    except Exception as exc:
+        logger.debug("Loading persisted vectors skipped: %s", exc)
+    return out
+
+
 class HybridKnowledgeIndex:
     """In-memory hybrid BM25 + TF-IDF (+ optional Embedding) index across 5 knowledge sources."""
 
@@ -631,10 +735,40 @@ class HybridKnowledgeIndex:
                 select(func.max(MinutesDocument.updated_at)).scalar_subquery(),
                 select(func.count(GlossaryTerm.id)).scalar_subquery(),
                 select(func.max(GlossaryTerm.id)).scalar_subquery(),
+                select(
+                    func.coalesce(
+                        func.sum(
+                            func.length(GlossaryTerm.source_term)
+                            + func.length(GlossaryTerm.target_term)
+                            + func.length(GlossaryTerm.aliases)
+                        ),
+                        0,
+                    )
+                ).scalar_subquery(),
                 select(func.count(Participant.id)).scalar_subquery(),
                 select(func.max(Participant.id)).scalar_subquery(),
+                select(
+                    func.coalesce(
+                        func.sum(
+                            func.length(Participant.name)
+                            + func.length(Participant.aliases)
+                            + func.length(Participant.expertise)
+                        ),
+                        0,
+                    )
+                ).scalar_subquery(),
                 select(func.count(MeetingTemplate.id)).scalar_subquery(),
                 select(func.max(MeetingTemplate.id)).scalar_subquery(),
+                select(
+                    func.coalesce(
+                        func.sum(
+                            func.length(MeetingTemplate.name)
+                            + func.length(MeetingTemplate.prompt_instructions)
+                            + func.length(MeetingTemplate.sections_schema)
+                        ),
+                        0,
+                    )
+                ).scalar_subquery(),
             )
         ).first()
 
@@ -1112,10 +1246,32 @@ class HybridKnowledgeIndex:
         with self._lock:
             runtime = get_runtime_settings(db) if db is not None else {}
             embedding_enabled = bool((runtime.get("embedding_api_key") or "").strip())
+            rerank_enabled = bool(
+                (runtime.get("rerank_api_key") or "").strip()
+                and (runtime.get("rerank_base_url") or "").strip()
+            )
+            provider = resolve_embedding_provider(runtime) if embedding_enabled else "local"
+            emb_model = _resolve_embedding_model(runtime, provider) if embedding_enabled else ""
             total_docs = sum(self.entity_counts.values())
             total_chunks = len(self.chunks)
+            vectorized_chunks = 0
+            if db is not None and total_chunks > 0:
+                try:
+                    target_model = emb_model or _resolve_embedding_model(runtime, resolve_embedding_provider(runtime))
+                    chunk_hashes = {ch.content_hash for ch in self.chunks}
+                    persisted_hashes = {
+                        str(r[0])
+                        for r in db.query(KnowledgeEmbeddingCache.content_hash)
+                        .filter(KnowledgeEmbeddingCache.model == target_model)
+                        .all()
+                    }
+                    vectorized_chunks = len(chunk_hashes & persisted_hashes)
+                except Exception:
+                    vectorized_chunks = 0
             scoring_mode = (
-                "hybrid_bm25_tfidf_embedding" if embedding_enabled else "hybrid_bm25_tfidf"
+                "hybrid_bm25_tfidf_embedding_rerank"
+                if (embedding_enabled and rerank_enabled)
+                else ("hybrid_bm25_tfidf_embedding" if embedding_enabled else "hybrid_bm25_tfidf")
             )
             return {
                 "status": "ok",
@@ -1131,6 +1287,11 @@ class HybridKnowledgeIndex:
                 "avg_chunk_length": self.avg_chunk_length,
                 "scoring_mode": scoring_mode,
                 "embedding_enabled": embedding_enabled,
+                "embedding_provider": provider,
+                "embedding_model": emb_model or _resolve_embedding_model(runtime, resolve_embedding_provider(runtime)),
+                "rerank_enabled": rerank_enabled,
+                "vectorized_chunks": vectorized_chunks,
+                "vector_coverage_pct": round((vectorized_chunks / total_chunks) * 100.0, 1) if total_chunks else 0.0,
                 "indexed_at": self.indexed_at,
             }
 
@@ -1139,65 +1300,171 @@ class HybridKnowledgeIndex:
         texts: list[str],
         hashes: list[str],
         runtime_settings: dict[str, str],
+        db: Session | None = None,
+        task_type: str = "RETRIEVAL_DOCUMENT",
     ) -> Optional[list[list[float]]]:
-        """Optionally fetch dense embeddings from OpenAI-compatible API with graceful fallback."""
+        """Fetch dense embeddings via Google Gemini (:batchEmbedContents) or OpenAI (/embeddings) with DB persistence."""
         api_key = (runtime_settings.get("embedding_api_key") or "").strip()
         if not api_key:
             return None
+        provider = resolve_embedding_provider(runtime_settings)
+        model = _resolve_embedding_model(runtime_settings, provider)
         base_url = (
             (runtime_settings.get("embedding_base_url") or "").strip()
-            or (runtime_settings.get("llm_base_url") or "").strip()
-            or "https://api.openai.com/v1"
+            or (
+                GEMINI_DEFAULT_BASE_URL
+                if provider == "gemini"
+                else ((runtime_settings.get("llm_base_url") or "").strip() or "https://api.openai.com/v1")
+            )
         ).rstrip("/")
-        model = (runtime_settings.get("embedding_model") or "").strip() or "text-embedding-3-small"
 
-        missing_indices: list[int] = []
-        missing_texts: list[str] = []
-        for idx, h in enumerate(hashes):
-            cache_key = (model, h)
-            if cache_key in self._embedding_cache:
-                self._embedding_cache.move_to_end(cache_key)
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(texts[idx][:2000])
+        resolved: dict[str, list[float]] = {}
+        missing_hashes: list[str] = []
+        with self._lock:
+            for h in hashes:
+                cache_key = (model, h)
+                if cache_key in self._embedding_cache:
+                    self._embedding_cache.move_to_end(cache_key)
+                    resolved[h] = self._embedding_cache[cache_key]
+                elif h not in resolved and h not in missing_hashes:
+                    missing_hashes.append(h)
 
-        if missing_texts:
+        # Check persistent MySQL/SQLite vector cache before hitting external HTTP API
+        if missing_hashes and db is not None:
             try:
-                with httpx.Client(timeout=8.0) as client:
-                    resp = client.post(
-                        f"{base_url}/embeddings",
-                        headers={
-                            "Authorization": f"Bearer {api_key}",
-                            "Content-Type": "application/json",
-                        },
-                        json={"model": model, "input": missing_texts},
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
-                    if len(items) != len(missing_indices):
-                        return None
-                    for local_i, item in enumerate(items):
-                        vec = [float(v) for v in item["embedding"]]
-                        orig_idx = missing_indices[local_i]
-                        cache_key = (model, hashes[orig_idx])
-                        self._embedding_cache[cache_key] = vec
-                        self._embedding_cache.move_to_end(cache_key)
+                db_keys = [f"{model}:{h}" for h in missing_hashes]
+                rows = (
+                    db.query(KnowledgeEmbeddingCache)
+                    .filter(KnowledgeEmbeddingCache.cache_key.in_(db_keys))
+                    .all()
+                )
+                with self._lock:
+                    for row in rows:
+                        vec = json.loads(row.vector_json)
+                        if isinstance(vec, list) and vec:
+                            fvec = [float(v) for v in vec]
+                            resolved[row.content_hash] = fvec
+                            self._embedding_cache[(model, row.content_hash)] = fvec
+                            self._embedding_cache.move_to_end((model, row.content_hash))
             except Exception as exc:
-                logger.warning("Embedding API unavailable, using local BM25+TF-IDF hybrid: %s", exc)
+                logger.debug("Persistent embedding cache lookup skipped: %s", exc)
+
+        still_missing: list[tuple[str, str]] = []
+        seen_miss: set[str] = set()
+        for txt, h in zip(texts, hashes, strict=True):
+            if h not in resolved and h not in seen_miss:
+                seen_miss.add(h)
+                still_missing.append((h, txt[:2000]))
+
+        if still_missing:
+            try:
+                fetched_pairs: list[tuple[str, list[float]]] = []
+                batch_limit = 64
+                with httpx.Client(timeout=20.0) as client:
+                    for b_start in range(0, len(still_missing), batch_limit):
+                        chunk_batch = still_missing[b_start : b_start + batch_limit]
+                        if provider == "gemini":
+                            gemini_model = _normalize_gemini_model_name(model)
+                            if base_url.endswith(":batchEmbedContents"):
+                                emb_url = base_url
+                            else:
+                                emb_url = f"{base_url}/{gemini_model}:batchEmbedContents"
+                            requests_payload = [
+                                {
+                                    "model": gemini_model,
+                                    "content": {"parts": [{"text": txt}]},
+                                    "taskType": task_type,
+                                }
+                                for _, txt in chunk_batch
+                            ]
+                            resp = client.post(
+                                emb_url,
+                                params={"key": api_key},
+                                headers={"Content-Type": "application/json"},
+                                json={"requests": requests_payload},
+                            )
+                            resp.raise_for_status()
+                            data = resp.json()
+                            embeddings = data.get("embeddings") or []
+                            if len(embeddings) != len(chunk_batch):
+                                return None
+                            for local_i, emb_obj in enumerate(embeddings):
+                                vals = emb_obj.get("values") if isinstance(emb_obj, dict) else None
+                                if not isinstance(vals, list) or not vals:
+                                    return None
+                                fetched_pairs.append((chunk_batch[local_i][0], [float(v) for v in vals]))
+                        else:
+                            emb_url = base_url if base_url.endswith("/embeddings") else f"{base_url}/embeddings"
+                            resp = client.post(
+                                emb_url,
+                                headers={
+                                    "Authorization": f"Bearer {api_key}",
+                                    "Content-Type": "application/json",
+                                },
+                                json={"model": model, "input": [t for _, t in chunk_batch]},
+                            )
+                            resp.raise_for_status()
+                            data = resp.json()
+                            items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
+                            if len(items) != len(chunk_batch):
+                                return None
+                            for local_i, item in enumerate(items):
+                                fetched_pairs.append((chunk_batch[local_i][0], [float(v) for v in item["embedding"]]))
+
+                with self._lock:
+                    for h, vec in fetched_pairs:
+                        resolved[h] = vec
+                        self._embedding_cache[(model, h)] = vec
+                        self._embedding_cache.move_to_end((model, h))
+                    while len(self._embedding_cache) > self._max_embedding_cache_size:
+                        self._embedding_cache.popitem(last=False)
+
+                if db is not None and fetched_pairs:
+                    try:
+                        now = utc_now()
+                        for h, vec in fetched_pairs:
+                            db.merge(
+                                KnowledgeEmbeddingCache(
+                                    cache_key=f"{model}:{h}",
+                                    model=model,
+                                    content_hash=h,
+                                    vector_json=json.dumps(vec),
+                                    updated_at=now,
+                                )
+                            )
+                        db.commit()
+                    except Exception as persist_exc:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                        logger.debug("Persistent embedding cache write skipped: %s", persist_exc)
+            except Exception as exc:
+                logger.warning("Embedding API (%s) unavailable, using local BM25+TF-IDF hybrid: %s", provider, exc)
                 return None
 
         result: list[list[float]] = []
         for h in hashes:
-            cache_key = (model, h)
-            vec = self._embedding_cache.get(cache_key)
+            vec = resolved.get(h)
             if vec is None:
                 return None
-            self._embedding_cache.move_to_end(cache_key)
             result.append(vec)
-        while len(self._embedding_cache) > self._max_embedding_cache_size:
-            self._embedding_cache.popitem(last=False)
         return result
+
+    def vectorize_corpus(self, db: Session, max_chunks: int = 512) -> int:
+        """Batch-vectorize all uncached corpus chunks into MySQL/SQLite using the configured embedding model."""
+        runtime = get_runtime_settings(db)
+        if not (runtime.get("embedding_api_key") or "").strip():
+            return 0
+        self.ensure_fresh(db)
+        with self._lock:
+            snapshot = [(ch.search_text, ch.content_hash) for ch in self.chunks[:max_chunks]]
+        if not snapshot:
+            return 0
+        texts = [t for t, _ in snapshot]
+        hashes = [h for _, h in snapshot]
+        vecs = self._fetch_embeddings(texts, hashes, runtime, db=db, task_type="RETRIEVAL_DOCUMENT")
+        return len(vecs) if vecs else 0
 
 
 _INDEX = HybridKnowledgeIndex()
@@ -1352,8 +1619,10 @@ def search_knowledge_with_meta(
     categories: Optional[list[str]] = None,
     organization_id: Optional[int] = None,
     top_k: int = 8,
+    exclude_meeting_id: Optional[int] = None,
+    max_chunks_per_entity: int = 1,
 ) -> dict[str, Any]:
-    """Run hybrid BM25 + TF-IDF (+ optional Embedding) search and return hits with statistics."""
+    """Run hybrid BM25 + TF-IDF (+ optional persistent dense Embedding recall/rerank)."""
     cleaned_query = (query or "").strip()
     if not cleaned_query:
         return {
@@ -1369,6 +1638,20 @@ def search_knowledge_with_meta(
         {c.strip() for c in categories if c and c.strip()} if categories else None
     )
     allowed_org_ids = _get_allowed_org_ids(db, organization_id)
+    runtime = get_runtime_settings(db)
+    embedding_enabled = bool((runtime.get("embedding_api_key") or "").strip())
+    max_per_entity = max(1, int(max_chunks_per_entity))
+
+    def _chunk_in_scope(ch: _IndexedChunk) -> bool:
+        if not _category_matches(ch, allowed_categories):
+            return False
+        if allowed_org_ids is not None and ch.organization_id is not None:
+            if ch.organization_id not in allowed_org_ids:
+                return False
+        if exclude_meeting_id is not None and ch.metadata.get("meeting_id") == exclude_meeting_id:
+            if ch.source_type == "historical_minutes":
+                return False
+        return True
 
     with _INDEX._lock:
         if not _INDEX.chunks:
@@ -1384,7 +1667,6 @@ def search_knowledge_with_meta(
         query_tf = Counter(query_tokens)
         norm_query_lower = _normalize_text(cleaned_query).lower()
 
-        # Build query L2-normalized TF-IDF vector
         q_raw_vec: dict[str, float] = {}
         q_norm_sq = 0.0
         for tok, count in query_tf.items():
@@ -1397,39 +1679,20 @@ def search_knowledge_with_meta(
         q_norm = math.sqrt(q_norm_sq) if q_norm_sq > 0 else 1.0
         q_tfidf_vec = {tok: w / q_norm for tok, w in q_raw_vec.items()}
 
-        # Collect candidate chunk indices from postings + exact substring matches
         candidate_indices: set[int] = set()
         for tok in query_tf:
             for idx in _INDEX.postings.get(tok, ()):
                 candidate_indices.add(idx)
 
-        # Fallback substring scan for short/unseen terms or aliases
         if len(candidate_indices) < top_k * 2:
             for idx, ch in enumerate(_INDEX.chunks):
                 if norm_query_lower in _normalize_text(ch.search_text).lower():
                     candidate_indices.add(idx)
 
-        # Filter candidates by category and organization scope
-        filtered_indices: list[int] = []
-        for idx in candidate_indices:
-            ch = _INDEX.chunks[idx]
-            if not _category_matches(ch, allowed_categories):
-                continue
-            if allowed_org_ids is not None and ch.organization_id is not None:
-                if ch.organization_id not in allowed_org_ids:
-                    continue
-            filtered_indices.append(idx)
+        filtered_indices: list[int] = [
+            idx for idx in candidate_indices if _chunk_in_scope(_INDEX.chunks[idx])
+        ]
 
-        if not filtered_indices:
-            return {
-                "query": cleaned_query,
-                "total": 0,
-                "hits": [],
-                "category_counts": {},
-                "scoring_mode": "hybrid_bm25_tfidf",
-            }
-
-        # Score candidates using BM25 + TF-IDF cosine + field/phrase boosts
         k1 = 1.5
         b = 0.75
         avg_dl = _INDEX.avg_doc_len
@@ -1442,14 +1705,12 @@ def search_knowledge_with_meta(
             ch = _INDEX.chunks[idx]
             doc_len = max(1, len(ch.tokens))
 
-            # BM25 score
             bm25 = 0.0
             for tok, q_freq in query_tf.items():
                 tf = ch.tf.get(tok, 0)
                 if tf == 0:
                     continue
                 idf = _INDEX.bm25_idf.get(tok, 0.0)
-                # Upweight protected technical phrases; downweight single CJK chars vs bigrams/words
                 if tok.startswith("__term__:"):
                     tok_weight = 1.6
                 elif len(tok) == 1 and "\u4e00" <= tok <= "\u9fff":
@@ -1460,7 +1721,6 @@ def search_knowledge_with_meta(
                 den = tf + k1 * (1.0 - b + b * (doc_len / avg_dl))
                 bm25 += tok_weight * idf * (num / den) * (1.0 + 0.1 * (q_freq - 1))
 
-            # TF-IDF cosine similarity in [0, 1]
             tfidf_cos = 0.0
             if q_tfidf_vec:
                 for tok, qw in q_tfidf_vec.items():
@@ -1469,7 +1729,6 @@ def search_knowledge_with_meta(
                         tfidf_cos += qw * dw
                 tfidf_cos = max(0.0, min(1.0, tfidf_cos))
 
-            # Exact phrase / title / alias bonus (bounded)
             bonus = 0.0
             lower_title = _normalize_text(ch.title).lower()
             lower_search = _normalize_text(ch.search_text).lower()
@@ -1482,19 +1741,16 @@ def search_knowledge_with_meta(
                 elif norm_query_lower in lower_search:
                     bonus += 0.10
 
-            # Alias exact match bonus (critical for ASR misrecognition / participant aliases)
             for alias in ch.alias_phrases:
                 al = _normalize_text(alias).strip().lower()
                 if len(al) >= 2 and (al == norm_query_lower or al in norm_query_lower):
                     bonus += 0.22
                     break
 
-            # Title token overlap bonus
             if q_token_set and ch.title_tokens:
                 overlap_ratio = len(q_token_set & ch.title_tokens) / max(1, len(q_token_set))
                 bonus += 0.12 * overlap_ratio
 
-            # Organization exact-match preference over parent/global
             org_boost = (
                 1.08
                 if (organization_id is not None and ch.organization_id == organization_id)
@@ -1518,16 +1774,6 @@ def search_knowledge_with_meta(
                 }
             )
 
-        if not scored_raw:
-            return {
-                "query": cleaned_query,
-                "total": 0,
-                "hits": [],
-                "category_counts": {},
-                "scoring_mode": "hybrid_bm25_tfidf",
-            }
-
-        # Normalize BM25 smoothly combining relative peak & saturation so absolute quality is preserved
         bm25_scale = max(max_bm25, 1e-6)
         for item in scored_raw:
             rel_bm25 = item["bm25"] / bm25_scale
@@ -1537,48 +1783,130 @@ def search_knowledge_with_meta(
             base_hybrid = 0.55 * norm_bm25 + 0.45 * item["tfidf"]
             item["lexical_score"] = (base_hybrid + item["bonus"]) * item["org_boost"]
 
-        # Pre-sort by lexical hybrid score and shortlist top candidates for optional embedding rerank
         scored_raw.sort(key=lambda x: x["lexical_score"], reverse=True)
 
-        # Deduplicate chunks per underlying entity (keep highest-scoring chunk per entity)
         deduped: list[dict[str, Any]] = []
-        seen_entities: dict[tuple[str, str, int], dict[str, Any]] = {}
+        entity_items: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
         for item in scored_raw:
             ch = item["chunk"]
             entity_key = (ch.source_type, ch.origin, ch.source_id)
-            if entity_key not in seen_entities:
+            bucket = entity_items[entity_key]
+            if len(bucket) < max_per_entity:
                 item["matched_chunks_count"] = 1
-                seen_entities[entity_key] = item
+                bucket.append(item)
                 deduped.append(item)
             else:
-                seen_entities[entity_key]["matched_chunks_count"] += 1
+                bucket[0]["matched_chunks_count"] += 1
 
-        # Optional OpenAI-compatible Embedding API reranking on top candidates
-        scoring_mode = "hybrid_bm25_tfidf"
-        runtime = get_runtime_settings(db)
-        if (runtime.get("embedding_api_key") or "").strip():
-            rerank_pool = deduped[: max(top_k * 2, 16)]
-            texts_to_embed = [cleaned_query] + [it["chunk"].search_text for it in rerank_pool]
-            hashes_to_embed = [
-                hashlib.sha1(cleaned_query.encode("utf-8")).hexdigest()[:16]
-            ] + [it["chunk"].content_hash for it in rerank_pool]
-            vectors = _INDEX._fetch_embeddings(texts_to_embed, hashes_to_embed, runtime)
-            if vectors and len(vectors) == len(texts_to_embed):
+        all_scoped_chunks: list[tuple[int, _IndexedChunk]] = []
+        if embedding_enabled:
+            for idx, ch in enumerate(_INDEX.chunks):
+                if _chunk_in_scope(ch):
+                    all_scoped_chunks.append((idx, ch))
+
+    # Lock released: full-corpus Gemini/OpenAI Dense Vector Recall + RRF Fusion + optional Rerank
+    scoring_mode = "hybrid_bm25_tfidf"
+    if embedding_enabled and (deduped or all_scoped_chunks):
+        provider = resolve_embedding_provider(runtime)
+        emb_model = _resolve_embedding_model(runtime, provider)
+        persisted_map = _load_persisted_vectors_for_model(db, emb_model)
+        query_hash = hashlib.sha1(f"q:{cleaned_query}".encode("utf-8")).hexdigest()[:16]
+
+        # Embed query (and any uncached chunks in full scope up to 128 per request)
+        uncached_chunks = [
+            ch for _, ch in all_scoped_chunks if ch.content_hash not in persisted_map
+        ][:128]
+        q_vecs = _INDEX._fetch_embeddings(
+            [cleaned_query],
+            [query_hash],
+            runtime,
+            db=db,
+            task_type="RETRIEVAL_QUERY",
+        )
+        if q_vecs and len(q_vecs) == 1:
+            q_emb = q_vecs[0]
+            if uncached_chunks:
+                new_vecs = _INDEX._fetch_embeddings(
+                    [ch.search_text for ch in uncached_chunks],
+                    [ch.content_hash for ch in uncached_chunks],
+                    runtime,
+                    db=db,
+                    task_type="RETRIEVAL_DOCUMENT",
+                )
+                if new_vecs and len(new_vecs) == len(uncached_chunks):
+                    for ch, vec in zip(uncached_chunks, new_vecs, strict=True):
+                        persisted_map[ch.content_hash] = vec
+
+            # Compute full-corpus dense cosine scores across ALL persisted scoped chunks
+            dense_ranked: list[tuple[int, _IndexedChunk, float]] = []
+            for orig_idx, ch in all_scoped_chunks:
+                vec = persisted_map.get(ch.content_hash)
+                if vec is None:
+                    continue
+                cos = _cosine_dense(q_emb, vec)
+                dense_ranked.append((orig_idx, ch, cos))
+
+            if dense_ranked:
                 scoring_mode = "hybrid_bm25_tfidf_embedding"
-                q_emb = vectors[0]
-                for idx_r, it in enumerate(rerank_pool):
-                    emb_cos = _cosine_dense(q_emb, vectors[idx_r + 1])
+                dense_ranked.sort(key=lambda x: x[2], reverse=True)
+                dense_rank_map: dict[int, tuple[int, float]] = {
+                    orig_idx: (rank, cos) for rank, (orig_idx, _ch, cos) in enumerate(dense_ranked, start=1)
+                }
+                lexical_by_idx: dict[int, dict[str, Any]] = {it["idx"]: it for it in deduped}
+
+                # RRF + weighted hybrid fusion for lexical hits
+                rrf_k = 60.0
+                for lex_rank, it in enumerate(deduped, start=1):
+                    d_info = dense_rank_map.get(it["idx"])
+                    emb_cos = d_info[1] if d_info is not None else None
                     it["embedding_score"] = emb_cos
-                    fused = (
-                        0.40 * it["norm_bm25"]
-                        + 0.25 * it["tfidf"]
-                        + 0.35 * emb_cos
-                        + it["bonus"]
-                    ) * it["org_boost"]
+                    rrf_bonus = (1.0 / (rrf_k + lex_rank)) + (
+                        (1.0 / (rrf_k + d_info[0])) if d_info is not None else 0.0
+                    )
+                    if emb_cos is not None:
+                        fused = (
+                            0.38 * it["norm_bm25"]
+                            + 0.22 * it["tfidf"]
+                            + 0.40 * emb_cos
+                            + it["bonus"]
+                            + 6.0 * rrf_bonus
+                        ) * it["org_boost"]
+                    else:
+                        fused = it["lexical_score"]
                     it["final_score"] = fused
-                for it in deduped[len(rerank_pool) :]:
-                    it["embedding_score"] = None
-                    it["final_score"] = it["lexical_score"]
+
+                # Add pure-semantic dense hits that had zero lexical overlap across the ENTIRE corpus
+                dense_entity_counts: Counter[tuple[str, str, int]] = Counter(
+                    (it["chunk"].source_type, it["chunk"].origin, it["chunk"].source_id) for it in deduped
+                )
+                for dense_rank, (orig_idx, ch, emb_cos) in enumerate(dense_ranked[: max(top_k * 3, 24)], start=1):
+                    if orig_idx in lexical_by_idx or emb_cos < 0.35:
+                        continue
+                    entity_key = (ch.source_type, ch.origin, ch.source_id)
+                    if dense_entity_counts[entity_key] >= max_per_entity:
+                        continue
+                    dense_entity_counts[entity_key] += 1
+                    org_boost = (
+                        1.08
+                        if (organization_id is not None and ch.organization_id == organization_id)
+                        else 1.0
+                    )
+                    rrf_bonus = 1.0 / (rrf_k + dense_rank)
+                    deduped.append(
+                        {
+                            "idx": orig_idx,
+                            "chunk": ch,
+                            "bm25": 0.0,
+                            "tfidf": 0.0,
+                            "norm_bm25": 0.0,
+                            "bonus": 0.0,
+                            "org_boost": org_boost,
+                            "lexical_score": 0.0,
+                            "embedding_score": emb_cos,
+                            "final_score": (emb_cos * 0.72 + 6.0 * rrf_bonus) * org_boost,
+                            "matched_chunks_count": 1,
+                        }
+                    )
             else:
                 for it in deduped:
                     it["embedding_score"] = None
@@ -1587,53 +1915,79 @@ def search_knowledge_with_meta(
             for it in deduped:
                 it["embedding_score"] = None
                 it["final_score"] = it["lexical_score"]
+    else:
+        for it in deduped:
+            it["embedding_score"] = None
+            it["final_score"] = it["lexical_score"]
 
-        deduped.sort(key=lambda x: x["final_score"], reverse=True)
-
-        # Normalize final display score cleanly into (0, 1.0] while preserving exact ordering
-        top_items = deduped[:top_k]
-        hits: list[dict[str, Any]] = []
-        category_counts: dict[str, int] = Counter()
-
-        for it in top_items:
-            ch = it["chunk"]
-            matched_terms = _extract_matched_terms(cleaned_query, ch, query_tokens)
-            snippet = _extract_snippet(ch.text, matched_terms, max_len=240)
-            # Soft cap into (0, 0.9999] so UI bars & numeric scores stay intuitive
-            raw_score = it["final_score"]
-            display_score = round(min(0.9999, raw_score / (1.0 + 0.15 * max(0.0, raw_score - 0.85))), 4)
-            meta = dict(ch.metadata)
-            meta["bm25_score"] = round(it["bm25"], 4)
-            meta["tfidf_score"] = round(it["tfidf"], 4)
-            meta["embedding_score"] = (
-                round(it["embedding_score"], 4) if it["embedding_score"] is not None else None
-            )
-            meta["matched_chunks_count"] = it["matched_chunks_count"]
-            full_preview = ch.full_content_preview or _make_full_preview(ch.text, max_len=1200)
-            meta["full_content_preview"] = full_preview
-
-            hits.append(
-                {
-                    "source_type": ch.source_type,
-                    "source_id": ch.source_id,
-                    "title": ch.title,
-                    "snippet": snippet,
-                    "full_content_preview": full_preview,
-                    "score": display_score,
-                    "matched_terms": matched_terms,
-                    "highlights": matched_terms,
-                    "metadata": meta,
-                }
-            )
-            category_counts[ch.source_type] += 1
-
+    if not deduped:
         return {
             "query": cleaned_query,
-            "total": len(hits),
-            "hits": hits,
-            "category_counts": dict(category_counts),
+            "total": 0,
+            "hits": [],
+            "category_counts": {},
             "scoring_mode": scoring_mode,
         }
+
+    deduped.sort(key=lambda x: x["final_score"], reverse=True)
+
+    # Optional external Rerank API pass on top candidates
+    if (runtime.get("rerank_api_key") or "").strip() and (runtime.get("rerank_base_url") or "").strip():
+        rerank_candidates = deduped[: max(top_k * 2, 12)]
+        rerank_scores = _call_rerank_api(
+            cleaned_query,
+            [it["chunk"].search_text for it in rerank_candidates],
+            runtime,
+        )
+        if rerank_scores and len(rerank_scores) == len(rerank_candidates):
+            scoring_mode = f"{scoring_mode}_rerank"
+            for it, rsc in zip(rerank_candidates, rerank_scores, strict=True):
+                it["rerank_score"] = rsc
+                it["final_score"] = 0.65 * rsc + 0.35 * it["final_score"]
+            deduped.sort(key=lambda x: x["final_score"], reverse=True)
+
+    top_items = deduped[:top_k]
+    hits: list[dict[str, Any]] = []
+    category_counts: dict[str, int] = Counter()
+
+    for it in top_items:
+        ch = it["chunk"]
+        matched_terms = _extract_matched_terms(cleaned_query, ch, query_tokens)
+        snippet = _extract_snippet(ch.text, matched_terms, max_len=240)
+        raw_score = it["final_score"]
+        display_score = round(min(0.9999, raw_score / (1.0 + 0.15 * max(0.0, raw_score - 0.85))), 4)
+        meta = dict(ch.metadata)
+        meta["bm25_score"] = round(it["bm25"], 4)
+        meta["tfidf_score"] = round(it["tfidf"], 4)
+        meta["embedding_score"] = (
+            round(it["embedding_score"], 4) if it["embedding_score"] is not None else None
+        )
+        meta["matched_chunks_count"] = it["matched_chunks_count"]
+        full_preview = ch.full_content_preview or _make_full_preview(ch.text, max_len=1200)
+        meta["full_content_preview"] = full_preview
+
+        hits.append(
+            {
+                "source_type": ch.source_type,
+                "source_id": ch.source_id,
+                "title": ch.title,
+                "snippet": snippet,
+                "full_content_preview": full_preview,
+                "score": display_score,
+                "matched_terms": matched_terms,
+                "highlights": matched_terms,
+                "metadata": meta,
+            }
+        )
+        category_counts[ch.source_type] += 1
+
+    return {
+        "query": cleaned_query,
+        "total": len(hits),
+        "hits": hits,
+        "category_counts": dict(category_counts),
+        "scoring_mode": scoring_mode,
+    }
 
 
 def search_knowledge(
@@ -1767,6 +2121,7 @@ def get_meeting_rag_context(
     meeting_id: int,
     query_text: str,
     top_k: int = 10,
+    exclude_self_minutes: bool = False,
 ) -> dict[str, Any]:
     """Assemble structured multi-source RAG context & citations for a specific meeting."""
     meeting = (
@@ -1790,13 +2145,15 @@ def get_meeting_rag_context(
     elif meeting_title and len(effective_query) < 12:
         effective_query = f"{effective_query} {meeting_title}"
 
-    # 1. Run unified hybrid search scoped to meeting's organization (+ ancestors/global)
+    # 1. Run unified hybrid search scoped to meeting's organization (+ ancestors/global),
+    # optionally excluding the current meeting's own minutes during minutes regeneration.
     search_res = search_knowledge_with_meta(
         db=db,
         query=effective_query,
         categories=None,
         organization_id=organization_id,
         top_k=max(top_k, 10),
+        exclude_meeting_id=meeting_id if exclude_self_minutes else None,
     )
     hits: list[dict[str, Any]] = search_res["hits"]
 
@@ -1957,10 +2314,72 @@ def get_meeting_rag_context(
     }
 
 
-def rebuild_index(db: Session) -> dict[str, Any]:
-    """Force full rebuild of the in-memory hybrid RAG index and return statistics."""
+def rebuild_index(db: Session, *, vectorize: bool = True) -> dict[str, Any]:
+    """Force full rebuild of the hybrid RAG index and pre-vectorize corpus chunks when Embedding is configured."""
     invalidate_rag_cache()
-    return _INDEX.rebuild(db)
+    _INDEX.rebuild(db)
+    if vectorize:
+        _INDEX.vectorize_corpus(db)
+    return _INDEX.get_stats_dict(db)
+
+
+def get_document_chunks_preview(db: Session, doc_id: int) -> dict[str, Any]:
+    """Return chunk breakdown and vectorization status for a specific KnowledgeDocument."""
+    _INDEX.ensure_fresh(db)
+    runtime = get_runtime_settings(db)
+    provider = resolve_embedding_provider(runtime)
+    model = _resolve_embedding_model(runtime, provider)
+    persisted_dims: dict[str, int] = {}
+    try:
+        for chash, vjson in (
+            db.query(KnowledgeEmbeddingCache.content_hash, KnowledgeEmbeddingCache.vector_json)
+            .filter(KnowledgeEmbeddingCache.model == model)
+            .all()
+        ):
+            try:
+                vec = json.loads(vjson) if vjson else []
+                persisted_dims[str(chash)] = len(vec) if isinstance(vec, list) else 0
+            except Exception:
+                persisted_dims[str(chash)] = 0
+    except Exception:
+        persisted_dims = {}
+
+    with _INDEX._lock:
+        doc_chunks = [
+            ch
+            for ch in _INDEX.chunks
+            if ch.origin == "knowledge_document" and ch.source_id == doc_id
+        ]
+    doc_chunks.sort(key=lambda c: int(c.metadata.get("chunk_index", 0)))
+    items = []
+    for pos, ch in enumerate(doc_chunks):
+        cidx = int(ch.metadata.get("chunk_index", pos))
+        dim = persisted_dims.get(ch.content_hash, 0)
+        has_vec = ch.content_hash in persisted_dims
+        items.append(
+            {
+                "chunk_id": ch.chunk_key,
+                "index": cidx,
+                "chunk_index": cidx,
+                "chunk_count": int(ch.metadata.get("total_chunks", len(doc_chunks) or 1)),
+                "section_heading": str(ch.metadata.get("section_heading") or ""),
+                "text": ch.text,
+                "length": len(ch.text),
+                "char_length": len(ch.text),
+                "content_hash": ch.content_hash,
+                "has_embedding": has_vec,
+                "vectorized": has_vec,
+                "embedding_dim": dim,
+            }
+        )
+    return {
+        "document_id": doc_id,
+        "embedding_provider": provider,
+        "embedding_model": model,
+        "total_chunks": len(items),
+        "vectorized_chunks": sum(1 for it in items if it["has_embedding"]),
+        "chunks": items,
+    }
 
 
 def get_index_stats(db: Session) -> dict[str, Any]:

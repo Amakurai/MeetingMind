@@ -123,31 +123,31 @@ export async function startWavChunkStream(options: {
     const muteGain = ctx.createGain();
     muteGain.gain.value = 0;
     let pcmChunks: Float32Array[] = [];
+    let speechHeard = false;
+    let chunkSamples = 0;
+    let trailingSilenceSec = 0;
     let stopped = false;
     let totalElapsedSec = 0;
     let flushing = Promise.resolve();
-
-    processor.onaudioprocess = (e: AudioProcessingEvent) => {
-      if (stopped) return;
-      const input = e.inputBuffer.getChannelData(0);
-      pcmChunks.push(new Float32Array(input));
-    };
-
-    source.connect(processor);
-    processor.connect(muteGain);
-    muteGain.connect(ctx.destination);
+    const sampleRate = ctx.sampleRate || 48000;
+    const minPauseFlushSec = 1.2;
+    const pauseGapSec = 0.65;
+    const maxChunkSec = Math.max(2.0, chunkMs / 1000);
 
     const flushSlice = (forceFinal: boolean) => {
       const batch = pcmChunks;
       pcmChunks = [];
+      chunkSamples = 0;
+      trailingSilenceSec = 0;
+      speechHeard = false;
       if (!batch.length) return;
       const raw = concatFloat32(batch);
-      const sliceDuration = raw.length / (ctx.sampleRate || 48000);
+      const sliceDuration = raw.length / sampleRate;
       const offsetAtStart = totalElapsedSec;
       totalElapsedSec += sliceDuration;
       if (!forceFinal && sliceDuration < 0.4) return;
       if (computeRms(raw) < rmsThreshold) return;
-      const pcm16k = downsampleTo16k(raw, ctx.sampleRate || 48000);
+      const pcm16k = downsampleTo16k(raw, sampleRate);
       const wavBlob = encodePcm16Wav(pcm16k, TARGET_SAMPLE_RATE);
       flushing = flushing
         .then(() => options.onChunk(wavBlob, Number(offsetAtStart.toFixed(2))))
@@ -156,9 +156,40 @@ export async function startWavChunkStream(options: {
         });
     };
 
+    processor.onaudioprocess = (e: AudioProcessingEvent) => {
+      if (stopped) return;
+      const frame = new Float32Array(e.inputBuffer.getChannelData(0));
+      const frameSec = frame.length / sampleRate;
+      const frameRms = computeRms(frame);
+      if (frameRms >= rmsThreshold) {
+        speechHeard = true;
+        trailingSilenceSec = 0;
+      } else if (speechHeard) {
+        trailingSilenceSec += frameSec;
+      }
+      pcmChunks.push(frame);
+      chunkSamples += frame.length;
+      const bufferedSec = chunkSamples / sampleRate;
+      if (
+        (speechHeard && bufferedSec >= minPauseFlushSec && trailingSilenceSec >= pauseGapSec) ||
+        bufferedSec >= maxChunkSec
+      ) {
+        flushSlice(false);
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(muteGain);
+    muteGain.connect(ctx.destination);
+
     const timer = window.setInterval(() => {
-      if (!stopped) flushSlice(false);
-    }, chunkMs);
+      if (!stopped && chunkSamples > 0) {
+        const bufferedSec = chunkSamples / sampleRate;
+        if (bufferedSec >= maxChunkSec) {
+          flushSlice(false);
+        }
+      }
+    }, Math.min(1000, chunkMs));
 
     return {
       stop: async () => {

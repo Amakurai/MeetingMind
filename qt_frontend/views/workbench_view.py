@@ -57,6 +57,7 @@ from qt_frontend.api_client import (
     BackendClient,
     MinutesStreamWorker,
     TranscriptWsWorker,
+    run_parallel,
 )
 from qt_frontend.audio_helper import AudioPlayerBar, WavMicRecorder
 from qt_frontend.dialogs.email_draft_dialog import EmailDraftDialog
@@ -955,6 +956,7 @@ class WorkbenchInterface(QWidget):
         self.ver_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.ver_table.verticalHeader().setVisible(False)
         self.ver_table.setMaximumHeight(180)
+        self.ver_table.itemSelectionChanged.connect(self._preview_selected_version)
         vh = self.ver_table.horizontalHeader()
         vh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         vh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -1014,12 +1016,16 @@ class WorkbenchInterface(QWidget):
 
         self.act_extract_btn = PushButton(FIF.ROBOT, "从转写提取", page)
         self.act_extract_btn.clicked.connect(self._extract_action_items)
+        self.act_batch_btn = PushButton(FIF.ACCEPT, "批量确认", page)
+        self.act_batch_btn.setToolTip("批量确认勾选或全部待确认待办事项")
+        self.act_batch_btn.clicked.connect(self._batch_confirm_actions)
         self.act_add_btn = PushButton(FIF.ADD, "新增待办", page)
         self.act_add_btn.clicked.connect(lambda: self._edit_action_item(None))
 
         bar.addWidget(self.act_seg)
         bar.addStretch(1)
         bar.addWidget(self.act_extract_btn)
+        bar.addWidget(self.act_batch_btn)
         bar.addWidget(self.act_add_btn)
         lay.addLayout(bar)
 
@@ -1134,9 +1140,12 @@ class WorkbenchInterface(QWidget):
         self._update_flow()
 
         def fetch():
-            meeting = self._client.get_meeting(meeting_id)
-            versions = self._client.list_minutes_versions(meeting_id)
-            return meeting, versions, self._client.list_templates(), self._client.get_settings()
+            return run_parallel(
+                lambda: self._client.get_meeting(meeting_id),
+                lambda: self._client.list_minutes_versions(meeting_id),
+                self._client.list_templates,
+                self._client.get_settings,
+            )
 
         def done(result) -> None:
             if request_id != self._fetch_id or self._closing:
@@ -1223,9 +1232,9 @@ class WorkbenchInterface(QWidget):
             if any(can_seek(m, s) for s in self._segments) else
             "已导入文字，未指定的时间按发言长度估算。点选一句即可修改。"
             if self._segments and all(s.get("source") == "import" for s in self._segments) else
-            "实时发言会同步到悬浮字幕。点击任意一行校对。" if self._segments else engine_description(self._settings)
+            "实时发言会同步到悬浮字幕。点击任意一行校对。" if self._segments else "上传录音、开启实时同传，或直接在下方输入发言。"
         )
-        self.input_hint.setToolTip(engine_description(self._settings))
+        self.input_hint.setToolTip("")
         self.empty_input.setVisible(not self._segments)
         self.transcript_split.setVisible(bool(self._segments))
         audio = bool(m.get("audio_file_path"))
@@ -1238,6 +1247,13 @@ class WorkbenchInterface(QWidget):
         has_model = asr_available(self._settings)
         self.rec_live_btn.setToolTip("按停顿分段识别，有翻译模型时同步翻译" if has_model else "需要本地语音模型或已配置的语音服务")
         self.ws_status_lbl.setToolTip("实时文字和同传字幕的连接状态，与语音模型是否可用无关")
+
+    def apply_settings(self, settings: dict[str, Any]) -> None:
+        self._settings = dict(settings or {})
+        if self._meeting is not None:
+            self._update_meta()
+            self._refresh_translation_hint()
+            self._update_flow()
 
     def _render_meeting_header(self, m: dict[str, Any]) -> None:
         self._update_meta()
@@ -1326,18 +1342,74 @@ class WorkbenchInterface(QWidget):
     def _merge_incoming(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
             return
-        old = {s["id"]: s for s in self._segments}
-        incoming = {s["id"]: s for s in rows if s.get("id") and s.get("meeting_id", self._meeting_id) == self._meeting_id}
-        if all(old.get(k) == v for k, v in incoming.items()):
+        old_segments = self._segments
+        old = {int(s["id"]): s for s in old_segments}
+        incoming = {
+            int(s["id"]): s
+            for s in rows
+            if s.get("id") and s.get("meeting_id", self._meeting_id) == self._meeting_id
+        }
+        incoming = {key: value for key, value in incoming.items() if old.get(key) != value}
+        if not incoming:
             return
         drafts, _ = self._translation_drafts()
-        old.update(incoming)
-        self._segments = sorted(old.values(), key=lambda s: (s.get("seq_no", 0), s["id"]))
-        self._render_transcripts()
-        self._render_bilingual(update_minutes=False, drafts=drafts)
+        merged = dict(old)
+        merged.update(incoming)
+        new_segments = sorted(merged.values(), key=lambda s: (s.get("seq_no", 0), s["id"]))
+
+        # Streaming usually appends a row or edits the tail. Update those rows in
+        # place instead of rebuilding every hidden table and cell widget per message.
+        old_order_kept = len(new_segments) >= len(old_segments) and all(
+            new_segments[i].get("id") == old_segments[i].get("id")
+            for i in range(len(old_segments))
+        )
+        self._segments = new_segments
+        if old_order_kept:
+            changed_indices = [
+                i for i, segment in enumerate(old_segments)
+                if int(segment["id"]) in incoming
+            ]
+            self._apply_incremental_segments(
+                changed_indices,
+                new_segments[len(old_segments):],
+                drafts,
+            )
+        else:
+            self._render_transcripts()
+            self._render_bilingual(update_minutes=False, drafts=drafts)
         self._update_flow()
         self.tr_table.scrollToBottom()
-        self.bi_table.scrollToBottom()
+        if self.bi_table.isVisible():
+            self.bi_table.scrollToBottom()
+
+    def _apply_incremental_segments(
+        self,
+        changed_indices: list[int],
+        appended: list[dict[str, Any]],
+        drafts: dict[int, str],
+    ) -> None:
+        """Patch only changed/appended rows, preserving existing cell widgets and selection."""
+        old_count = len(self._segments) - len(appended)
+        self.tr_table.blockSignals(True)
+        try:
+            with freeze_table(self.tr_table), freeze_table(self.bi_table):
+                if appended:
+                    self.tr_table.setRowCount(len(self._segments))
+                    self.bi_table.setRowCount(len(self._segments))
+                for i in changed_indices:
+                    segment = self._segments[i]
+                    self._set_transcript_row(i, segment)
+                    self._update_bilingual_row(i, segment, drafts.get(int(segment["id"])))
+                for offset, segment in enumerate(appended):
+                    i = old_count + offset
+                    self._set_transcript_row(i, segment)
+                    self._set_bilingual_row(i, segment)
+        finally:
+            self.tr_table.blockSignals(False)
+        if changed_indices or appended:
+            self._table_revs[0] += 1
+            self._table_revs[1] += 1
+            self._resize_timer.start(30)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1373,28 +1445,33 @@ class WorkbenchInterface(QWidget):
                     table.setRowHeight(row, height)
         self.ws_status_lbl.setVisible(self.width() > 865 and self._meeting is not None)
 
+    def _set_transcript_row(self, i: int, s: dict[str, Any]) -> None:
+        num = QTableWidgetItem(str(s.get("seq_no") or i + 1))
+        num.setData(Qt.ItemDataRole.UserRole, int(s["id"]))
+        self.tr_table.setItem(i, 0, num)
+        playable = can_seek(self._meeting or {}, s)
+        when = QTableWidgetItem(("▶  " if playable else "") + format_seconds(s.get("start_time")))
+        when.setToolTip("点击回听这句话" if playable else "此句没有对应的录音位置")
+        self.tr_table.setItem(i, 1, when)
+        speaker = QTableWidgetItem(str(s.get("speaker_name") or "发言人"))
+        speaker.setToolTip(speaker.text())
+        self.tr_table.setItem(i, 2, speaker)
+        content = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
+        content.setToolTip(str(s.get("text") or ""))
+        self.tr_table.setItem(i, 3, content)
+
     def _render_transcripts(self) -> None:
         self.tr_table.blockSignals(True)
-        with freeze_table(self.tr_table):
-            self.tr_table.clearSelection()
-            self.tr_table.setRowCount(len(self._segments))
-            for i, s in enumerate(self._segments):
-                num = QTableWidgetItem(str(s.get("seq_no") or i + 1))
-                num.setData(Qt.ItemDataRole.UserRole, int(s["id"]))
-                self.tr_table.setItem(i, 0, num)
-                playable = can_seek(self._meeting or {}, s)
-                when = QTableWidgetItem(("▶  " if playable else "") + format_seconds(s.get("start_time")))
-                when.setToolTip("点击回听这句话" if playable else "此句没有对应的录音位置")
-                self.tr_table.setItem(i, 1, when)
-                speaker = QTableWidgetItem(str(s.get("speaker_name") or "发言人"))
-                speaker.setToolTip(speaker.text())
-                self.tr_table.setItem(i, 2, speaker)
-                content = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
-                content.setToolTip(str(s.get("text") or ""))
-                self.tr_table.setItem(i, 3, content)
-                if self._selected_seg_id == s.get("id"):
-                    self.tr_table.selectRow(i)
-        self.tr_table.blockSignals(False)
+        try:
+            with freeze_table(self.tr_table):
+                self.tr_table.clearSelection()
+                self.tr_table.setRowCount(len(self._segments))
+                for i, s in enumerate(self._segments):
+                    self._set_transcript_row(i, s)
+                    if self._selected_seg_id == s.get("id"):
+                        self.tr_table.selectRow(i)
+        finally:
+            self.tr_table.blockSignals(False)
         self._table_revs[0] += 1
         self._resize_timer.start(30)
 
@@ -1490,7 +1567,7 @@ class WorkbenchInterface(QWidget):
 
     def _confirm_asr_target(self, settings: dict[str, Any]) -> bool:
         target = str(settings.get("asr_target") or "")
-        if target.startswith("openai_whisper|"):
+        if target.startswith(("openai_whisper|", "doubao_asr|")):
             return confirm_dialog(
                 self, "使用云端语音识别？", f"录音将发送到 {target.partition('|')[2]}。请确认可以将这段音频交给该服务处理。",
                 yes_text="继续识别",
@@ -1791,16 +1868,24 @@ class WorkbenchInterface(QWidget):
         self.translate_btn.setText("翻译纪要" if is_minutes else "翻译转写")
         self._update_flow()
 
-    def _set_bilingual_row(self, i: int, s: dict[str, Any]) -> None:
-        sid = int(s["id"])
+    def _update_bilingual_row(
+        self,
+        i: int,
+        s: dict[str, Any],
+        draft: str | None = None,
+    ) -> None:
         meta = QTableWidgetItem(f"{format_seconds(s.get('start_time'))} · {s.get('speaker_name') or '发言人'}")
         src = QTableWidgetItem(str(s.get("cleaned_text") or s.get("text") or ""))
-        tgt = QTableWidgetItem(str(s.get("translated_text") or ""))
+        tgt = QTableWidgetItem(str(draft if draft is not None else (s.get("translated_text") or "")))
         for item in (meta, src):
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         for j, item in enumerate((meta, src, tgt)):
             item.setToolTip(item.text())
             self.bi_table.setItem(i, j, item)
+
+    def _set_bilingual_row(self, i: int, s: dict[str, Any]) -> None:
+        sid = int(s["id"])
+        self._update_bilingual_row(i, s)
         wrapper = QWidget(self.bi_table)
         wrapper.setObjectName("TableCellWrap")
         btn = make_cell_button("保存", wrapper, tooltip="保存这一句的译文", height=26)
@@ -1822,8 +1907,8 @@ class WorkbenchInterface(QWidget):
             self.bi_table.setRowCount(len(self._segments))
             for i, seg in enumerate(self._segments):
                 self._set_bilingual_row(i, seg)
-                if drafts and seg["id"] in drafts:
-                    self.bi_table.item(i, 2).setText(drafts[seg["id"]])
+                if drafts and int(seg["id"]) in drafts:
+                    self.bi_table.item(i, 2).setText(drafts[int(seg["id"])])
         self._table_revs[1] += 1
         if update_minutes:
             if minutes_html is None:
@@ -2191,6 +2276,20 @@ class WorkbenchInterface(QWidget):
             if self._compare_after_save:
                 self._run_version_diff()
         self._compare_after_save = False
+
+    def _preview_selected_version(self) -> None:
+        rows = self.ver_table.selectionModel().selectedRows()
+        if not rows:
+            return
+        vno = self.ver_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
+        ver = next((v for v in self._versions if v.get("version_number") == vno), None)
+        if not ver:
+            return
+        note = str(ver.get("change_note") or "版本快照")
+        author = str(ver.get("created_by") or "AI Agent")
+        md = str(ver.get("markdown_content") or ver.get("summary") or "")
+        header_md = f"**版本快照 v{vno}** · 修改人：{author} · 说明：{note}\n\n---\n\n"
+        self.diff_browser.setHtml(markdown_to_html(header_md + md))
 
     def _run_version_diff(self) -> None:
         if not self._meeting_id:
