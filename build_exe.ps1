@@ -107,6 +107,8 @@ if (-not (Test-Path $VenvPython)) {
         "fastapi>=0.115.0" `
         "uvicorn[standard]>=0.32.0" `
         "sqlalchemy>=2.0.36" `
+        "pymysql>=1.1.0" `
+        "cryptography>=42.0.0" `
         "pydantic>=2.10.0" `
         "pydantic-settings>=2.0.0" `
         "python-multipart>=0.0.12" `
@@ -126,7 +128,9 @@ if (-not (Test-Path $VenvPython)) {
 # 增量补齐 PyQt6 Fluent 桌面框架、Markdown 渲染、PDF 与 DOCX 知识库解析依赖（兼容复用的老构建环境）。
 & $VenvPython -m pip install --disable-pip-version-check `
     "PyQt6>=6.7.0" "PyQt6-Fluent-Widgets>=1.7.0" `
-    "markdown-it-py>=3.0,<5" "pypdf>=4.0.0" "python-docx>=1.1.0" "setuptools<81"
+    "markdown-it-py>=3.0,<5" "pypdf>=4.0.0" "python-docx>=1.1.0" `
+    "pymysql>=1.1.0" "cryptography>=42.0.0" `
+    "openpyxl>=3.1.0" "python-pptx>=1.0.0" "edge-tts>=6.1.0" "setuptools<81"
 if ($LASTEXITCODE -ne 0) { throw "PyQt6 Fluent 与文档解析依赖安装失败" }
 
 if ($OfflineASR -or $OfflineTranslation) {

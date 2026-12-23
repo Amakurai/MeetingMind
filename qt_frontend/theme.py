@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import sys
 from datetime import datetime
 from typing import Any
 
 from markdown_it import MarkdownIt
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QIcon
 from PyQt6.QtWidgets import QFrame, QLabel, QWidget
-from qfluentwidgets import Theme, isDarkTheme, setTheme, setThemeColor
+from qfluentwidgets import SubtitleLabel, Theme, TitleLabel, isDarkTheme, setTheme, setThemeColor
 
 # Signature anti-AI-purple accent: Deep Slate Teal (#0F766E)
 ACCENT_HEX = "#0F766E"
@@ -432,10 +434,247 @@ def _common_widget_qss(t: dict[str, str]) -> str:
     """
 
 
+class _FluentModalDragFitController(QObject):
+    """Keep FluentWindow title bar uncovered/draggable, allow mask & card dragging, and prevent bottom clipping."""
+
+    def __init__(self, dlg: QWidget) -> None:
+        super().__init__(dlg)
+        self._dlg = dlg
+        self._host: QWidget | None = dlg.window() if dlg.window() is not dlg else None
+        self._syncing = False
+        self._drag_handles: set[QWidget] = set()
+        self._card_press_global: QPoint | None = None
+        self._card_start_pos = QPoint()
+        self._card_dragging = False
+        self._card_offset: QPoint | None = None
+        self._win_press_global: QPoint | None = None
+        self._win_start_pos = QPoint()
+        self._win_dragging = False
+
+        if self._host is not None:
+            # Replace MaskDialogBase's raw host-resize filter so y=title_bar_height is preserved.
+            self._host.removeEventFilter(dlg)
+            self._host.installEventFilter(self)
+
+        dlg.installEventFilter(self)
+        mask = getattr(dlg, "windowMask", None)
+        if isinstance(mask, QWidget):
+            mask.installEventFilter(self)
+        card = getattr(dlg, "widget", None)
+        if isinstance(card, QWidget):
+            card.installEventFilter(self)
+            self._register_drag_handles()
+
+        self._sync_geometry()
+
+    def _register_drag_handles(self) -> None:
+        dlg = self._dlg
+        card = getattr(dlg, "widget", None)
+        candidates: list[QWidget] = []
+        title_lbl = getattr(dlg, "titleLabel", None)
+        if isinstance(title_lbl, QWidget):
+            candidates.append(title_lbl)
+        if isinstance(card, QWidget):
+            for child in card.findChildren((SubtitleLabel, TitleLabel)):
+                if isinstance(child, QWidget):
+                    candidates.append(child)
+        for handle in candidates:
+            if handle not in self._drag_handles:
+                self._drag_handles.add(handle)
+                handle.setCursor(Qt.CursorShape.OpenHandCursor)
+                handle.installEventFilter(self)
+
+    def _title_bar_offset(self) -> int:
+        host = self._host
+        if host is None:
+            return 0
+        tb = getattr(host, "titleBar", None)
+        if isinstance(tb, QWidget) and not tb.isHidden():
+            h = tb.height() or tb.sizeHint().height()
+            if h > 0:
+                return int(h)
+        return 0
+
+    def _centered_card_pos(self) -> QPoint:
+        dlg = self._dlg
+        card = getattr(dlg, "widget", None)
+        if not isinstance(card, QWidget):
+            return QPoint()
+        cx = max(0, (dlg.width() - card.width()) // 2)
+        cy = max(0, (dlg.height() - card.height()) // 2)
+        return QPoint(cx, cy)
+
+    def _reapply_card_offset(self) -> None:
+        if self._card_offset is None:
+            return
+        try:
+            dlg = self._dlg
+            card = getattr(dlg, "widget", None)
+            if not isinstance(card, QWidget):
+                return
+            target = self._centered_card_pos() + self._card_offset
+            max_x = max(0, dlg.width() - card.width())
+            max_y = max(0, dlg.height() - card.height())
+            clamped = QPoint(max(0, min(target.x(), max_x)), max(0, min(target.y(), max_y)))
+            card.move(clamped)
+        except RuntimeError:
+            pass
+
+    def _sync_geometry(self) -> None:
+        if self._syncing:
+            return
+        try:
+            dlg = self._dlg
+            host = self._host
+            if host is None:
+                return
+            self._syncing = True
+            self._register_drag_handles()
+            top = self._title_bar_offset()
+            avail_w = max(200, host.width())
+            avail_h = max(180, host.height() - top)
+            if dlg.geometry().x() != 0 or dlg.geometry().y() != top or dlg.width() != avail_w or dlg.height() != avail_h:
+                dlg.setGeometry(0, top, avail_w, avail_h)
+            mask = getattr(dlg, "windowMask", None)
+            if isinstance(mask, QWidget):
+                mask.resize(avail_w, avail_h)
+            card = getattr(dlg, "widget", None)
+            if isinstance(card, QWidget):
+                card.setMaximumWidth(max(320, avail_w - 20))
+                card.setMaximumHeight(max(220, avail_h - 20))
+            hook = getattr(dlg, "_on_host_viewport_changed", None)
+            if callable(hook):
+                hook(avail_w, avail_h)
+            if self._card_offset is not None:
+                QTimer.singleShot(0, self._reapply_card_offset)
+        except RuntimeError:
+            pass
+        finally:
+            self._syncing = False
+
+    def _try_start_native_window_move(self, host: QWidget, global_pos: QPoint, spontaneous: bool) -> bool:
+        if not spontaneous or not host.isVisible():
+            return False
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+            return False
+        try:
+            wh = host.windowHandle()
+            if wh is not None and wh.startSystemMove():
+                return True
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            try:
+                from qframelesswindow.utils import startSystemMove
+
+                startSystemMove(host, global_pos)
+                return True
+            except Exception:
+                pass
+        return False
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
+        dlg = self._dlg
+        host = self._host
+        card = getattr(dlg, "widget", None)
+        mask = getattr(dlg, "windowMask", None)
+        etype = event.type()
+
+        if obj is host and etype == QEvent.Type.Resize:
+            self._sync_geometry()
+            return False
+
+        if obj is dlg:
+            if etype == QEvent.Type.Show:
+                self._sync_geometry()
+                QTimer.singleShot(0, self._sync_geometry)
+            elif etype == QEvent.Type.LayoutRequest and self._card_offset is not None:
+                QTimer.singleShot(0, self._reapply_card_offset)
+            return False
+
+        # 1. Drag main OS window via translucent backdrop when mask-click-to-close is disabled.
+        if obj is mask and host is not None:
+            closable = bool(getattr(dlg, "isClosableOnMaskClicked", lambda: False)())
+            if not closable:
+                if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                    self._win_press_global = event.globalPosition().toPoint()
+                    self._win_start_pos = host.pos()
+                    self._win_dragging = False
+                    return True
+                if (
+                    etype == QEvent.Type.MouseMove
+                    and self._win_press_global is not None
+                    and bool(event.buttons() & Qt.MouseButton.LeftButton)
+                ):
+                    gpos = event.globalPosition().toPoint()
+                    delta = gpos - self._win_press_global
+                    if not self._win_dragging and delta.manhattanLength() < 4:
+                        return True
+                    if not self._win_dragging and self._try_start_native_window_move(host, gpos, event.spontaneous()):
+                        self._win_press_global = None
+                        self._win_dragging = False
+                        return True
+                    self._win_dragging = True
+                    host.move(self._win_start_pos + delta)
+                    return True
+                if etype == QEvent.Type.MouseButtonRelease and self._win_press_global is not None:
+                    self._win_press_global = None
+                    self._win_dragging = False
+                    return True
+            return False
+
+        # 2. Drag the dialog card by its title header or non-interactive frame surface.
+        is_handle = isinstance(obj, QWidget) and obj in self._drag_handles
+        if isinstance(card, QWidget) and (is_handle or obj is card):
+            if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                if is_handle or not card.childrenRegion().contains(event.position().toPoint()):
+                    self._card_press_global = event.globalPosition().toPoint()
+                    self._card_start_pos = card.pos()
+                    self._card_dragging = True
+                    if isinstance(obj, QWidget):
+                        obj.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    return True
+            elif etype == QEvent.Type.MouseMove and self._card_dragging and self._card_press_global is not None:
+                delta = event.globalPosition().toPoint() - self._card_press_global
+                target = self._card_start_pos + delta
+                max_x = max(0, dlg.width() - card.width())
+                max_y = max(0, dlg.height() - card.height())
+                clamped = QPoint(max(0, min(target.x(), max_x)), max(0, min(target.y(), max_y)))
+                card.move(clamped)
+                self._card_offset = clamped - self._centered_card_pos()
+                return True
+            elif etype == QEvent.Type.MouseButtonRelease and self._card_dragging:
+                self._card_dragging = False
+                self._card_press_global = None
+                if isinstance(obj, QWidget):
+                    if is_handle:
+                        obj.setCursor(Qt.CursorShape.OpenHandCursor)
+                    else:
+                        obj.unsetCursor()
+                return True
+
+        return False
+
+
+def enable_fluent_dialog_drag_and_fit(dlg: QWidget | None) -> None:
+    """Attach titlebar-preserving drag & responsive fit behavior to a MaskDialogBase / MessageBoxBase dialog."""
+    if dlg is None or not (hasattr(dlg, "windowMask") and hasattr(dlg, "widget")):
+        return
+    existing = getattr(dlg, "_drag_fit_ctrl", None)
+    if isinstance(existing, _FluentModalDragFitController):
+        existing._sync_geometry()
+        return
+    ctrl = _FluentModalDragFitController(dlg)
+    setattr(dlg, "_drag_fit_ctrl", ctrl)
+
+
 def apply_dialog_qss(dialog_body: QWidget) -> None:
     """Apply Light/Dark form-label and input QSS inside MessageBoxBase center widgets without clobbering chrome."""
     t = palette_tokens()
     dialog_body.setStyleSheet(_common_widget_qss(t))
+    parent_dlg = dialog_body.parentWidget()
+    if parent_dlg is not None and hasattr(parent_dlg, "windowMask") and hasattr(parent_dlg, "widget"):
+        enable_fluent_dialog_drag_and_fit(parent_dlg)
 
 
 def apply_surface_qss(root: QWidget) -> None:

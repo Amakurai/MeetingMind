@@ -26,6 +26,7 @@ function AppShell() {
   const [activeMeeting, setActiveMeeting] = useState<Pick<Meeting, 'id' | 'title'> | null>(null);
   const activeMeetingId = activeMeeting?.id ?? null;
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('transcript');
+  const [autoRunMeetingId, setAutoRunMeetingId] = useState<number | null>(null);
   const [adminModule, setAdminModule] = useState<AdminModule>('organizations');
   const [createMeetingSignal, setCreateMeetingSignal] = useState(0);
   const [hasUnsavedMinutes, setHasUnsavedMinutes] = useState(false);
@@ -234,6 +235,10 @@ function AppShell() {
       {activeNav === 'meetings' && (
         <MeetingsPage
           onSelectMeeting={(id) => void handleOpenMeeting(id, 'transcript')}
+          onAutoRunMeeting={(id) => {
+            setAutoRunMeetingId(id);
+            void handleOpenMeeting(id, 'transcript');
+          }}
           onMeetingDeleted={handleMeetingDeleted}
           createSignal={createMeetingSignal}
         />
@@ -242,6 +247,8 @@ function AppShell() {
         <WorkbenchPage
           meetingId={activeMeetingId}
           initialTab={workbenchTab}
+          autoRunPipeline={autoRunMeetingId === activeMeetingId}
+          onAutoRunConsumed={() => setAutoRunMeetingId(null)}
           onTabChange={setWorkbenchTab}
           onBusyChange={setAudioBusy}
           onBack={() => void navigateTo('meetings')}

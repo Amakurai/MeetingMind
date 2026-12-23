@@ -13,9 +13,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_runtime_settings
 from app.services.asr_service import (
+    DOUBAO_FALLBACK_RESOURCE,
+    DOUBAO_MODEL_VERSION,
     _doubao_auth_headers,
     _doubao_endpoint,
     _doubao_resource_id,
+    _should_retry_doubao_legacy_resource,
     bundled_model,
     canonical_mode,
 )
@@ -113,6 +116,7 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "template_id": {"type": "integer", "description": "会议模板 ID"},
                     "language": {"type": "string", "description": "目标纪要语言（zh / en）"},
+                    "extract_actions": {"type": "boolean", "description": "是否同步抽取待办事项", "default": True},
                     "custom_instructions": {"type": "string", "description": "额外生成要求"},
                 },
             },
@@ -136,6 +140,13 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "source_language": {"type": "string", "description": "源语言"},
                     "target_language": {"type": "string", "description": "目标语言"},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["both", "transcripts", "minutes"],
+                        "default": "both",
+                        "description": "翻译范围：both（转写+纪要）、transcripts（仅转写）、minutes（仅纪要）",
+                    },
+                    "include_transcripts": {"type": "boolean", "default": True},
                     "include_minutes": {"type": "boolean", "default": True},
                 },
             },
@@ -342,29 +353,58 @@ def test_llm_connection(
                     "format": "wav",
                     "data": base64.b64encode(wav_buf.getvalue()).decode("ascii"),
                 },
-                "request": {"model_name": "bigmodel", "enable_itn": True, "enable_punc": True},
+                "request": {
+                    "model_name": "bigmodel",
+                    "model_version": DOUBAO_MODEL_VERSION,
+                    "enable_itn": True,
+                    "enable_punc": True,
+                },
             }
             try:
+                used_model = eff_model
                 with httpx.Client(timeout=10.0) as client:
                     resp = client.post(eff_base, headers=headers, json=probe_payload)
+                    status_code = (resp.headers.get("X-Api-Status-Code") or "").strip()
+                    status_msg = (resp.headers.get("X-Api-Message") or "").strip()
+                    if (
+                        not (200 <= resp.status_code < 300 and status_code in {"", "20000000", "20000003"})
+                        and _should_retry_doubao_legacy_resource(
+                            eff_model,
+                            resp.status_code,
+                            status_code,
+                            status_msg,
+                            resp.text[:240],
+                        )
+                    ):
+                        fb_headers = _doubao_auth_headers(merged, resource_id=DOUBAO_FALLBACK_RESOURCE)
+                        if fb_headers:
+                            resp = client.post(eff_base, headers=fb_headers, json=probe_payload)
+                            status_code = (resp.headers.get("X-Api-Status-Code") or "").strip()
+                            status_msg = (resp.headers.get("X-Api-Message") or "").strip()
+                            used_model = DOUBAO_FALLBACK_RESOURCE
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
-                status_code = (resp.headers.get("X-Api-Status-Code") or "").strip()
-                status_msg = (resp.headers.get("X-Api-Message") or "").strip()
                 if 200 <= resp.status_code < 300 and status_code in {"", "20000000", "20000003"}:
+                    if used_model != eff_model:
+                        msg = (
+                            f"豆包语音识别连通正常（Seed-ASR 2.0 内核，账号授权资源 {used_model}，"
+                            f"耗时 {latency_ms}ms）"
+                        )
+                    else:
+                        msg = f"豆包语音识别连通正常（{used_model}，耗时 {latency_ms}ms）"
                     return {
                         "ok": True,
                         "mode": "doubao_asr",
-                        "model": eff_model,
+                        "model": used_model,
                         "base_url": eff_base,
                         "latency_ms": latency_ms,
-                        "message": f"豆包语音识别连通正常（{eff_model}，耗时 {latency_ms}ms）",
+                        "message": msg,
                     }
                 reason = status_msg or resp.text[:160].strip() or f"HTTP {resp.status_code}"
                 code_part = f"状态码 {status_code}，" if status_code else f"HTTP {resp.status_code}，"
                 return {
                     "ok": False,
                     "mode": "doubao_asr",
-                    "model": eff_model,
+                    "model": used_model,
                     "base_url": eff_base,
                     "latency_ms": latency_ms,
                     "message": f"豆包语音鉴权或资源配置异常（{code_part}{reason}）",

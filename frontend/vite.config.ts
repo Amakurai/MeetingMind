@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 
 const frontendPort = Number(process.env.VITE_PORT) || 15173
@@ -36,5 +36,10 @@ export default defineConfig({
         changeOrigin: true,
       },
     },
+  },
+  test: {
+    // Admin CRUD tests render several large forms at once; keep the timeout generous
+    // enough for parallel CPU-bound suites on slower Windows workstations.
+    testTimeout: 15000,
   },
 })

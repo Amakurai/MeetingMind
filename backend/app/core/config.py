@@ -240,9 +240,9 @@ class Settings:
     llm_base_url: str = field(
         default_factory=lambda: os.getenv("LLM_BASE_URL")
         or os.getenv("OPENAI_BASE_URL")
-        or "https://api.openai.com/v1"
+        or "https://api.deepseek.com/v1"
     )
-    llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL") or "gpt-4o-mini")
+    llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL") or "deepseek-flash")
     embedding_provider: str = field(
         default_factory=lambda: (os.getenv("EMBEDDING_PROVIDER") or "auto").strip().lower()
     )

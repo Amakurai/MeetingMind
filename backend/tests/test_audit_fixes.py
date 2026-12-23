@@ -645,3 +645,449 @@ def test_live_audio_persistence_tts_grounding_mapreduce_smtp_and_mysql_url(
     assert len(sent_messages) == 1
 
 
+def test_autonomous_agent_translate_email_recipients_and_sse_stream(
+    seeded_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Create an isolated fresh meeting without pre-existing reviewed translations
+    created = seeded_client.post(
+        "/api/meetings",
+        json={
+            "title": "自主编排全链路验证会",
+            "scene_type": "meeting",
+            "language": "zh",
+            "target_language": "en",
+        },
+    )
+    assert created.status_code == 201, created.text
+    mid = created.json()["id"]
+
+    imp = seeded_client.post(
+        f"/api/meetings/{mid}/transcripts/import-text",
+        json={
+            "raw_text": (
+                "[00:05] 张磊：嗯，今天确认仓储系统接口上线时间。\n"
+                "[00:20] 李敏：我们决定本周五正式上线新版接口，没有异议。\n"
+                "[00:35] 王鹏：请李敏在周四前提交压测报告。"
+            ),
+            "language": "zh",
+        },
+    )
+    assert imp.status_code == 200, imp.text
+
+    # 1. Stream full closed-loop autonomous run via SSE and verify translate_and_polish succeeds + dedupes preprocessing
+    from app.services import agent_service
+
+    orig_org_core = agent_service._organize_transcript_core
+    orig_term_core = agent_service._correct_terminology_core
+    org_calls = 0
+    term_calls = 0
+
+    def _counted_org(*args, **kwargs):
+        nonlocal org_calls
+        org_calls += 1
+        return orig_org_core(*args, **kwargs)
+
+    def _counted_term(*args, **kwargs):
+        nonlocal term_calls
+        term_calls += 1
+        return orig_term_core(*args, **kwargs)
+
+    monkeypatch.setattr(agent_service, "_organize_transcript_core", _counted_org)
+    monkeypatch.setattr(agent_service, "_correct_terminology_core", _counted_term)
+
+    stream_res = seeded_client.post(
+        f"/api/agent/meetings/{mid}/autonomous-run/stream",
+        json={"instruction": "一键全链路闭环：整理转写、修正术语、生成纪要、翻译双语并起草跟进邮件", "max_steps": 6},
+    )
+    assert stream_res.status_code == 200, stream_res.text
+    events: list[tuple[str, dict]] = []
+    for block in stream_res.text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        evt_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                evt_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((evt_name, json.loads("\n".join(data_lines))))
+
+    step_events = [d for e, d in events if e == "step"]
+    result_events = [d for e, d in events if e == "result"]
+    assert len(step_events) >= 5
+    assert len(result_events) == 1
+    body = result_events[0]
+    assert "translate_and_polish" in body["executed_tools"]
+    assert "generate_minutes" in body["executed_tools"]
+    assert "generate_email_draft" in body["executed_tools"]
+    assert body["artifacts"]["translation"]["translated_segments"] >= 2
+    assert body["artifacts"]["minutes"]["version"] == 1
+    assert body["artifacts"]["email_draft"]["id"] > 0
+    # generate_minutes reused the session's organize_transcript & correct_terminology without calling them twice
+    assert org_calls == 1
+    assert term_calls == 1
+
+    # 2. Online Function-Calling: verify recipients forwarding + duplicate tool-call loop guard
+    from app.services.llm_service import llm_service
+
+    seeded_client.put("/api/admin/settings", json={"llm_api_key": "sk-auto-loop-guard"})
+    captured_msgs: list[list[dict]] = []
+    turns = iter(
+        [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "name": "retrieve_knowledge", "arguments": {"query": "WMS", "top_k": 3}},
+                    {
+                        "id": "c2",
+                        "name": "generate_email_draft",
+                        "arguments": {"language": "zh", "recipients": "cto@example.com"},
+                    },
+                ],
+                "raw_message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "retrieve_knowledge", "arguments": '{"query":"WMS","top_k":3}'}},
+                        {"id": "c2", "type": "function", "function": {"name": "generate_email_draft", "arguments": '{"language":"zh","recipients":"cto@example.com"}'}},
+                    ],
+                },
+            },
+            # Second round tries to repeat the exact same retrieve_knowledge call
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c3", "name": "retrieve_knowledge", "arguments": {"query": "WMS", "top_k": 3}},
+                ],
+                "raw_message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "c3", "type": "function", "function": {"name": "retrieve_knowledge", "arguments": '{"query":"WMS","top_k":3}'}},
+                    ],
+                },
+            },
+        ]
+    )
+
+    def _fake_chat_with_tools(messages, **kwargs):
+        captured_msgs.append(list(messages))
+        return next(turns, {"content": "执行完毕", "tool_calls": [], "raw_message": {"role": "assistant", "content": "执行完毕"}})
+
+    monkeypatch.setattr(llm_service, "chat_with_tools", _fake_chat_with_tools)
+    res_on = seeded_client.post(
+        f"/api/agent/meetings/{mid}/autonomous-run",
+        json={"instruction": "查资料并给 cto@example.com 起草邮件", "max_steps": 5},
+    )
+    assert res_on.status_code == 200, res_on.text
+    on_body = res_on.json()
+    assert on_body["executed_tools"] == ["retrieve_knowledge", "generate_email_draft"]
+    drafts = seeded_client.get(f"/api/agent/meetings/{mid}/email-drafts").json()
+    assert any("cto@example.com" in (d.get("recipients") or "") for d in drafts)
+
+
+def test_sql_sandbox_blocks_select_into_outfile_and_mysql_dialect_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad in (
+        "SELECT id INTO OUTFILE '/tmp/dump.txt' FROM meetings",
+        "SELECT id INTO DUMPFILE '/tmp/dump.bin' FROM meetings",
+        "SELECT * FROM information_schema.tables",
+        "CALL dangerous_proc()",
+    ):
+        with pytest.raises(SqlSafetyError):
+            validate_readonly_sql(bad)
+
+    svc = LLMService()
+    captured: list[list[dict]] = []
+
+    def _fake_sync(messages, **kwargs):
+        captured.append(messages)
+        return json.dumps({"sql": "SELECT COUNT(*) AS cnt FROM meetings LIMIT 10", "explanation": "MySQL count"})
+
+    monkeypatch.setattr(svc, "chat_completion_sync", _fake_sync)
+
+    class _FakeDialect:
+        name = "mysql"
+
+    class _FakeBind:
+        dialect = _FakeDialect()
+
+    class _FakeSession:
+        def get_bind(self):
+            return _FakeBind()
+
+    sql, _exp = svc.generate_sql_from_question(
+        db=_FakeSession(),  # type: ignore[arg-type]
+        question="统计本月会议数量",
+        llm_config=LLMConfig(api_key="sk-mysql", base_url="https://api.invalid/v1", model="gpt-4o-mini"),
+    )
+    assert "SELECT COUNT(*)" in sql
+    assert captured and "MySQL 8.0" in captured[0][0]["content"]
+    assert "CURDATE()" in captured[0][0]["content"]
+
+
+def test_pyqt_workbench_version_preview_and_autonomous_dialog(qtbot) -> None:
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from qt_frontend.dialogs.workbench_dialogs import AutonomousAgentDialog
+    from qt_frontend.views.workbench_view import WorkbenchInterface
+
+    class _StubClient:
+        api_base = "http://127.0.0.1:9/api"
+        ws_base = "ws://127.0.0.1:9"
+
+        def get_transcript_ws_url(self, meeting_id: int) -> str:
+            return f"{self.ws_base}/ws/meetings/{meeting_id}/transcript"
+
+    wb = WorkbenchInterface(_StubClient())  # type: ignore[arg-type]
+    qtbot.addWidget(wb)
+    wb._versions = [
+        {
+            "version_number": 2,
+            "change_note": "人工修订版",
+            "created_by": "产品经理",
+            "created_at": "2026-12-23T09:00:00",
+            "markdown_content": "# 修订纪要 v2\n\n- 确认周五上线",
+        },
+        {
+            "version_number": 1,
+            "change_note": "AI 初版",
+            "created_by": "agent",
+            "created_at": "2026-12-23T08:30:00",
+            "markdown_content": "# 初始纪要 v1",
+        },
+    ]
+    wb._render_versions()
+    wb.ver_table.selectRow(0)
+    # Must render cleanly via render_markdown_html without raising NameError
+    wb._preview_selected_version()
+    preview_txt = wb.diff_browser.toPlainText()
+    assert "版本快照 v2" in preview_txt
+    assert "确认周五上线" in preview_txt
+    assert hasattr(wb, "auto_agent_btn")
+
+    dlg = AutonomousAgentDialog(_StubClient(), {"id": 1, "title": "测试例会"})  # type: ignore[arg-type]
+    qtbot.addWidget(dlg)
+    assert "全链路闭环" in dlg.prompt_edit.toPlainText()
+    dlg.close()
+    wb.shutdown()
+
+
+def test_deepseek_v4_model_resolution_and_thinking_payload() -> None:
+    from app.services.llm_service import (
+        LLMConfig,
+        _prepare_chat_payload,
+        resolve_effective_llm_model,
+    )
+
+    assert resolve_effective_llm_model("https://api.deepseek.com/v1", "deepseek-chat") == "deepseek-flash"
+    assert resolve_effective_llm_model("https://api.deepseek.com/v1", "deepseek-reasoner") == "deepseek-v4-pro"
+    assert resolve_effective_llm_model("https://api.deepseek.com/v1", "deepseek-flash") == "deepseek-flash"
+    assert resolve_effective_llm_model("https://api.deepseek.com/v1", "deepseek-v4-pro") == "deepseek-v4-pro"
+    assert resolve_effective_llm_model("https://api.openai.com/v1", "gpt-4o-mini") == "gpt-4o-mini"
+
+    cfg_flash = LLMConfig(api_key="sk-ds", base_url="https://api.deepseek.com/v1", model="deepseek-chat")
+    p_flash, m_flash = _prepare_chat_payload(cfg_flash, {"model": cfg_flash.model, "messages": [], "max_tokens": 512})
+    assert m_flash == "deepseek-flash"
+    assert p_flash["model"] == "deepseek-flash"
+    assert p_flash["thinking"] == {"type": "disabled"}
+
+    cfg_pro = LLMConfig(api_key="sk-ds", base_url="https://api.deepseek.com/v1", model="deepseek-v4-pro")
+    p_pro, m_pro = _prepare_chat_payload(cfg_pro, {"model": cfg_pro.model, "messages": [], "max_tokens": 1024})
+    assert m_pro == "deepseek-v4-pro"
+    assert "thinking" not in p_pro
+    assert p_pro["max_tokens"] >= 8192
+
+    p_pro_tools, _ = _prepare_chat_payload(
+        cfg_pro, {"model": cfg_pro.model, "messages": [], "max_tokens": 1024}, for_tools=True
+    )
+    assert p_pro_tools["max_tokens"] >= 4096
+
+    p_pro_probe, _ = _prepare_chat_payload(
+        cfg_pro, {"model": cfg_pro.model, "messages": [], "max_tokens": 16}, for_probe=True
+    )
+    assert p_pro_probe["thinking"] == {"type": "disabled"}
+
+    cfg_openai = LLMConfig(api_key="sk-oa", base_url="https://api.openai.com/v1", model="gpt-4o-mini")
+    p_oa, m_oa = _prepare_chat_payload(cfg_openai, {"model": cfg_openai.model, "messages": [], "max_tokens": 512})
+    assert m_oa == "gpt-4o-mini"
+    assert "thinking" not in p_oa
+
+
+def test_doubao_seedasr_v2_default_and_fallback(
+    tmp_path: Path, db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from app.services import asr_service
+    from app.services.agent.tool_registry import test_llm_connection
+
+    assert asr_service.DOUBAO_DEFAULT_RESOURCE == "volc.seedasr.auc_turbo"
+
+    audio = tmp_path / "seedasr2.wav"
+    audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_post(self, url, headers=None, json=None, **kwargs):
+        seen_calls.append({"url": str(url), "headers": dict(headers or {}), "json": dict(json or {})})
+        res_id = (headers or {}).get("X-Api-Resource-Id")
+        req = httpx.Request("POST", str(url))
+        if res_id == "volc.seedasr.auc_turbo":
+            return httpx.Response(
+                200,
+                request=req,
+                headers={"X-Api-Status-Code": "45000030", "X-Api-Message": "requested resource not granted"},
+                json={"message": "requested resource not granted"},
+            )
+        return httpx.Response(
+            200,
+            request=req,
+            headers={"X-Api-Status-Code": "20000000", "X-Api-Message": "OK"},
+            json={
+                "audio_info": {"duration": 3000},
+                "result": {
+                    "text": "豆包语音2.0测试成功",
+                    "utterances": [{"text": "豆包语音2.0测试成功", "start_time": 0, "end_time": 3000}],
+                },
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", _fake_post)
+    res = asr_service.recognize(audio, "audio/wav", "zh", 3.0, {"asr_mode": "doubao_asr", "asr_api_key": "volc-k"})
+    assert res.status == "transcribed"
+    assert res.segments[0]["text"] == "豆包语音2.0测试成功"
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["headers"]["X-Api-Resource-Id"] == "volc.seedasr.auc_turbo"
+    assert seen_calls[0]["json"]["request"]["model_version"] == "400"
+    assert seen_calls[1]["headers"]["X-Api-Resource-Id"] == "volc.bigasr.auc_turbo"
+
+    seen_calls.clear()
+    probe = test_llm_connection(
+        db_session,
+        target="asr",
+        asr_mode="doubao_asr",
+        asr_api_key="volc-k",
+        asr_model="volc.seedasr.auc_turbo",
+    )
+    assert probe["ok"] is True
+    assert probe["model"] == "volc.bigasr.auc_turbo"
+    assert len(seen_calls) == 2
+
+
+def test_pyqt_modal_dialog_preserves_titlebar_fits_compact_window_and_drags(qtbot) -> None:
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from PyQt6.QtWidgets import QApplication
+    from qfluentwidgets import FluentWindow
+
+    from qt_frontend.dialogs.meeting_dialog import MeetingEditDialog
+    from qt_frontend.views.admin_view import AdminInterface
+
+    class _StubClient:
+        def check_room_conflict(self, *args, **kwargs):
+            return {"conflict": False}
+
+    win = FluentWindow()
+    win.setGeometry(120, 120, 960, 580)
+    qtbot.addWidget(win)
+    win.show()
+    QApplication.processEvents()
+
+    participants = [
+        {"id": i, "name": f"参会人{i}", "role_title": f"研发角色{i}"}
+        for i in range(1, 15)
+    ]
+    dlg = MeetingEditDialog(
+        _StubClient(),  # type: ignore[arg-type]
+        orgs=[],
+        rooms=[],
+        participants=participants,
+        templates=[],
+        settings={},
+        meeting={"id": 1, "title": "紧凑屏测试会议", "participants": []},
+        parent=win,
+    )
+    qtbot.addWidget(dlg)
+    dlg.show()
+    QApplication.processEvents()
+
+    tb_h = win.titleBar.height()
+    assert tb_h > 0
+    assert dlg.y() == tb_h
+    assert dlg.height() == win.height() - tb_h
+    assert dlg.widget.height() <= dlg.height()
+
+    yes_bottom = dlg.yesButton.mapTo(win, QPoint(0, dlg.yesButton.height())).y()
+    assert yes_bottom <= win.height()
+
+    # Drag dialog card via titleLabel
+    card_pos_before = QPoint(dlg.widget.pos())
+    p0 = QPointF(20.0, 10.0)
+    g0 = QPointF(dlg.titleLabel.mapToGlobal(QPoint(20, 10)))
+    g1 = QPointF(g0.x() + 35.0, g0.y() + 18.0)
+    QApplication.sendEvent(
+        dlg.titleLabel,
+        QMouseEvent(QEvent.Type.MouseButtonPress, p0, g0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+    )
+    QApplication.sendEvent(
+        dlg.titleLabel,
+        QMouseEvent(QEvent.Type.MouseMove, QPointF(55.0, 28.0), g1, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+    )
+    QApplication.sendEvent(
+        dlg.titleLabel,
+        QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(55.0, 28.0), g1, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    )
+    assert dlg.widget.pos() != card_pos_before
+
+    # Drag main window via translucent backdrop (windowMask)
+    win_pos_before = QPoint(win.pos())
+    mp0 = QPointF(12.0, 12.0)
+    mg0 = QPointF(dlg.windowMask.mapToGlobal(QPoint(12, 12)))
+    mg1 = QPointF(mg0.x() + 40.0, mg0.y() + 25.0)
+    QApplication.sendEvent(
+        dlg.windowMask,
+        QMouseEvent(QEvent.Type.MouseButtonPress, mp0, mg0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+    )
+    QApplication.sendEvent(
+        dlg.windowMask,
+        QMouseEvent(QEvent.Type.MouseMove, QPointF(52.0, 37.0), mg1, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+    )
+    QApplication.sendEvent(
+        dlg.windowMask,
+        QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(52.0, 37.0), mg1, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    )
+    assert win.pos() == win_pos_before + QPoint(40, 25)
+
+    # Verify latest DeepSeek V4.1 & Doubao 2.0 presets in PyQt6 AdminInterface
+    adm = AdminInterface(_StubClient())  # type: ignore[arg-type]
+    qtbot.addWidget(adm)
+    adm._apply_ai_preset("deepseek")
+    assert adm.llm_url.text() == "https://api.deepseek.com/v1"
+    assert adm.llm_model.text() == "deepseek-flash"
+    adm._apply_ai_preset("deepseek_pro")
+    assert adm.llm_model.text() == "deepseek-v4-pro"
+    adm._apply_ai_preset("doubao_asr")
+    assert adm.asr_mode.currentData() == "doubao_asr"
+    assert adm.asr_model.text() == "volc.seedasr.auc_turbo"
+
+    adm.shutdown()
+    adm.close()
+    dlg.close()
+    win.close()
+
+
+
+

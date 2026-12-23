@@ -517,6 +517,7 @@ export interface QACitation {
   title?: string;
   snippet?: string;
   timestamp?: string;
+  start_time?: number;
   score?: number;
   speaker?: string;
   metadata?: Record<string, unknown>;

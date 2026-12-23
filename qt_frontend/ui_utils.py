@@ -28,7 +28,7 @@ from qfluentwidgets import (
 )
 
 from qt_frontend.api_client import ApiError, TaskWorker
-from qt_frontend.theme import cached_fluent_icon, make_vline, ui_font
+from qt_frontend.theme import cached_fluent_icon, enable_fluent_dialog_drag_and_fit, make_vline, ui_font
 
 
 def format_error(err: Any) -> str:
@@ -95,6 +95,7 @@ def confirm_dialog(
     box = MessageBox(title, content, parent.window() or parent)
     box.yesButton.setText(yes_text)
     box.cancelButton.setText(cancel_text)
+    enable_fluent_dialog_drag_and_fit(box)
     return bool(box.exec())
 
 

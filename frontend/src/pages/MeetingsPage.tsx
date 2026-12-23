@@ -38,12 +38,14 @@ import { useConfirm } from '../components/ConfirmDialog';
 
 interface MeetingsPageProps {
   onSelectMeeting: (meetingId: number) => void;
+  onAutoRunMeeting?: (meetingId: number) => void;
   onMeetingDeleted?: (meetingId: number) => void;
   createSignal?: number;
 }
 
 export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   onSelectMeeting,
+  onAutoRunMeeting,
   onMeetingDeleted,
   createSignal = 0,
 }) => {
@@ -65,6 +67,11 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   // Create Meeting Modal
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [createStepNote, setCreateStepNote] = useState('');
+  const [quickInputMode, setQuickInputMode] = useState<'none' | 'audio' | 'text'>('none');
+  const [quickAudioFile, setQuickAudioFile] = useState<File | null>(null);
+  const [quickRawText, setQuickRawText] = useState('');
+  const [autoRunAfterCreate, setAutoRunAfterCreate] = useState(true);
   const [onlyOrgScope, setOnlyOrgScope] = useState(false);
   const [roomConflictMsg, setRoomConflictMsg] = useState('');
   const [forceSchedule, setForceSchedule] = useState(false);
@@ -147,6 +154,11 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
     const defaultAttendees = (orgParticipants.length > 0 ? orgParticipants : participants).slice(0, 3);
     setRoomConflictMsg('');
     setForceSchedule(false);
+    setCreateStepNote('');
+    setQuickInputMode('none');
+    setQuickAudioFile(null);
+    setQuickRawText('');
+    setAutoRunAfterCreate(true);
     setForm({
       title: '',
       scene_type: 'meeting',
@@ -228,14 +240,20 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   };
 
   const handleCreate = async () => {
-    if (!form.title.trim()) {
+    const inferredTitle =
+      form.title.trim() ||
+      (quickInputMode === 'audio' && quickAudioFile
+        ? quickAudioFile.name.replace(/\.[^/.]+$/, '').trim()
+        : '');
+    if (!inferredTitle) {
       notify('请输入会议标题', 'error');
       return;
     }
     setCreating(true);
+    setCreateStepNote('正在创建会议...');
     try {
       const created = await api.createMeeting({
-        title: form.title.trim(),
+        title: inferredTitle,
         scene_type: form.scene_type,
         status: 'in_progress',
         language: form.language,
@@ -248,13 +266,51 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
         participant_ids: form.participant_ids,
         force_schedule: forceSchedule,
       });
+
+      let hasTranscriptReady = false;
+      if (quickInputMode === 'audio' && quickAudioFile) {
+        setCreateStepNote('会议已创建，正在上传并转写录音...');
+        try {
+          const uploadRes = await api.uploadAudio(created.id, quickAudioFile, {
+            language: form.language,
+          });
+          hasTranscriptReady = Boolean(uploadRes.segments && uploadRes.segments.length > 0);
+          notify(
+            hasTranscriptReady
+              ? `已创建「${created.title}」并识别 ${uploadRes.segments.length} 条转写`
+              : uploadRes.message || `已创建「${created.title}」并保存录音`,
+            'success'
+          );
+        } catch (uploadErr) {
+          notify(`会议已创建，但录音转写未完成：${(uploadErr as Error).message}`, 'info');
+        }
+      } else if (quickInputMode === 'text' && quickRawText.trim()) {
+        setCreateStepNote('会议已创建，正在导入会议文字稿...');
+        try {
+          const imported = await api.importTranscriptText(created.id, {
+            raw_text: quickRawText.trim(),
+            language: form.language,
+          });
+          hasTranscriptReady = imported.length > 0;
+          notify(`已创建「${created.title}」并导入 ${imported.length} 条对话转写`, 'success');
+        } catch (importErr) {
+          notify(`会议已创建，但文字稿导入失败：${(importErr as Error).message}`, 'info');
+        }
+      } else {
+        notify(`已创建会议「${created.title}」`, 'success');
+      }
+
       setCreateOpen(false);
-      notify(`已创建会议「${created.title}」`, 'success');
-      onSelectMeeting(created.id);
+      if (hasTranscriptReady && autoRunAfterCreate && onAutoRunMeeting) {
+        onAutoRunMeeting(created.id);
+      } else {
+        onSelectMeeting(created.id);
+      }
     } catch (err) {
       notify(`创建会议失败：${(err as Error).message}`, 'error');
     } finally {
       setCreating(false);
+      setCreateStepNote('');
     }
   };
 
@@ -602,7 +658,11 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
             >
               {creating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              创建并进入工作台
+              {creating && createStepNote
+                ? createStepNote
+                : quickInputMode !== 'none' && ((quickInputMode === 'audio' && quickAudioFile) || (quickInputMode === 'text' && quickRawText.trim())) && autoRunAfterCreate
+                  ? '创建、录入并自动生成纪要'
+                  : '创建并进入工作台'}
             </button>
           </>
         }
@@ -797,6 +857,86 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
                 );
               })}
             </div>
+          </div>
+
+          {/* Optional One-Step Audio/Text Quick Import & Auto-Run */}
+          <div className="pt-3 border-t border-slate-100 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-slate-700 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                一步录入与自动生成（可选）
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50">
+                {[
+                  { id: 'none', label: '稍后在工作台录入' },
+                  { id: 'audio', label: '直接附带录音文件' },
+                  { id: 'text', label: '直接粘贴文字稿' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setQuickInputMode(opt.id as 'none' | 'audio' | 'text')}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-all ${
+                      quickInputMode === opt.id
+                        ? 'bg-white text-indigo-700 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {quickInputMode === 'audio' && (
+              <div className="rounded-xl bg-indigo-50/50 border border-indigo-200/70 p-3 space-y-2">
+                <input
+                  type="file"
+                  accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac,.aac,.opus"
+                  aria-label="选择会议录音文件"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    setQuickAudioFile(f);
+                    if (f && !form.title.trim()) {
+                      setForm((prev) => ({
+                        ...prev,
+                        title: f.name.replace(/\.[^/.]+$/, '').trim(),
+                      }));
+                    }
+                  }}
+                  className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-indigo-600 file:text-white hover:file:bg-indigo-700"
+                />
+                {quickAudioFile && (
+                  <div className="text-[11px] text-indigo-700">
+                    已选录音：{quickAudioFile.name}（{(quickAudioFile.size / 1024).toFixed(1)} KB）
+                  </div>
+                )}
+              </div>
+            )}
+
+            {quickInputMode === 'text' && (
+              <textarea
+                rows={4}
+                aria-label="会议文字稿内容"
+                value={quickRawText}
+                onChange={(e) => setQuickRawText(e.target.value)}
+                placeholder={'每行支持「[00:05] 发言人：内容」或「发言人：内容」，例如：\n张磊：今天确认仓储接口上线时间。\n李敏：我们决定周五前完成压测。'}
+                className="w-full p-2.5 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+              />
+            )}
+
+            {((quickInputMode === 'audio' && quickAudioFile) ||
+              (quickInputMode === 'text' && quickRawText.trim())) && (
+              <label className="inline-flex items-center gap-2 text-xs text-indigo-800 bg-indigo-50 px-3 py-2 rounded-xl border border-indigo-200/80 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoRunAfterCreate}
+                  onChange={(e) => setAutoRunAfterCreate(e.target.checked)}
+                  className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                录入完成后自动进入工作台并运行全流程纪要 Agent
+              </label>
+            )}
           </div>
         </div>
       </Modal>

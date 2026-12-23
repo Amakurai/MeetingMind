@@ -217,8 +217,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [actionItems, setActionItems] = useState<ActionItem[]>([]);
   const savedSettings = useRef<SystemSettings | null>(null);
   const [settings, setSettings] = useState<SystemSettings>({
-    llm_base_url: '',
-    llm_model: 'gpt-4o-mini',
+    llm_base_url: 'https://api.deepseek.com/v1',
+    llm_model: 'deepseek-flash',
     asr_mode: 'local',
   });
 
@@ -271,7 +271,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     change_note: '后台手动维护',
   });
   const [promptsModalOpen, setPromptsModalOpen] = useState(false);
-  const [promptsData, setPromptsData] = useState<Array<{ name: string; label?: string; system_zh?: string; user_zh?: string; variables?: string[] }>>([]);
+  const [promptsData, setPromptsData] = useState<Array<{
+    key?: string;
+    name: string;
+    name_en?: string;
+    category?: string;
+    description?: string;
+    system?: string;
+    user?: string;
+    label?: string;
+    system_zh?: string;
+    user_zh?: string;
+    variables?: string[];
+  }>>([]);
   const [toolsData, setToolsData] = useState<Array<{ type: string; function: { name: string; description: string; parameters?: Record<string, unknown> } }>>([]);
   const [promptsTab, setPromptsTab] = useState<'prompts' | 'tools'>('prompts');
 
@@ -2365,13 +2377,27 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       setSettings({
                         ...settings,
                         llm_base_url: 'https://api.deepseek.com/v1',
-                        llm_model: 'deepseek-chat',
+                        llm_model: 'deepseek-flash',
                       });
-                      notify('已填入 DeepSeek (LLM) 预设，请补充 API Key 后保存', 'info');
+                      notify('已填入 DeepSeek V4.1 Flash (deepseek-flash) 预设，请补充 API Key 后保存', 'info');
                     }}
                     className="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px]"
                   >
-                    DeepSeek (LLM)
+                    DeepSeek V4.1 Flash (LLM)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettings({
+                        ...settings,
+                        llm_base_url: 'https://api.deepseek.com/v1',
+                        llm_model: 'deepseek-v4-pro',
+                      });
+                      notify('已填入 DeepSeek V4 Pro (deepseek-v4-pro) 深度推理预设，请补充 API Key 后保存', 'info');
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50/40 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px]"
+                  >
+                    DeepSeek V4 Pro (推理)
                   </button>
                   <button
                     type="button"
@@ -2409,13 +2435,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         ...settings,
                         asr_mode: 'doubao_asr',
                         asr_base_url: 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash',
-                        asr_model: 'volc.bigasr.auc_turbo',
+                        asr_model: 'volc.seedasr.auc_turbo',
                       });
-                      notify('已填入豆包语音 Flash (ASR) 预设，请补充 API Key 后保存', 'info');
+                      notify('已填入豆包语音 2.0 Flash (volc.seedasr.auc_turbo) 预设，请补充 API Key 后保存', 'info');
                     }}
                     className="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 text-emerald-700 font-medium text-[11px]"
                   >
-                    豆包语音 Flash (ASR)
+                    豆包语音 2.0 Flash (ASR)
                   </button>
                   <button
                     type="button"
@@ -2458,7 +2484,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       type="text"
                       value={settings.llm_model}
                       onChange={(e) => setSettings({ ...settings, llm_model: e.target.value })}
-                      placeholder="gpt-4o-mini / deepseek-chat / qwen-plus"
+                      placeholder="deepseek-flash / deepseek-v4-pro / gpt-4o-mini"
                       className="w-full h-9 px-3 rounded-xl border border-slate-200 font-mono"
                     />
                   </div>
@@ -2477,13 +2503,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                               ? 'https://api.openai.com/v1'
                               : settings.asr_base_url,
                           asr_model: mode === original?.asr_mode ? original.asr_model
-                            : mode === 'doubao_asr' ? 'volc.bigasr.auc_turbo'
+                            : mode === 'doubao_asr' ? 'volc.seedasr.auc_turbo'
                               : mode === 'faster_whisper' ? '' : 'whisper-1',
                         });
                       }}
                       className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white"
                     >
-                      <option value="doubao_asr">豆包语音识别（火山引擎大模型极速版）</option>
+                      <option value="doubao_asr">豆包语音识别 2.0（火山引擎 Seed-ASR 极速版）</option>
                       <option value="openai_whisper">云端语音识别（兼容 OpenAI）</option>
                       <option value="local">{settings.has_offline_model ? '内置离线 Whisper' : '本地录音与分段（无识别模型）'}</option>
                       <option value="faster_whisper">自定义本地 Whisper 模型</option>
@@ -2529,7 +2555,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     <input type="text" value={settings.asr_model ?? ''}
                       onChange={(e) => setSettings({ ...settings, asr_model: e.target.value })}
                       placeholder={settings.asr_mode === 'doubao_asr'
-                        ? 'volc.bigasr.auc_turbo'
+                        ? 'volc.seedasr.auc_turbo（兼容 volc.bigasr.auc_turbo）'
                         : settings.asr_mode === 'openai_whisper' ? 'whisper-1' : '留空使用内置模型或本地 tiny 缓存'}
                       className="mt-1 w-full h-9 px-3 rounded-xl border border-slate-200 font-mono" />
                   </label>
@@ -3772,19 +3798,49 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
           {promptsTab === 'prompts' ? (
             <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
-              {promptsData.map((p) => (
-                <div key={p.name} className="rounded-xl border border-slate-200 p-3.5 space-y-2 bg-white">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-900">{p.label || p.name}</span>
-                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">{p.name}</span>
+              {promptsData.map((p) => {
+                const sysPrompt = p.system || p.system_zh || '';
+                const userPrompt = p.user || p.user_zh || '';
+                const badgeKey = p.key || p.name;
+                return (
+                  <div key={badgeKey} className="rounded-xl border border-slate-200 p-3.5 space-y-2 bg-white">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">{p.label || p.name}</span>
+                      <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">{badgeKey}</span>
+                    </div>
+                    {p.description && <p className="text-slate-600 leading-relaxed">{p.description}</p>}
+                    {p.variables && p.variables.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] text-slate-400">模板变量：</span>
+                        {p.variables.map((v) => (
+                          <span
+                            key={v}
+                            className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px]"
+                          >
+                            {`{${v}}`}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {sysPrompt && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wide">System Prompt</div>
+                        <pre className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 text-[11px] text-slate-700 whitespace-pre-wrap font-mono">
+                          {sysPrompt}
+                        </pre>
+                      </div>
+                    )}
+                    {userPrompt && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wide">User Template</div>
+                        <pre className="p-2.5 rounded-lg bg-indigo-50/40 border border-indigo-100 text-[11px] text-slate-700 whitespace-pre-wrap font-mono">
+                          {userPrompt}
+                        </pre>
+                      </div>
+                    )}
                   </div>
-                  {p.system_zh && (
-                    <pre className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 text-[11px] text-slate-700 whitespace-pre-wrap font-mono">
-                      {p.system_zh}
-                    </pre>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="space-y-2.5 max-h-[60vh] overflow-y-auto pr-1">

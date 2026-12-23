@@ -904,7 +904,8 @@ export const api = {
   async runAutonomousAgent(
     meetingId: number,
     instruction: string,
-    maxSteps = 6
+    maxSteps = 6,
+    onProgress?: (stepIndex: number, trace: ToolTrace) => void
   ): Promise<{
     meeting_id: number;
     instruction: string;
@@ -915,6 +916,97 @@ export const api = {
     tool_traces: ToolTrace[];
     run_log?: AgentRunLog | null;
   }> {
+    if (onProgress) {
+      const res = await fetch(`${API_BASE}/agent/meetings/${meetingId}/autonomous-run/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({ instruction, max_steps: maxSteps }),
+      });
+      if (!res.ok) {
+        let msg = `自主编排失败 (${res.status})`;
+        try {
+          const errData = await res.json();
+          if (typeof errData?.detail === 'string') msg = errData.detail;
+        } catch {
+          // ignore
+        }
+        throw new ApiError(res.status, msg);
+      }
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        return (await res.json()) as {
+          meeting_id: number;
+          instruction: string;
+          mode: string;
+          executed_tools: string[];
+          answer: string;
+          artifacts: Record<string, unknown>;
+          tool_traces: ToolTrace[];
+          run_log?: AgentRunLog | null;
+        };
+      }
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('当前浏览器不支持 SSE 流读取');
+      }
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let finalResult: Record<string, unknown> | null = null;
+      let streamError: ApiError | null = null;
+
+      const handleBlock = (block: string) => {
+        if (!block.trim()) return;
+        let evtName = 'message';
+        const dataLines: string[] = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) evtName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (!dataLines.length) return;
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (evtName === 'step') {
+          const stepIdx = Number(parsed.step_index ?? 0);
+          const trace = (parsed.trace ?? {}) as ToolTrace;
+          onProgress(stepIdx, trace);
+        } else if (evtName === 'result') {
+          finalResult = parsed;
+        } else if (evtName === 'error') {
+          const code = Number(parsed.status_code ?? 500);
+          const detail = String(parsed.detail ?? parsed.message ?? '自主编排失败');
+          streamError = new ApiError(code, detail, parsed);
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() || '';
+        blocks.forEach(handleBlock);
+      }
+      if (buffer.trim()) handleBlock(buffer);
+      if (streamError) throw streamError;
+      if (!finalResult) {
+        throw new Error('未收到自主编排结果，请重试');
+      }
+      return finalResult as unknown as {
+        meeting_id: number;
+        instruction: string;
+        mode: string;
+        executed_tools: string[];
+        answer: string;
+        artifacts: Record<string, unknown>;
+        tool_traces: ToolTrace[];
+        run_log?: AgentRunLog | null;
+      };
+    }
+
     return request(`/agent/meetings/${meetingId}/autonomous-run`, {
       method: 'POST',
       body: JSON.stringify({ instruction, max_steps: maxSteps }),
@@ -923,7 +1015,21 @@ export const api = {
 
   async listAgentPrompts(): Promise<{
     total: number;
-    prompts: Array<{ name: string; label?: string; system_zh?: string; user_zh?: string; system_en?: string; user_en?: string; variables?: string[] }>;
+    prompts: Array<{
+      key?: string;
+      name: string;
+      name_en?: string;
+      category?: string;
+      description?: string;
+      system?: string;
+      user?: string;
+      label?: string;
+      system_zh?: string;
+      user_zh?: string;
+      system_en?: string;
+      user_en?: string;
+      variables?: string[];
+    }>;
   }> {
     return request('/agent/prompts');
   },

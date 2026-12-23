@@ -4,12 +4,31 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtWidgets import QFormLayout, QWidget
+from PyQt6.QtWidgets import QDialog, QFormLayout, QHBoxLayout, QTextBrowser, QVBoxLayout, QWidget
 from qfluentwidgets import (
-    CaptionLabel, CheckBox, ComboBox, LineEdit, MessageBoxBase, PlainTextEdit, SubtitleLabel,
+    CaptionLabel,
+    CheckBox,
+    ComboBox,
+    FluentIcon as FIF,
+    LineEdit,
+    MessageBoxBase,
+    PlainTextEdit,
+    PrimaryPushButton,
+    ProgressBar,
+    PushButton,
+    StrongBodyLabel,
+    SubtitleLabel,
 )
 
-from qt_frontend.theme import ACTION_STATUS_LABELS, PRIORITY_LABELS, apply_dialog_qss
+from qt_frontend.api_client import AutonomousAgentStreamWorker, BackendClient
+from qt_frontend.theme import (
+    ACTION_STATUS_LABELS,
+    PRIORITY_LABELS,
+    apply_dialog_qss,
+    apply_surface_qss,
+    render_markdown_html,
+)
+from qt_frontend.ui_utils import toast_error, toast_success, toast_warning
 
 
 class _ImportTextDialog(MessageBoxBase):
@@ -145,7 +164,175 @@ class _ActionItemEditDialog(MessageBoxBase):
 
 
 
+class _AutonomousAgentDialog(QDialog):
+    """Streaming 9-tool Autonomous Meeting Agent dialog with 1-click closed-loop presets."""
+
+    PRESETS: tuple[tuple[str, str], ...] = (
+        (
+            "一键全链路闭环",
+            "一键全链路闭环：整理转写口语、修正专业术语、生成会议纪要、翻译双语内容并起草跟进邮件草稿",
+        ),
+        (
+            "提取待办 + 英文翻译",
+            "检索知识库参考资料、提取本场行动待办并翻译为英文",
+        ),
+        (
+            "SQL 统计 + 双语邮件",
+            "用 SQL 统计本场与全库待办分布，并起草中英双语跟进邮件",
+        ),
+    )
+
+    def __init__(
+        self,
+        client: BackendClient,
+        meeting: dict[str, Any],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._client = client
+        self._meeting = meeting
+        self._meeting_id = int(meeting["id"])
+        self._worker: AutonomousAgentStreamWorker | None = None
+        self._live_traces: list[dict[str, Any]] = []
+        self.mutated = False
+
+        self.setWindowTitle(f"自主多工具编排 Agent — {meeting.get('title', '')}")
+        screen = self.screen().availableGeometry()
+        self.resize(min(780, screen.width() - 24), min(600, screen.height() - 48))
+        self.setMinimumSize(620, 460)
+        apply_surface_qss(self)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(10)
+
+        root.addWidget(SubtitleLabel("自主多工具编排 Agent（9 大工具自主调度）", self))
+        hint = CaptionLabel(
+            "输入自然语言复合指令，或点击下方一键预设，Agent 将自动编排转写整理、术语纠偏、RAG 检索、纪要生成、待办抽取、双语翻译、只读 SQL 分析与邮件草稿工具。",
+            self,
+        )
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        self._preset_btns: list[PushButton] = []
+        for label, prompt_text in self.PRESETS:
+            btn = PushButton(label, self)
+            btn.setToolTip(prompt_text)
+            btn.clicked.connect(lambda _=False, p=prompt_text: self.prompt_edit.setPlainText(p))
+            preset_row.addWidget(btn)
+            self._preset_btns.append(btn)
+        preset_row.addStretch(1)
+        root.addLayout(preset_row)
+
+        self.prompt_edit = PlainTextEdit(self)
+        self.prompt_edit.setPlainText(self.PRESETS[0][1])
+        self.prompt_edit.setFixedHeight(78)
+        self.prompt_edit.setPlaceholderText("例如：先修正转写术语，再生成纪要、翻译双语并起草跟进邮件…")
+        root.addWidget(self.prompt_edit)
+
+        ctl_row = QHBoxLayout()
+        ctl_row.setSpacing(8)
+        self.status_lbl = StrongBodyLabel("就绪：点击「开始自主执行」实时调度工具", self)
+        self.run_btn = PrimaryPushButton(FIF.ROBOT, "开始自主执行", self)
+        self.run_btn.clicked.connect(self._start_run)
+        self.close_btn = PushButton("关闭", self)
+        self.close_btn.clicked.connect(self.close)
+        ctl_row.addWidget(self.status_lbl, 1)
+        ctl_row.addWidget(self.run_btn)
+        ctl_row.addWidget(self.close_btn)
+        root.addLayout(ctl_row)
+
+        self.progress = ProgressBar(self)
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        root.addWidget(self.progress)
+
+        self.result_browser = QTextBrowser(self)
+        self.result_browser.setObjectName("MarkdownViewer")
+        self.result_browser.setPlainText("执行过程与各工具调用耗时将在此实时呈现。")
+        root.addWidget(self.result_browser, 1)
+
+    def _set_running(self, running: bool) -> None:
+        self.run_btn.setEnabled(not running)
+        self.prompt_edit.setEnabled(not running)
+        for btn in self._preset_btns:
+            btn.setEnabled(not running)
+        self.progress.setVisible(running)
+
+    def _start_run(self) -> None:
+        instruction = self.prompt_edit.toPlainText().strip()
+        if not instruction:
+            toast_warning(self, "请输入 Agent 指令")
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._live_traces = []
+        self._set_running(True)
+        self.progress.setValue(10)
+        self.status_lbl.setText("正在规划并流式调度工具…")
+        self.result_browser.setPlainText("正在连接自主编排引擎…")
+
+        worker = AutonomousAgentStreamWorker(self._client.api_base, self._meeting_id, instruction, max_steps=6)
+        self._worker = worker
+        worker.step_progress.connect(self._on_step)
+        worker.completed.connect(self._on_completed)
+        worker.failed.connect(self._on_failed)
+        worker.start()
+
+    def _on_step(self, _idx: int, trace: dict[str, Any]) -> None:
+        step_no = trace.get("step")
+        tool_name = trace.get("tool")
+        updated = False
+        for i, item in enumerate(self._live_traces):
+            if item.get("step") == step_no and item.get("tool") == tool_name:
+                self._live_traces[i] = trace
+                updated = True
+                break
+        if not updated:
+            self._live_traces.append(trace)
+        done_cnt = sum(1 for t in self._live_traces if t.get("status") != "running")
+        self.progress.setValue(min(92, 15 + done_cnt * 16))
+        self.status_lbl.setText(f"{trace.get('label') or tool_name}：{trace.get('summary') or ''}")
+        lines = ["### 实时工具调度进度", ""]
+        for t in self._live_traces:
+            st = "⏳" if t.get("status") == "running" else ("❌" if t.get("status") == "error" else "✅")
+            ms = f" ({t.get('duration_ms')} ms)" if t.get("status") != "running" and t.get("duration_ms") is not None else ""
+            lines.append(f"- {st} **{t.get('label') or t.get('tool')}**{ms}：{t.get('summary') or ''}")
+        self.result_browser.setHtml(render_markdown_html("\n".join(lines)))
+
+    def _on_completed(self, result: dict[str, Any]) -> None:
+        self._client.mark_mutated()
+        self.mutated = True
+        self._set_running(False)
+        self.progress.setValue(100)
+        tools = result.get("executed_tools") or []
+        mode = "LLM Function-Calling" if result.get("mode") == "llm_function_calling" else "离线意图规划器"
+        self.status_lbl.setText(f"完成（{mode} · 共执行 {len(tools)} 个工具）")
+        lines = [f"### 执行总结（{mode}）", "", str(result.get("answer") or "执行完成。"), "", "### 工具调用轨迹", ""]
+        for t in result.get("tool_traces") or self._live_traces:
+            st = "❌" if t.get("status") == "error" else "✅"
+            lines.append(
+                f"- {st} `#{t.get('step', '')}` **{t.get('label') or t.get('tool')}** ({t.get('duration_ms', 0)} ms)：{t.get('summary') or ''}"
+            )
+        self.result_browser.setHtml(render_markdown_html("\n".join(lines)))
+        toast_success(self, f"自主 Agent 执行完成（{len(tools)} 步）")
+
+    def _on_failed(self, _code: int, message: str) -> None:
+        self._set_running(False)
+        self.status_lbl.setText("执行失败")
+        self.result_browser.setPlainText(f"自主调度失败：{message}")
+        toast_error(self, "自主调度失败", message)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(1500)
+        super().closeEvent(event)
+
+
 # Public class aliases.
 ImportTextDialog = _ImportTextDialog
 BatchSpeakerDialog = _BatchSpeakerDialog
 ActionItemEditDialog = _ActionItemEditDialog
+AutonomousAgentDialog = _AutonomousAgentDialog

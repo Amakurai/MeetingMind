@@ -91,6 +91,11 @@ def test_db_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[di
     monkeypatch.setenv("MEETINGMIND_TRANSLATION_DIR", str(tmp_path / "no-translation"))
     for key in ("llm_api_key", "asr_api_key", "embedding_api_key"):
         monkeypatch.setattr(app_config.settings, key, "")
+    # Keep tests independent of a developer's local .env provider selection.  Individual
+    # tests opt in to Gemini/OpenAI explicitly through persisted runtime settings.
+    monkeypatch.setattr(app_config.settings, "embedding_provider", "auto")
+    monkeypatch.setattr(app_config.settings, "embedding_base_url", "")
+    monkeypatch.setattr(app_config.settings, "embedding_model", "")
     monkeypatch.setattr(app_config.settings, "asr_mode", "local")
     monkeypatch.setattr(app_config, "UPLOADS_DIR", uploads_dir)
     monkeypatch.setattr(app_config.settings, "database_url", db_url)

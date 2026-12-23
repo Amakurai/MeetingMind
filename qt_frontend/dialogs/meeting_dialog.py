@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -73,14 +74,17 @@ class MeetingEditDialog(MessageBoxBase):
         self.titleLabel = SubtitleLabel("编辑会议信息" if meeting else "新建会议", self)
         self.viewLayout.addWidget(self.titleLabel)
 
-        # Scroll container so dialog stays comfortable on 1080p/768p displays
+        # Scroll container so dialog stays comfortable on 1080p/768p & high-DPI displays without clipping actions
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setMinimumHeight(420)
+        scroll.setMinimumHeight(180)
         scroll.setMaximumHeight(540)
+        scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.scroll = scroll
 
         body = QWidget(scroll)
+        self._form_body = body
         form = QFormLayout(body)
         form.setContentsMargins(2, 4, 8, 4)
         form.setSpacing(10)
@@ -231,8 +235,19 @@ class MeetingEditDialog(MessageBoxBase):
         self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(680)
         apply_dialog_qss(self.widget)
+        self._on_host_viewport_changed(self.width(), self.height())
         if self.room_combo.currentData() is not None:
             self._check_conflict_async()
+
+    def _on_host_viewport_changed(self, avail_w: int, avail_h: int) -> None:
+        """Keep the scrollable form and bottom action buttons fully visible across compact/high-DPI windows."""
+        target_w = min(680, max(420, avail_w - 24))
+        self.widget.setMinimumWidth(target_w)
+        chrome_h = 185
+        max_scroll = max(140, min(540, avail_h - chrome_h))
+        natural = max(200, min(500, self._form_body.sizeHint().height() + 14))
+        self.scroll.setMaximumHeight(max_scroll)
+        self.scroll.setMinimumHeight(min(natural, max_scroll))
 
     def _select_combo_data(self, combo: ComboBox, target: Any) -> None:
         for i in range(combo.count()):

@@ -23,7 +23,9 @@ CLOUD_MODES = {"openai_whisper", "openai", "whisper", "whisper_api", "api", "ext
 DOUBAO_MODES = {"doubao_asr", "doubao", "volcengine", "volc", "doubao_flash", "bytedance"}
 LOCAL_MODES = {"faster_whisper", "faster-whisper", "local_whisper"}
 DOUBAO_DEFAULT_ENDPOINT = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
-DOUBAO_DEFAULT_RESOURCE = "volc.bigasr.auc_turbo"
+DOUBAO_DEFAULT_RESOURCE = "volc.seedasr.auc_turbo"
+DOUBAO_FALLBACK_RESOURCE = "volc.bigasr.auc_turbo"
+DOUBAO_MODEL_VERSION = "400"
 Status = Literal["transcribed", "audio_only", "no_speech", "unavailable"]
 
 
@@ -67,12 +69,18 @@ def _result(engine: str, rows: list[dict[str, Any]], duration: float | None) -> 
 
 
 def _cloud_endpoint(settings: dict[str, str]) -> str:
-    return (settings.get("asr_base_url") or settings.get("llm_base_url") or "https://api.openai.com/v1").strip().rstrip("/")
+    raw = (settings.get("asr_base_url") or "").strip().rstrip("/")
+    if not raw or "openspeech.bytedance.com" in raw:
+        llm_base = (settings.get("llm_base_url") or "").strip().rstrip("/")
+        if llm_base and "openspeech.bytedance.com" not in llm_base and "api.deepseek.com" not in llm_base:
+            return llm_base
+        return "https://api.openai.com/v1"
+    return raw
 
 
 def _doubao_endpoint(settings: dict[str, str]) -> str:
     raw = (settings.get("asr_base_url") or "").strip().rstrip("/")
-    if not raw or "api.openai.com" in raw:
+    if not raw or "api.openai.com" in raw or "api.deepseek.com" in raw:
         return DOUBAO_DEFAULT_ENDPOINT
     if raw.endswith("/api/v3/auc/bigmodel/recognize/flash"):
         return raw
@@ -88,7 +96,22 @@ def _doubao_resource_id(settings: dict[str, str]) -> str:
     return raw
 
 
-def _doubao_auth_headers(settings: dict[str, str]) -> dict[str, str] | None:
+def _should_retry_doubao_legacy_resource(
+    primary_resource: str,
+    http_status: int,
+    api_status_code: str,
+    api_msg: str,
+    body_text: str,
+) -> bool:
+    if primary_resource != DOUBAO_DEFAULT_RESOURCE:
+        return False
+    combined = f"{api_msg} {body_text}".lower()
+    if http_status == 403 or api_status_code.startswith("450"):
+        return True
+    return any(kw in combined for kw in ("not granted", "invalid resource", "resource", "permission"))
+
+
+def _doubao_auth_headers(settings: dict[str, str], resource_id: str | None = None) -> dict[str, str] | None:
     """Build Volcengine Doubao v3 auth headers supporting both X-Api-Key and AppID + AccessToken."""
     key = (settings.get("asr_api_key") or "").strip()
     app_id = (settings.get("asr_app_id") or "").strip()
@@ -96,7 +119,7 @@ def _doubao_auth_headers(settings: dict[str, str]) -> dict[str, str] | None:
         return None
     headers = {
         "Content-Type": "application/json",
-        "X-Api-Resource-Id": _doubao_resource_id(settings),
+        "X-Api-Resource-Id": (resource_id or _doubao_resource_id(settings)).strip(),
         "X-Api-Request-Id": str(uuid.uuid4()),
         "X-Api-Sequence": "-1",
     }
@@ -140,7 +163,8 @@ def _doubao(
     path: Path, media_type: str, language: str, duration: float, settings: dict[str, str]
 ) -> Recognition:
     engine = "doubao_asr"
-    headers = _doubao_auth_headers(settings)
+    primary_resource = _doubao_resource_id(settings)
+    headers = _doubao_auth_headers(settings, resource_id=primary_resource)
     if not headers:
         return Recognition(engine, "unavailable", "请在系统设置中填写豆包语音 API Key（或 App ID + Access Token）。")
     endpoint = _doubao_endpoint(settings)
@@ -152,6 +176,7 @@ def _doubao(
 
     req_options: dict[str, Any] = {
         "model_name": "bigmodel",
+        "model_version": DOUBAO_MODEL_VERSION,
         "enable_itn": True,
         "enable_punc": True,
         "show_utterances": True,
@@ -167,9 +192,30 @@ def _doubao(
     }
     with httpx.Client(timeout=120.0) as client:
         response = client.post(endpoint, headers=headers, json=payload)
-        response.raise_for_status()
         status_code = (response.headers.get("X-Api-Status-Code") or "").strip()
         status_msg = (response.headers.get("X-Api-Message") or "").strip()
+        if (
+            response.status_code == 403 or (status_code and status_code not in {"20000000", "20000003"})
+        ) and _should_retry_doubao_legacy_resource(
+            primary_resource,
+            response.status_code,
+            status_code,
+            status_msg,
+            response.text[:240],
+        ):
+            fallback_headers = _doubao_auth_headers(settings, resource_id=DOUBAO_FALLBACK_RESOURCE)
+            if fallback_headers:
+                logger.info(
+                    "Doubao Seed-ASR resource %s not granted (%s/%s); retrying with %s",
+                    primary_resource,
+                    response.status_code,
+                    status_code,
+                    DOUBAO_FALLBACK_RESOURCE,
+                )
+                response = client.post(endpoint, headers=fallback_headers, json=payload)
+                status_code = (response.headers.get("X-Api-Status-Code") or "").strip()
+                status_msg = (response.headers.get("X-Api-Message") or "").strip()
+        response.raise_for_status()
         data = response.json()
 
     if status_code == "20000003":
@@ -237,6 +283,8 @@ def _cloud(
         return Recognition(engine, "unavailable", "录音超过 OpenAI 的 25 MB 限制，请分段或使用本地识别。")
 
     model = settings.get("asr_model", "").strip() or "whisper-1"
+    if model.startswith("volc."):
+        model = "whisper-1"
     fields = {
         "model": model,
         "response_format": "json" if model.startswith("gpt-4o") else "verbose_json",

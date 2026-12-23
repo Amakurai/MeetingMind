@@ -526,13 +526,16 @@ class AdminInterface(QWidget):
         preset_row = QHBoxLayout()
         preset_row.setSpacing(8)
         preset_row.addWidget(CaptionLabel("快捷预设：", left))
-        self.preset_deepseek_btn = PushButton("DeepSeek (LLM)", left)
+        self.preset_deepseek_btn = PushButton("DeepSeek V4.1 Flash", left)
         self.preset_deepseek_btn.clicked.connect(lambda: self._apply_ai_preset("deepseek"))
-        self.preset_openai_btn = PushButton("OpenAI / 自定义 (LLM)", left)
+        self.preset_deepseek_pro_btn = PushButton("DeepSeek V4 Pro", left)
+        self.preset_deepseek_pro_btn.clicked.connect(lambda: self._apply_ai_preset("deepseek_pro"))
+        self.preset_openai_btn = PushButton("OpenAI / 自定义", left)
         self.preset_openai_btn.clicked.connect(lambda: self._apply_ai_preset("openai"))
-        self.preset_doubao_btn = PushButton("豆包语音 (ASR)", left)
+        self.preset_doubao_btn = PushButton("豆包语音 2.0 (ASR)", left)
         self.preset_doubao_btn.clicked.connect(lambda: self._apply_ai_preset("doubao_asr"))
         preset_row.addWidget(self.preset_deepseek_btn)
+        preset_row.addWidget(self.preset_deepseek_pro_btn)
         preset_row.addWidget(self.preset_openai_btn)
         preset_row.addWidget(self.preset_doubao_btn)
         preset_row.addStretch(1)
@@ -543,7 +546,7 @@ class AdminInterface(QWidget):
         self.llm_url = LineEdit(left)
         self.llm_url.setPlaceholderText("https://api.deepseek.com/v1 或自定义 OpenAI 兼容 Base URL")
         self.llm_model = LineEdit(left)
-        self.llm_model.setPlaceholderText("deepseek-chat / gpt-4o-mini / 自定义 OpenAI 兼容模型名")
+        self.llm_model.setPlaceholderText("deepseek-flash / deepseek-v4-pro / 自定义 OpenAI 兼容模型名")
         self.llm_key = PasswordLineEdit(left)
         self.llm_key.setPlaceholderText("留空保持现有密钥不变")
 
@@ -554,7 +557,7 @@ class AdminInterface(QWidget):
 
         self.asr_mode = ComboBox(left)
         for c, l in (
-            ("doubao_asr", "豆包语音识别（火山引擎大模型极速版）"),
+            ("doubao_asr", "豆包语音识别 2.0（火山引擎 Seed-ASR 极速版）"),
             ("openai_whisper", "云端 OpenAI Whisper 兼容 API"),
             ("local", "本地默认 / 内置离线引擎"),
             ("faster_whisper", "本地 Faster-Whisper 离线模型"),
@@ -1326,7 +1329,7 @@ class AdminInterface(QWidget):
     def _refresh_asr_field_hints(self, mode: str, *, has_key: bool = False) -> None:
         if mode == "doubao_asr":
             self.asr_url.setPlaceholderText("https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash")
-            self.asr_model.setPlaceholderText("volc.bigasr.auc_turbo（或 volc.seedasr.auc_turbo）")
+            self.asr_model.setPlaceholderText("volc.seedasr.auc_turbo（Seed-ASR 2.0，兼容 volc.bigasr.auc_turbo）")
             self.asr_app_id.setPlaceholderText("可选：豆包旧版鉴权 APP ID（若使用新版单 API Key 请留空）")
             self.asr_key.setPlaceholderText(
                 "已配置豆包语音密钥（留空不变）" if has_key else "豆包语音 API Key（或旧版 Access Token）"
@@ -1347,10 +1350,10 @@ class AdminInterface(QWidget):
         cur_url = self.asr_url.text().strip()
         cur_model = self.asr_model.text().strip()
         if mode == "doubao_asr":
-            if not cur_url or "api.openai.com" in cur_url:
+            if not cur_url or "api.openai.com" in cur_url or "api.deepseek.com" in cur_url:
                 self.asr_url.setText("https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash")
             if not cur_model or cur_model in {"whisper-1", "tiny", "small"}:
-                self.asr_model.setText("volc.bigasr.auc_turbo")
+                self.asr_model.setText("volc.seedasr.auc_turbo")
         elif mode == "openai_whisper":
             if not cur_url or "openspeech.bytedance.com" in cur_url:
                 self.asr_url.setText("https://api.openai.com/v1")
@@ -1362,8 +1365,20 @@ class AdminInterface(QWidget):
         self._ensure_settings_ready()
         if preset == "deepseek":
             self.llm_url.setText("https://api.deepseek.com/v1")
-            self.llm_model.setText("deepseek-chat")
-            toast_info(self, "已填入 DeepSeek LLM 预设", "请填写 DeepSeek API Key 后保存并测试 LLM 连通。")
+            self.llm_model.setText("deepseek-flash")
+            toast_info(
+                self,
+                "已填入 DeepSeek V4.1 Flash 预设",
+                "已切换为最新 deepseek-flash（DeepSeek-V4.1-Flash），请填写 API Key 后保存并测试连通。",
+            )
+        elif preset == "deepseek_pro":
+            self.llm_url.setText("https://api.deepseek.com/v1")
+            self.llm_model.setText("deepseek-v4-pro")
+            toast_info(
+                self,
+                "已填入 DeepSeek V4 Pro 预设",
+                "已切换为最新深度推理模型 deepseek-v4-pro，请填写 API Key 后保存并测试连通。",
+            )
         elif preset == "openai":
             self.llm_url.setText("https://api.openai.com/v1")
             self.llm_model.setText("gpt-4o-mini")
@@ -1374,8 +1389,12 @@ class AdminInterface(QWidget):
                     self.asr_mode.setCurrentIndex(i)
                     break
             self.asr_url.setText("https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash")
-            self.asr_model.setText("volc.bigasr.auc_turbo")
-            toast_info(self, "已填入豆包语音 ASR 预设", "请填写豆包语音 API Key（或旧版 App ID + Access Token），保存后测试 ASR 连通。")
+            self.asr_model.setText("volc.seedasr.auc_turbo")
+            toast_info(
+                self,
+                "已填入豆包语音 2.0 (Seed-ASR) 预设",
+                "已切换为最新 volc.seedasr.auc_turbo（自动兼容 volc.bigasr.auc_turbo），请填写 API Key 后测试 ASR 连通。",
+            )
 
     def _ensure_settings_ready(self) -> None:
         if 7 not in self._built_tabs:

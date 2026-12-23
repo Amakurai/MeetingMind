@@ -21,6 +21,8 @@ import {
   Settings2,
   UserPlus,
   X,
+  CheckCheck,
+  Archive,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import type {
@@ -62,6 +64,8 @@ export const AUDIO_BUSY_MESSAGE = '请先结束录音，等待音频处理完成
 interface WorkbenchPageProps {
   meetingId: number;
   initialTab?: WorkbenchTab;
+  autoRunPipeline?: boolean;
+  onAutoRunConsumed?: () => void;
   onTabChange?: (tab: WorkbenchTab) => void;
   onBusyChange?: (busy: boolean) => void;
   onBack: () => void;
@@ -84,6 +88,8 @@ export const WorkbenchPage: React.FC<WorkbenchPageProps> = (props) => (
 const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   meetingId,
   initialTab = 'transcript',
+  autoRunPipeline = false,
+  onAutoRunConsumed,
   onTabChange,
   onBusyChange,
   onBack,
@@ -132,14 +138,19 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const [qaDrawerOpen, setQaDrawerOpen] = useState(false);
   const [liveCaptionOpen, setLiveCaptionOpen] = useState(false);
   const [autoAgentOpen, setAutoAgentOpen] = useState(false);
-  const [autoAgentPrompt, setAutoAgentPrompt] = useState('整理转写口语、修正专业术语、生成会议纪要并起草跟进邮件草稿');
+  const [autoAgentPrompt, setAutoAgentPrompt] = useState(
+    '一键全链路闭环：整理转写口语、修正专业术语、生成会议纪要、翻译双语内容并起草跟进邮件草稿'
+  );
   const [autoAgentRunning, setAutoAgentRunning] = useState(false);
+  const [autoAgentLiveTraces, setAutoAgentLiveTraces] = useState<ToolTrace[]>([]);
   const [autoAgentResult, setAutoAgentResult] = useState<{
     mode: string;
     executed_tools: string[];
     answer: string;
     tool_traces: ToolTrace[];
   } | null>(null);
+  const [quickBusy, setQuickBusy] = useState<'' | 'confirm' | 'translate' | 'archive'>('');
+  const autoRunTriggeredRef = useRef(false);
 
   // In-workbench meeting metadata & participant management modal
   const [editMetaOpen, setEditMetaOpen] = useState(false);
@@ -537,6 +548,109 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
     }
   };
 
+  const executeAutonomousInstruction = async (instructionText: string) => {
+    if (!meeting || autoAgentRunning || !instructionText.trim()) return;
+    setAutoAgentPrompt(instructionText);
+    setAutoAgentOpen(true);
+    setAutoAgentRunning(true);
+    setAutoAgentResult(null);
+    setAutoAgentLiveTraces([]);
+    try {
+      const res = await api.runAutonomousAgent(
+        meeting.id,
+        instructionText.trim(),
+        6,
+        (_stepIdx, trace) => {
+          if (!mounted.current) return;
+          setAutoAgentLiveTraces((prev) => {
+            const idx = prev.findIndex((t) => t.step === trace.step && t.tool === trace.tool);
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = trace;
+              return copy;
+            }
+            return [...prev, trace];
+          });
+        }
+      );
+      if (!mounted.current) return;
+      setAutoAgentResult({
+        mode: res.mode,
+        executed_tools: res.executed_tools,
+        answer: res.answer,
+        tool_traces: res.tool_traces || [],
+      });
+      notify(`自主 Agent 已完成 ${res.executed_tools.length} 个工具调用`, 'success');
+      await Promise.all([
+        loadMeetingDetail(),
+        loadTranscripts(),
+        loadMinutesAndVersions(),
+        loadActions(),
+      ]);
+    } catch (err) {
+      if (mounted.current) notify(`自主调度失败：${(err as Error).message}`, 'error');
+    } finally {
+      if (mounted.current) setAutoAgentRunning(false);
+    }
+  };
+
+  const handleQuickConfirmAllActions = async () => {
+    const pendingIds = actionItems.filter((a) => a.status === 'pending_confirm').map((a) => a.id);
+    if (pendingIds.length === 0 || quickBusy) return;
+    setQuickBusy('confirm');
+    try {
+      await api.batchConfirmActionItems(pendingIds, 'confirmed');
+      await loadActions();
+      notify(`已一键确认全部 ${pendingIds.length} 项待办事项`, 'success');
+    } catch (err) {
+      notify(`批量确认待办失败：${(err as Error).message}`, 'error');
+    } finally {
+      if (mounted.current) setQuickBusy('');
+    }
+  };
+
+  const handleQuickTranslate = async () => {
+    if (!meeting || quickBusy) return;
+    setQuickBusy('translate');
+    try {
+      const res = await api.translateMeeting(meeting.id, {
+        source_language: meeting.language || 'zh',
+        target_language: meeting.target_language || (meeting.language?.startsWith('en') ? 'zh' : 'en'),
+        include_minutes: Boolean(minutes),
+        polish: true,
+      });
+      await Promise.all([loadTranscripts(), loadMinutesAndVersions(), loadMeetingDetail()]);
+      notify(res.summary || '双语翻译与润色已完成', 'success');
+    } catch (err) {
+      notify(`快速翻译失败：${(err as Error).message}`, 'error');
+    } finally {
+      if (mounted.current) setQuickBusy('');
+    }
+  };
+
+  const handleQuickArchiveMinutes = async () => {
+    if (!meeting || !minutes || quickBusy) return;
+    setQuickBusy('archive');
+    try {
+      const kbDoc = await api.archiveMinutesToKnowledge(meeting.id);
+      await loadMinutesAndVersions();
+      notify(`已发布并归档至知识库「历史纪要」（${kbDoc.title}）`, 'success');
+    } catch (err) {
+      notify(`归档入库失败：${(err as Error).message}`, 'error');
+    } finally {
+      if (mounted.current) setQuickBusy('');
+    }
+  };
+
+  useEffect(() => {
+    if (!autoRunPipeline || autoRunTriggeredRef.current || loading || !meeting) return;
+    autoRunTriggeredRef.current = true;
+    onAutoRunConsumed?.();
+    if (segments.length > 0 && !runningPipeline) {
+      void handleRunFullAgent();
+    }
+  }, [autoRunPipeline, loading, meeting, segments.length, runningPipeline, onAutoRunConsumed]);
+
   if (loading) {
     return (
       <div className="flex-1 flex items-center justify-center py-24 text-slate-500 text-sm gap-2">
@@ -585,6 +699,11 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const scene = SCENE_META[meeting.scene_type] || SCENE_META.meeting;
   const statusMeta = MEETING_STATUS_META[meeting.status] || MEETING_STATUS_META.in_progress;
   const pendingActions = actionItems.filter((a) => a.status === 'pending_confirm').length;
+  const translatedSegCount = segments.filter((s) => Boolean(s.translated_text)).length;
+  const needsTranslation =
+    segments.length > 0 &&
+    (meeting.language || 'zh') !== (meeting.target_language || 'en') &&
+    (translatedSegCount < segments.length || (Boolean(minutes) && !minutes?.translated_markdown));
   const hasAudio = Boolean(meeting.audio_file_path);
 
   const tabs: {
@@ -801,6 +920,151 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           </div>
         )}
 
+        {/* Smart Context-Aware Next-Step Workflow Bar */}
+        {!runningPipeline && !minutesRefreshError && (
+          <div className="max-w-[1440px] mx-auto mt-3 px-3.5 py-2 rounded-xl bg-slate-50/90 border border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5 text-slate-600">
+              <span className="font-semibold text-slate-700 mr-1">闭环进度</span>
+              <button
+                type="button"
+                onClick={() => void handleTabChange('transcript')}
+                className={`px-2 py-0.5 rounded-full border transition-colors ${
+                  segments.length > 0
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-white text-slate-500 border-slate-200'
+                }`}
+              >
+                1. 转写 ({segments.length})
+              </button>
+              <span className="text-slate-300">→</span>
+              <button
+                type="button"
+                onClick={() => void handleTabChange('minutes')}
+                className={`px-2 py-0.5 rounded-full border transition-colors ${
+                  minutes
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-white text-slate-500 border-slate-200'
+                }`}
+              >
+                2. 纪要 ({minutes ? `v${minutes.current_version}` : '待生成'})
+              </button>
+              <span className="text-slate-300">→</span>
+              <button
+                type="button"
+                onClick={() => void handleTabChange('bilingual')}
+                className={`px-2 py-0.5 rounded-full border transition-colors ${
+                  segments.length > 0 && translatedSegCount >= segments.length
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-white text-slate-500 border-slate-200'
+                }`}
+              >
+                3. 双语 ({translatedSegCount}/{segments.length})
+              </button>
+              <span className="text-slate-300">→</span>
+              <button
+                type="button"
+                onClick={() => void handleTabChange('actions')}
+                className={`px-2 py-0.5 rounded-full border transition-colors ${
+                  actionItems.length > 0 && pendingActions === 0
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : pendingActions > 0
+                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                      : 'bg-white text-slate-500 border-slate-200'
+                }`}
+              >
+                4. 待办 ({pendingActions > 0 ? `${pendingActions}待确认` : actionItems.length})
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {segments.length === 0 ? (
+                <span className="text-slate-500">请先上传录音、开启实时同传或粘贴文字稿</span>
+              ) : !minutes ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={minutesWriteBlocked}
+                    onClick={() => void handleRunFullAgent()}
+                    className="h-7 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    一键生成纪要与待办
+                  </button>
+                  <button
+                    type="button"
+                    disabled={minutesWriteBlocked || autoAgentRunning}
+                    onClick={() =>
+                      void executeAutonomousInstruction(
+                        '一键全链路闭环：整理转写口语、修正专业术语、生成会议纪要、翻译双语内容并起草跟进邮件草稿'
+                      )
+                    }
+                    className="h-7 px-2.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    一键全链路闭环（含双语+邮件）
+                  </button>
+                </>
+              ) : (
+                <>
+                  {pendingActions > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(quickBusy)}
+                      onClick={() => void handleQuickConfirmAllActions()}
+                      className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      {quickBusy === 'confirm' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <CheckCheck className="w-3 h-3" />
+                      )}
+                      一键确认 {pendingActions} 项待办
+                    </button>
+                  )}
+                  {needsTranslation && (
+                    <button
+                      type="button"
+                      disabled={Boolean(quickBusy) || minutesWriteBlocked}
+                      onClick={() => void handleQuickTranslate()}
+                      className="h-7 px-2.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      {quickBusy === 'translate' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Languages className="w-3 h-3" />
+                      )}
+                      一键生成双语译文
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setEmailModalOpen(true)}
+                    className="h-7 px-2.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-medium inline-flex items-center gap-1"
+                  >
+                    <Mail className="w-3 h-3 text-slate-500" />
+                    起草/发送跟进邮件
+                  </button>
+                  {minutes.status !== 'published' && (
+                    <button
+                      type="button"
+                      disabled={Boolean(quickBusy) || minutesWriteBlocked}
+                      onClick={() => void handleQuickArchiveMinutes()}
+                      className="h-7 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      {quickBusy === 'archive' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Archive className="w-3 h-3" />
+                      )}
+                      发布归档入库
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Sub-navigation Tabs */}
         <div className="max-w-[1440px] mx-auto mt-4 -mb-4 flex items-center gap-1 overflow-x-auto select-none">
           {tabs.map((tab) => {
@@ -929,6 +1193,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
           </p>
           <div className="flex flex-wrap gap-1.5">
             {[
+              '一键全链路闭环：整理转写口语、修正专业术语、生成会议纪要、翻译双语内容并起草跟进邮件草稿',
               '整理转写口语、修正专业术语、生成会议纪要并起草跟进邮件草稿',
               '检索知识库参考资料、提取本场行动待办并翻译为英文',
               '用 SQL 统计本场与全库待办分布，并起草中英双语跟进邮件',
@@ -937,7 +1202,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
                 key={preset}
                 type="button"
                 onClick={() => setAutoAgentPrompt(preset)}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 text-[11px] transition-colors"
+                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 text-[11px] transition-colors text-left"
               >
                 {preset}
               </button>
@@ -955,39 +1220,46 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
               <button
                 type="button"
                 disabled={autoAgentRunning || !autoAgentPrompt.trim()}
-                onClick={() => {
-                  void (async () => {
-                    setAutoAgentRunning(true);
-                    setAutoAgentResult(null);
-                    try {
-                      const res = await api.runAutonomousAgent(meeting.id, autoAgentPrompt.trim(), 6);
-                      setAutoAgentResult({
-                        mode: res.mode,
-                        executed_tools: res.executed_tools,
-                        answer: res.answer,
-                        tool_traces: res.tool_traces || [],
-                      });
-                      notify(`自主 Agent 已完成 ${res.executed_tools.length} 个工具调用`, 'success');
-                      await Promise.all([
-                        loadMeetingDetail(),
-                        loadTranscripts(),
-                        loadMinutesAndVersions(),
-                        loadActions(),
-                      ]);
-                    } catch (err) {
-                      notify(`自主调度失败：${(err as Error).message}`, 'error');
-                    } finally {
-                      setAutoAgentRunning(false);
-                    }
-                  })();
-                }}
+                onClick={() => void executeAutonomousInstruction(autoAgentPrompt)}
                 className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
               >
                 {autoAgentRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                {autoAgentRunning ? '自主编排执行中...' : '开始自主执行'}
+                {autoAgentRunning ? '自主编排流式执行中...' : '开始自主执行'}
               </button>
             </div>
           </div>
+
+          {autoAgentRunning && autoAgentLiveTraces.length > 0 && (
+            <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/60 p-3.5 space-y-2">
+              <div className="font-semibold text-indigo-900 flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                实时工具调度进度（SSE）
+              </div>
+              <div className="space-y-1.5">
+                {autoAgentLiveTraces.map((tr, i) => (
+                  <div
+                    key={`${tr.step ?? i}-${tr.tool}`}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-indigo-100 text-[11px]"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-slate-800 min-w-0">
+                      {tr.status === 'running' ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-indigo-600 shrink-0" />
+                      ) : tr.status === 'error' ? (
+                        <AlertCircle className="w-3 h-3 text-rose-500 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
+                      )}
+                      <span className="font-mono font-semibold text-indigo-700 shrink-0">{tr.label || tr.tool}</span>
+                      <span className="text-slate-600 truncate">{tr.summary}</span>
+                    </span>
+                    {tr.status !== 'running' && tr.duration_ms !== undefined && (
+                      <span className="font-mono text-[10px] text-slate-400 shrink-0">{tr.duration_ms}ms</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {autoAgentResult && (
             <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-4 space-y-3">
@@ -1259,6 +1531,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
         meetingId={meeting.id}
         meetingTitle={meeting.title}
         meetingLanguage={meeting.language}
+        hasAudio={hasAudio}
+        onSeekAudio={handleSeekAudio}
       />
 
       {/* Immersive Live Caption Theater Modal */}

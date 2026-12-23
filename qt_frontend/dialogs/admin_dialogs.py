@@ -195,7 +195,7 @@ class _MinutesReviewDialog(MessageBoxBase):
 
         browser = QTextBrowser(self)
         browser.setObjectName("MarkdownViewer")
-        browser.setMinimumHeight(340)
+        browser.setMinimumHeight(200)
         browser.setHtml(render_markdown_html(str(doc.get("markdown_content") or "")))
         self.viewLayout.addWidget(browser)
 
@@ -372,7 +372,7 @@ class _AgentRunDetailDialog(MessageBoxBase):
             )
         viewer = QTextBrowser(self)
         viewer.setObjectName("MarkdownViewer")
-        viewer.setMinimumHeight(300)
+        viewer.setMinimumHeight(180)
         viewer.setHtml(render_markdown_html("\n\n".join(md_lines)))
         self.viewLayout.addWidget(viewer)
         self.yesButton.setText("关闭")

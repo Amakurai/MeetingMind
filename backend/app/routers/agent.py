@@ -846,6 +846,88 @@ def run_autonomous_agent_api(
     )
 
 
+@router.post("/meetings/{meeting_id}/autonomous-run/stream")
+async def stream_autonomous_agent_api(
+    meeting_id: int,
+    payload: AutonomousAgentRequest,
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """SSE streaming autonomous 9-tool meeting agent emitting live per-tool progress traces."""
+    meeting = await anyio.to_thread.run_sync(db.get, Meeting, meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail=f"会议 #{meeting_id} 不存在")
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+    def _on_step(step_index: int, trace: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, ("step", {"step_index": step_index, "trace": trace}))
+
+    def _worker() -> None:
+        try:
+            res = agent_service.run_autonomous_meeting_agent(
+                db,
+                meeting_id=meeting_id,
+                instruction=payload.instruction,
+                max_steps=payload.max_steps,
+                on_step=_on_step,
+            )
+            result_payload = AutonomousAgentResponse(
+                meeting_id=res["meeting_id"],
+                instruction=res["instruction"],
+                mode=res["mode"],
+                executed_tools=res["executed_tools"],
+                answer=res["answer"],
+                artifacts=res["artifacts"],
+                tool_traces=res["tool_traces"],
+                run_log=AgentRunLogRead.model_validate(res["run_log"]) if res.get("run_log") else None,
+            ).model_dump(mode="json")
+            loop.call_soon_threadsafe(queue.put_nowait, ("result", result_payload))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "completed"}))
+        except LookupError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 404, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+        except ValueError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 400, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 500, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+
+    async def event_generator():
+        worker_task = asyncio.create_task(anyio.to_thread.run_sync(_worker))
+        try:
+            while True:
+                evt_name, evt_data = await queue.get()
+                yield _format_sse(evt_name, evt_data)
+                if evt_name == "done":
+                    break
+        finally:
+            await worker_task
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get("/meetings/{meeting_id}/runs", response_model=list[AgentRunLogRead])
 def list_agent_runs(
     meeting_id: int, db: Session = Depends(get_db)

@@ -17,10 +17,11 @@ import {
   Trash2,
   Copy,
   Download,
+  Play,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { QACitation, QAMessage, SqlExample, SqlResultData, ToolTrace } from '../types';
-import { RAG_SOURCE_META } from '../utils/format';
+import { parseTimestampToSeconds, RAG_SOURCE_META } from '../utils/format';
 import { copyToClipboard, saveTextFile } from '../utils/desktop';
 import { createSingleShotVoiceRecorder, type SingleShotRecorderHandle } from '../utils/wavRecorder';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -32,6 +33,8 @@ interface VoiceQADrawerProps {
   meetingId: number;
   meetingTitle: string;
   meetingLanguage?: string;
+  hasAudio?: boolean;
+  onSeekAudio?: (seconds: number) => void;
 }
 
 const DEFAULT_QUICK_CHIPS = [
@@ -47,6 +50,8 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
   meetingId,
   meetingTitle,
   meetingLanguage = 'zh',
+  hasAudio = false,
+  onSeekAudio,
 }) => {
   const speechBcp47 = meetingLanguage === 'en' ? 'en-US' : meetingLanguage === 'ja' ? 'ja-JP' : 'zh-CN';
   const { notify } = useToast();
@@ -822,12 +827,48 @@ export const VoiceQADrawer: React.FC<VoiceQADrawerProps> = ({
                                     </span>
                                   </div>
                                   <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] text-slate-400">
-                                    {cit.timestamp && (
-                                      <span className="inline-flex items-center gap-0.5">
-                                        <Clock className="w-2.5 h-2.5" />
-                                        {cit.timestamp}
-                                      </span>
-                                    )}
+                                    {cit.timestamp &&
+                                      (() => {
+                                        const seekSec =
+                                          typeof cit.start_time === 'number' && Number.isFinite(cit.start_time)
+                                            ? cit.start_time
+                                            : parseTimestampToSeconds(cit.timestamp);
+                                        if (seekSec !== null && onSeekAudio) {
+                                          return (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                onSeekAudio(seekSec);
+                                                notify(
+                                                  hasAudio
+                                                    ? `已跳转至录音 ${cit.timestamp} 处播放`
+                                                    : `已定位至转写时间轴 ${cit.timestamp}`,
+                                                  'info'
+                                                );
+                                              }}
+                                              title={
+                                                hasAudio
+                                                  ? `点击跳转并播放录音 ${cit.timestamp}`
+                                                  : `点击定位至转写时间轴 ${cit.timestamp}`
+                                              }
+                                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 hover:bg-indigo-600 hover:text-white transition-colors"
+                                            >
+                                              {hasAudio ? (
+                                                <Play className="w-2.5 h-2.5 fill-current" />
+                                              ) : (
+                                                <Clock className="w-2.5 h-2.5" />
+                                              )}
+                                              {cit.timestamp}
+                                            </button>
+                                          );
+                                        }
+                                        return (
+                                          <span className="inline-flex items-center gap-0.5">
+                                            <Clock className="w-2.5 h-2.5" />
+                                            {cit.timestamp}
+                                          </span>
+                                        );
+                                      })()}
                                     {cit.score != null && <span>{Math.round(cit.score * 100)}%</span>}
                                   </div>
                                 </div>

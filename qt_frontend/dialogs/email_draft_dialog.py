@@ -171,6 +171,9 @@ class EmailDraftDialog(QDialog):
         foot.setSpacing(8)
         self.save_btn = PrimaryPushButton(FIF.SAVE, "保存修改", self)
         self.save_btn.clicked.connect(self._save_draft)
+        self.smtp_btn = PushButton(FIF.SEND, "SMTP 发送", self)
+        self.smtp_btn.setToolTip("通过后台系统设置中的 SMTP 服务器直接发送邮件")
+        self.smtp_btn.clicked.connect(self._send_smtp)
         self.eml_btn = PushButton(FIF.DOWNLOAD, "导出 .eml", self)
         self.eml_btn.clicked.connect(self._export_eml)
         self.copy_btn = PushButton(FIF.COPY, "复制全文", self)
@@ -181,6 +184,7 @@ class EmailDraftDialog(QDialog):
         self.close_btn.clicked.connect(self.close)
 
         foot.addWidget(self.save_btn)
+        foot.addWidget(self.smtp_btn)
         foot.addWidget(self.eml_btn)
         foot.addWidget(self.copy_btn)
         foot.addWidget(self.mailto_btn)
@@ -288,7 +292,8 @@ class EmailDraftDialog(QDialog):
         did = int(draft["id"])
         subj = str(draft.get("subject") or f"草稿 #{did}")[:44]
         lang = str(draft.get("language") or "zh")
-        return f"[{lang}] {subj}"
+        sent_tag = " · 已发" if draft.get("status") == "sent" else ""
+        return f"[{lang}{sent_tag}] {subj}"
 
     def _show_drafts(self, drafts: list[dict[str, Any]], select_id: int | None = None) -> None:
         self._drafts = drafts or []
@@ -377,6 +382,7 @@ class EmailDraftDialog(QDialog):
             and not self._transition_in_progress
         )
         self.save_btn.setEnabled(has)
+        self.smtp_btn.setEnabled(has)
         self.eml_btn.setEnabled(has)
         self.delete_btn.setEnabled(has)
 
@@ -499,6 +505,42 @@ class EmailDraftDialog(QDialog):
             did,
             on_ok=lambda _: (toast_success(self, "已删除草稿"), self._load_drafts()),
             on_err=lambda e: toast_error(self, "删除失败", format_error(e)),
+        )
+
+    def _send_smtp(self) -> None:
+        if self._current_draft_id is None or self._transition_in_progress or self._generating:
+            return
+        if self._has_unsaved_changes():
+            self._save_draft(on_saved=self._send_smtp_now)
+            return
+        self._send_smtp_now()
+
+    def _send_smtp_now(self) -> None:
+        if self._current_draft_id is None:
+            return
+        did = self._current_draft_id
+        self._set_transition_busy(True)
+        self.smtp_btn.setText("发送中…")
+
+        def _ok(res: dict[str, Any]) -> None:
+            updated = res.get("draft") if isinstance(res, dict) else None
+            self._update_cached_draft(did, updated or {"status": "sent"})
+            toast_success(self, "SMTP 邮件发送成功", str((res or {}).get("message") or ""))
+
+        def _err(e: Any) -> None:
+            toast_warning(self, "SMTP 发送未完成", format_error(e))
+
+        def _fin() -> None:
+            self.smtp_btn.setText("SMTP 发送")
+            self._set_transition_busy(False)
+
+        self._workers.run(
+            self._client.send_email_draft,
+            self._meeting_id,
+            did,
+            on_ok=_ok,
+            on_err=_err,
+            on_finally=_fin,
         )
 
     def _export_eml(self) -> None:

@@ -659,6 +659,23 @@ class BackendClient:
     def delete_email_draft(self, meeting_id: int, draft_id: int) -> None:
         self._request("DELETE", f"/agent/meetings/{meeting_id}/email-drafts/{draft_id}")
 
+    def run_autonomous_agent(
+        self, meeting_id: int, instruction: str, max_steps: int = 6
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/agent/meetings/{meeting_id}/autonomous-run",
+            json_body={"instruction": instruction, "max_steps": max_steps},
+            timeout=300.0,
+        )
+
+    def send_email_draft(self, meeting_id: int, draft_id: int) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/agent/meetings/{meeting_id}/email-drafts/{draft_id}/send",
+            timeout=30.0,
+        )
+
     def export_email_draft_eml(self, meeting_id: int, draft_id: int) -> bytes:
         return self._request(
             "GET", f"/agent/meetings/{meeting_id}/email-drafts/{draft_id}/export-eml", raw_bytes=True
@@ -758,6 +775,52 @@ class MinutesStreamWorker(QThread):
                 self.completed.emit(final_result)
             else:
                 self.failed.emit(500, "未收到纪要生成结果，请重试")
+        except Exception as exc:
+            self.failed.emit(500, str(exc))
+
+
+class AutonomousAgentStreamWorker(QThread):
+    """Stream live tool progress from POST /api/agent/meetings/{id}/autonomous-run/stream."""
+
+    step_progress = pyqtSignal(int, dict)
+    completed = pyqtSignal(dict)
+    failed = pyqtSignal(int, str)
+
+    def __init__(
+        self, api_base: str, meeting_id: int, instruction: str, max_steps: int = 6
+    ) -> None:
+        super().__init__()
+        self._url = f"{api_base}/agent/meetings/{meeting_id}/autonomous-run/stream"
+        self._payload = {"instruction": instruction, "max_steps": max_steps}
+
+    def run(self) -> None:
+        final_result: dict[str, Any] | None = None
+        try:
+            with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0), trust_env=False) as client:
+                with client.stream(
+                    "POST",
+                    self._url,
+                    json=self._payload,
+                    headers={"Accept": "text/event-stream"},
+                ) as resp:
+                    if resp.status_code >= 400:
+                        resp.read()
+                        self.failed.emit(resp.status_code, _extract_error_message(resp))
+                        return
+                    for evt_name, data in _iter_sse_events(resp):
+                        if evt_name == "step" and isinstance(data, dict):
+                            self.step_progress.emit(int(data.get("step_index", 0)), data.get("trace") or {})
+                        elif evt_name == "result" and isinstance(data, dict):
+                            final_result = data
+                        elif evt_name == "error" and isinstance(data, dict):
+                            code = int(data.get("status_code", 500))
+                            msg = str(data.get("detail") or data.get("message") or "自主编排失败")
+                            self.failed.emit(code, msg)
+                            return
+            if final_result is not None:
+                self.completed.emit(final_result)
+            else:
+                self.failed.emit(500, "未收到自主编排结果，请重试")
         except Exception as exc:
             self.failed.emit(500, str(exc))
 

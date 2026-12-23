@@ -31,7 +31,7 @@ class CommandPaletteDialog(MessageBoxBase):
         self.viewLayout.addWidget(self.search_edit)
 
         self.list_widget = QListWidget(self)
-        self.list_widget.setMinimumHeight(310)
+        self.list_widget.setMinimumHeight(200)
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.list_widget.itemDoubleClicked.connect(self._on_item_activated)

@@ -90,12 +90,60 @@ class LLMConfig:
         return bool((self.base_url or "").strip())
 
 
+DEEPSEEK_DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
+DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
+DEEPSEEK_REASONING_MODEL = "deepseek-v4-pro"
+_DEEPSEEK_RETIRED_FLASH_ALIASES = {"deepseek-chat", "deepseek-v3", "gpt-4o-mini"}
+_DEEPSEEK_RETIRED_PRO_ALIASES = {"deepseek-reasoner", "deepseek-r1"}
+
+
+def is_deepseek_endpoint(base_url: str) -> bool:
+    return "api.deepseek.com" in (base_url or "").strip().lower()
+
+
+def resolve_effective_llm_model(base_url: str, model: str) -> str:
+    """Resolve the effective upstream model ID, auto-upgrading retired DeepSeek aliases."""
+    cleaned = (model or "").strip()
+    if is_deepseek_endpoint(base_url):
+        low = cleaned.lower()
+        if not low or low in _DEEPSEEK_RETIRED_FLASH_ALIASES:
+            return DEEPSEEK_DEFAULT_MODEL
+        if low in _DEEPSEEK_RETIRED_PRO_ALIASES:
+            return DEEPSEEK_REASONING_MODEL
+        return cleaned
+    return cleaned or "gpt-4o-mini"
+
+
+def _prepare_chat_payload(
+    cfg: LLMConfig,
+    payload: dict[str, Any],
+    *,
+    for_probe: bool = False,
+    for_tools: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Normalize provider model ID and DeepSeek V4 thinking/token parameters."""
+    prepared = dict(payload)
+    eff_model = resolve_effective_llm_model(cfg.base_url, cfg.model)
+    prepared["model"] = eff_model
+    if is_deepseek_endpoint(cfg.base_url):
+        low = eff_model.lower()
+        is_pro_reasoning = any(tag in low for tag in ("v4-pro", "reasoner", "thinking"))
+        if for_probe or not is_pro_reasoning:
+            prepared["thinking"] = {"type": "disabled"}
+        else:
+            min_tokens = 4096 if for_tools else 8192
+            prepared["max_tokens"] = max(int(prepared.get("max_tokens") or 2048), min_tokens)
+    return prepared, eff_model
+
+
 def get_llm_config(db: Session | None = None) -> LLMConfig:
     runtime = get_runtime_settings(db)
+    base_url = (runtime.get("llm_base_url", "") or DEEPSEEK_DEFAULT_BASE_URL).strip().rstrip("/")
+    default_model = DEEPSEEK_DEFAULT_MODEL if is_deepseek_endpoint(base_url) else "gpt-4o-mini"
     return LLMConfig(
         api_key=runtime.get("llm_api_key", "").strip(),
-        base_url=(runtime.get("llm_base_url", "") or "https://api.openai.com/v1").strip().rstrip("/"),
-        model=(runtime.get("llm_model", "") or "gpt-4o-mini").strip(),
+        base_url=base_url,
+        model=(runtime.get("llm_model", "") or default_model).strip(),
     )
 
 
@@ -210,13 +258,14 @@ class LLMService:
         t0 = time.perf_counter()
         base_cfg = get_llm_config(db)
         effective_base = (
-            (llm_base_url if llm_base_url is not None else base_cfg.base_url) or "https://api.openai.com/v1"
+            (llm_base_url if llm_base_url is not None else base_cfg.base_url) or DEEPSEEK_DEFAULT_BASE_URL
         ).strip().rstrip("/")
         effective_key = (
             llm_api_key if llm_api_key is not None else base_cfg.api_key
         ).strip()
+        fallback_model = DEEPSEEK_DEFAULT_MODEL if is_deepseek_endpoint(effective_base) else "gpt-4o-mini"
         effective_model = (
-            (llm_model if llm_model is not None else base_cfg.model) or "gpt-4o-mini"
+            (llm_model if llm_model is not None else base_cfg.model) or fallback_model
         ).strip()
 
         cfg = LLMConfig(api_key=effective_key, base_url=effective_base, model=effective_model)
@@ -234,12 +283,21 @@ class LLMService:
             }
 
         url = _chat_completions_url(cfg.base_url)
-        payload = {
-            "model": cfg.model,
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 16,
-            "temperature": 0.0,
-        }
+        payload, resolved_model = _prepare_chat_payload(
+            cfg,
+            {
+                "model": cfg.model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 16,
+                "temperature": 0.0,
+            },
+            for_probe=True,
+        )
+        upgrade_note = (
+            f"（已由旧版 {cfg.model} 自动映射至最新 {resolved_model}）"
+            if resolved_model != cfg.model
+            else ""
+        )
         try:
             client = self._get_sync_client()
             resp = client.post(url, headers=self._headers(cfg), json=payload, timeout=timeout)
@@ -248,16 +306,16 @@ class LLMService:
                 return {
                     "ok": True,
                     "mode": "external_llm",
-                    "model": cfg.model,
+                    "model": resolved_model,
                     "base_url": cfg.base_url,
                     "latency_ms": latency_ms,
-                    "message": f"外部大模型连通正常（{cfg.model}，响应耗时 {latency_ms}ms）",
+                    "message": f"外部大模型连通正常（{resolved_model}{upgrade_note}，响应耗时 {latency_ms}ms）",
                 }
             detail = resp.text[:160].strip()
             return {
                 "ok": False,
                 "mode": "external_llm",
-                "model": cfg.model,
+                "model": resolved_model,
                 "base_url": cfg.base_url,
                 "latency_ms": latency_ms,
                 "message": f"外部大模型返回 HTTP {resp.status_code}：{detail or '请检查 API Key、Base URL 与模型名称'}",
@@ -267,7 +325,7 @@ class LLMService:
             return {
                 "ok": False,
                 "mode": "external_llm",
-                "model": cfg.model,
+                "model": resolved_model,
                 "base_url": cfg.base_url,
                 "latency_ms": latency_ms,
                 "message": f"外部模型请求超时（>{timeout:.0f}s），请检查网络或代理；业务调用时将自动降级至离线引擎",
@@ -277,7 +335,7 @@ class LLMService:
             return {
                 "ok": False,
                 "mode": "external_llm",
-                "model": cfg.model,
+                "model": resolved_model,
                 "base_url": cfg.base_url,
                 "latency_ms": latency_ms,
                 "message": f"无法连接外部模型服务（{exc}）；业务调用时将自动降级至离线引擎",
@@ -299,12 +357,15 @@ class LLMService:
         if not cfg.is_configured:
             return None
         url = _chat_completions_url(cfg.base_url)
-        payload = {
-            "model": cfg.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
+        payload, _ = _prepare_chat_payload(
+            cfg,
+            {
+                "model": cfg.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+        )
         resp = None
         for attempt in range(2):
             try:
@@ -356,12 +417,15 @@ class LLMService:
         if not cfg.is_configured:
             return None
         url = _chat_completions_url(cfg.base_url)
-        payload = {
-            "model": cfg.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
+        payload, _ = _prepare_chat_payload(
+            cfg,
+            {
+                "model": cfg.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+        )
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 resp = await client.post(url, headers=self._headers(cfg), json=payload)
@@ -390,13 +454,16 @@ class LLMService:
 
         if cfg.is_configured:
             url = _chat_completions_url(cfg.base_url)
-            payload = {
-                "model": cfg.model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "stream": True,
-            }
+            payload, _ = _prepare_chat_payload(
+                cfg,
+                {
+                    "model": cfg.model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "stream": True,
+                },
+            )
             try:
                 async with httpx.AsyncClient(timeout=self.timeout) as client:
                     async with client.stream(
@@ -446,14 +513,18 @@ class LLMService:
         if not cfg.is_configured or not tools:
             return None
         url = _chat_completions_url(cfg.base_url)
-        payload = {
-            "model": cfg.model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
-            "temperature": 0.0,
-            "max_tokens": 1024,
-        }
+        payload, _ = _prepare_chat_payload(
+            cfg,
+            {
+                "model": cfg.model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "temperature": 0.0,
+                "max_tokens": 1024,
+            },
+            for_tools=True,
+        )
         try:
             client = self._get_sync_client()
             resp = client.post(url, headers=self._headers(cfg), json=payload, timeout=timeout)
@@ -1104,6 +1175,19 @@ class LLMService:
             translated.append(result)
         return "\n".join(translated)
 
+    @staticmethod
+    def _detect_sql_dialect(db: Session | None) -> str:
+        if db is None:
+            return "sqlite"
+        try:
+            bind = db.get_bind()
+            name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
+            if "mysql" in name:
+                return "mysql"
+        except Exception:
+            pass
+        return "sqlite"
+
     def generate_sql_from_question(
         self,
         db: Session | None,
@@ -1111,6 +1195,7 @@ class LLMService:
         meeting_id: int | None = None,
         llm_config: LLMConfig | None = None,
     ) -> tuple[str, str]:
+        dialect = self._detect_sql_dialect(db)
         sys_p, usr_p = render_prompt(
             SQL_AGENT_PROMPT,
             language="zh",
@@ -1118,6 +1203,11 @@ class LLMService:
             question=question,
             meeting_id=str(meeting_id) if meeting_id is not None else "全局（未指定）",
         )
+        if dialect == "mysql":
+            sys_p += (
+                "\n【当前运行数据库方言：MySQL 8.0】请生成标准 MySQL 8.0 只读 SELECT 语法"
+                "（例如当前日期用 CURDATE()，日期格式化用 DATE_FORMAT，字符串拼接用 CONCAT，切勿使用 SQLite 专有的 strftime 或 date('now')）。"
+            )
         llm_out = self.chat_completion_sync(
             [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
             db=db,
@@ -1139,10 +1229,12 @@ class LLMService:
         meeting_id: int | None = None,
         llm_config: LLMConfig | None = None,
     ) -> Optional[tuple[str, str]]:
-        """Ask the LLM once to fix an invalid SQLite SELECT query using the execution error."""
+        """Ask the LLM once to fix an invalid SQLite/MySQL SELECT query using the execution error."""
         cfg = llm_config if llm_config is not None else get_llm_config(db)
         if not cfg.is_configured:
             return None
+        dialect = self._detect_sql_dialect(db)
+        dialect_label = "MySQL 8.0" if dialect == "mysql" else "SQLite"
         sys_p, usr_p = render_prompt(
             SQL_AGENT_PROMPT,
             language="zh",
@@ -1150,8 +1242,13 @@ class LLMService:
             question=question,
             meeting_id=str(meeting_id) if meeting_id is not None else "全局（未指定）",
         )
+        if dialect == "mysql":
+            sys_p += (
+                "\n【当前运行数据库方言：MySQL 8.0】请生成标准 MySQL 8.0 只读 SELECT 语法"
+                "（例如当前日期用 CURDATE()，日期格式化用 DATE_FORMAT，字符串拼接用 CONCAT，切勿使用 SQLite 专有的 strftime 或 date('now')）。"
+            )
         repair_msg = (
-            f"上一条生成的 SQL 执行失败，请修正并仅返回合法只读 SQLite SELECT：\n"
+            f"上一条生成的 SQL 执行失败，请修正并仅返回合法只读 {dialect_label} SELECT：\n"
             f"失败 SQL：{failed_sql}\n"
             f"报错信息：{error_msg}\n"
             "请以 JSON 返回 {\"sql\": \"...\", \"explanation\": \"...\"}"

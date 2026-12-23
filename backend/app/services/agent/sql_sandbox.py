@@ -44,6 +44,9 @@ FORBIDDEN_TABLE_NAMES: frozenset[str] = frozenset(
         "sqlite_temp_master",
         "sqlite_temp_schema",
         "sqlite_sequence",
+        "information_schema",
+        "performance_schema",
+        "mysql",
     }
 )
 
@@ -71,6 +74,15 @@ FORBIDDEN_SQL_KEYWORDS: frozenset[str] = frozenset(
         "LOAD_EXTENSION",
         "EXPLAIN",
         "ANALYZE",
+        "INTO",
+        "OUTFILE",
+        "DUMPFILE",
+        "LOAD",
+        "CALL",
+        "EXECUTE",
+        "GRANT",
+        "REVOKE",
+        "HANDLER",
     }
 )
 

@@ -104,6 +104,7 @@ from qt_frontend.widgets.floating_caption import FloatingCaptionWindow
 
 from qt_frontend.dialogs.workbench_dialogs import (
     _ActionItemEditDialog,
+    _AutonomousAgentDialog,
     _BatchSpeakerDialog,
     _ImportTextDialog,
 )
@@ -200,6 +201,9 @@ class WorkbenchInterface(QWidget):
         self.caption_btn.clicked.connect(self.open_floating_caption)
         self.qa_btn = PushButton(FIF.CHAT, "语音问答", self)
         self.qa_btn.clicked.connect(self.open_voice_qa)
+        self.auto_agent_btn = PushButton(FIF.ROBOT, "自主 Agent", self)
+        self.auto_agent_btn.setToolTip("下达自然语言复合指令或一键全链路闭环调度 9 大工具")
+        self.auto_agent_btn.clicked.connect(self.open_autonomous_agent)
         self.email_btn = PushButton(FIF.MAIL, "邮件草稿", self)
         self.email_btn.clicked.connect(self.open_email_draft)
         self.gen_minutes_btn = PushButton(FIF.ROBOT, "生成纪要", self)
@@ -213,6 +217,7 @@ class WorkbenchInterface(QWidget):
         hdr.addWidget(self.status_combo)
         hdr.addWidget(self.caption_btn)
         hdr.addWidget(self.qa_btn)
+        hdr.addWidget(self.auto_agent_btn)
         hdr.addWidget(self.email_btn)
         hdr.addWidget(self.next_btn)
         root.addLayout(hdr)
@@ -305,8 +310,8 @@ class WorkbenchInterface(QWidget):
 
     def _set_loaded_state(self, loaded: bool) -> None:
         self.body.setCurrentIndex(0 if loaded else 1)
-        for w in (self.status_combo, self.info_btn, self.caption_btn, self.qa_btn, self.email_btn,
-                  self.meta_label, self.tabs, self.ws_status_lbl, self.refresh_btn, self.next_btn):
+        for w in (self.status_combo, self.info_btn, self.caption_btn, self.qa_btn, self.auto_agent_btn,
+                  self.email_btn, self.meta_label, self.tabs, self.ws_status_lbl, self.refresh_btn, self.next_btn):
             w.setVisible(loaded)
         self._update_flow()
 
@@ -375,7 +380,7 @@ class WorkbenchInterface(QWidget):
         pending = sum(a.get("status") == "pending_confirm" for a in self._action_items)
         recording = self._recording()
         active = not (self.busy or self._loading)
-        for widget in (self.status_combo, self.info_btn, self.refresh_btn, self.email_btn, self.qa_btn):
+        for widget in (self.status_combo, self.info_btn, self.refresh_btn, self.email_btn, self.qa_btn, self.auto_agent_btn):
             widget.setEnabled(active and not recording)
         self.caption_btn.setEnabled(not self._busy and not self._loading)
         if self._floating_win:
@@ -2289,7 +2294,7 @@ class WorkbenchInterface(QWidget):
         author = str(ver.get("created_by") or "AI Agent")
         md = str(ver.get("markdown_content") or ver.get("summary") or "")
         header_md = f"**版本快照 v{vno}** · 修改人：{author} · 说明：{note}\n\n---\n\n"
-        self.diff_browser.setHtml(markdown_to_html(header_md + md))
+        self.diff_browser.setHtml(render_markdown_html(header_md + md))
 
     def _run_version_diff(self) -> None:
         if not self._meeting_id:
@@ -2628,6 +2633,16 @@ class WorkbenchInterface(QWidget):
         self._qa_dialog = dlg
         dlg.show()
         dlg.raise_()
+
+    def open_autonomous_agent(self) -> None:
+        if not self._meeting or not self._meeting_id:
+            return
+        if not self._check_edits():
+            return
+        dlg = _AutonomousAgentDialog(self._client, self._meeting, parent=self.window())
+        dlg.exec()
+        if dlg.mutated and self._meeting_id:
+            self.load_meeting(self._meeting_id)
 
     def open_email_draft(self, _checked=False, *, generate: bool = False) -> None:
         if not self._meeting:
