@@ -52,10 +52,13 @@ class CommandPaletteDialog(MessageBoxBase):
 
     def _seed_static_commands(self) -> None:
         self._all_entries = [
-            {"kind": "page", "target": "meetings", "label": "[页面] 会议大厅 — 全部会议与新建", "search": "会议大厅 meetings home"},
-            {"kind": "page", "target": "workbench", "label": "[页面] 会议工作台 — 转写/双语同传/纪要", "search": "会议工作台 workbench transcript minutes"},
-            {"kind": "page", "target": "knowledge", "label": "[页面] 知识库中心 — Hybrid RAG 检索与术语", "search": "知识库 rag knowledge glossary"},
-            {"kind": "page", "target": "admin", "label": "[页面] 后台管理与数据分析 — 组织/审计/系统设置", "search": "后台管理 admin settings analytics"},
+            {"kind": "page", "target": "meetings", "label": "[页面] 会议中心 — 全部会议与快速体验", "search": "会议中心 会议大厅 meetings home"},
+            {"kind": "page", "target": "workbench", "label": "[页面] 会议工作台 — 5步全流程（转写/纪要/双语/待办）", "search": "会议工作台 workbench transcript minutes"},
+            {"kind": "page", "target": "agent", "label": "[页面] AI Agent 助手 — 对话交流、跨会议分析与自主执行任务", "search": "ai agent 助手 对话 自主 编排 智能体 chat assistant"},
+            {"kind": "page", "target": "knowledge", "label": "[页面] 知识库中心 — Hybrid RAG 检索、术语与模板", "search": "知识库 rag knowledge glossary template"},
+            {"kind": "page", "target": "insights", "label": "[页面] 数据洞察 — 统计图表与 Agent 审计", "search": "数据洞察 统计 图表 审计 insights analytics agent runs"},
+            {"kind": "page", "target": "admin", "label": "[页面] 后台管理 — 组织/会议室/参会人/会议/纪要/待办管理", "search": "后台管理 组织 会议室 参会人 会议 纪要 待办 admin org room participant"},
+            {"kind": "page", "target": "settings", "label": "[设置] 模型与系统设置 — 调整 LLM / 语音 ASR / RAG 向量 / SMTP", "search": "模型 设置 系统设置 settings model llm asr embedding deepseek doubao gemini"},
             {"kind": "command", "target": "new_meeting", "label": "[操作] 新建会议 (Ctrl+N)", "search": "新建会议 create new meeting"},
             {"kind": "command", "target": "toggle_theme", "label": "[外观] 切换浅色 / 深色主题", "search": "主题 深色 浅色 dark light theme"},
         ]

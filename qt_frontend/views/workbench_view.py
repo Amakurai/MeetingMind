@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
@@ -81,6 +82,7 @@ from qt_frontend.theme import (
     format_datetime,
     format_diff_html,
     format_seconds,
+    make_tag,
     palette_tokens,
     render_markdown_html,
     safe_json_list,
@@ -116,6 +118,9 @@ class WorkbenchInterface(QWidget):
     back_requested = pyqtSignal()
     new_requested = pyqtSignal()
     sample_started = pyqtSignal()
+    sample_requested = pyqtSignal(str)
+    open_settings_requested = pyqtSignal()
+    open_agent_requested = pyqtSignal(int)
 
     def __init__(self, client: BackendClient, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -198,13 +203,16 @@ class WorkbenchInterface(QWidget):
         self.info_btn.setToolTip("编辑会议信息与参会人")
         self.info_btn.clicked.connect(self._edit_meeting_info)
         self.caption_btn = PushButton(FIF.PIN, "悬浮字幕", self)
+        self.caption_btn.setToolTip("打开独立置顶实时双语字幕窗口")
         self.caption_btn.clicked.connect(self.open_floating_caption)
         self.qa_btn = PushButton(FIF.CHAT, "语音问答", self)
+        self.qa_btn.setToolTip("基于转写、知识库与 SQL 进行流式问答")
         self.qa_btn.clicked.connect(self.open_voice_qa)
         self.auto_agent_btn = PushButton(FIF.ROBOT, "自主 Agent", self)
         self.auto_agent_btn.setToolTip("下达自然语言复合指令或一键全链路闭环调度 9 大工具")
         self.auto_agent_btn.clicked.connect(self.open_autonomous_agent)
         self.email_btn = PushButton(FIF.MAIL, "邮件草稿", self)
+        self.email_btn.setToolTip("起草、编辑、导出或通过 SMTP 直接发送跟进邮件")
         self.email_btn.clicked.connect(self.open_email_draft)
         self.gen_minutes_btn = PushButton(FIF.ROBOT, "生成纪要", self)
         self.gen_minutes_btn.clicked.connect(self.run_generate_minutes)
@@ -219,9 +227,44 @@ class WorkbenchInterface(QWidget):
         hdr.addWidget(self.qa_btn)
         hdr.addWidget(self.auto_agent_btn)
         hdr.addWidget(self.email_btn)
-        hdr.addWidget(self.next_btn)
         root.addLayout(hdr)
         root.addWidget(self.meta_label)
+
+        # ---- 5-Step Full-Workflow Guided Stepper Bar (compact labels so zero clipping at 960px+) ----
+        self.flow_bar = QFrame(self)
+        self.flow_bar.setObjectName("FlowStepperCard")
+        flow_lay = QHBoxLayout(self.flow_bar)
+        flow_lay.setContentsMargins(12, 7, 12, 7)
+        flow_lay.setSpacing(6)
+        flow_lay.addWidget(CaptionLabel("流程", self.flow_bar))
+        self.step_transcript_btn = self._make_flow_step("1 转写", "上传录音、开启实时同传或导入文字稿", self.flow_bar)
+        self.step_transcript_btn.clicked.connect(lambda: self.go_to("transcript"))
+        self.step_minutes_btn = self._make_flow_step("2 纪要", "一键生成结构化纪要并校对修订版本", self.flow_bar)
+        self.step_minutes_btn.clicked.connect(lambda: self.go_to("minutes"))
+        self.step_bilingual_btn = self._make_flow_step("3 双语", "一键翻译转写与纪要并校对双语译文", self.flow_bar)
+        self.step_bilingual_btn.clicked.connect(lambda: self.go_to("bilingual"))
+        self.step_actions_btn = self._make_flow_step("4 待办", "核实责任人与截止日期并批量确认待办", self.flow_bar)
+        self.step_actions_btn.clicked.connect(lambda: self.go_to("actions"))
+        self.step_deliver_btn = self._make_flow_step("5 交付", "起草/发送跟进邮件，并将纪要发布归档入知识库", self.flow_bar)
+        self.step_deliver_btn.clicked.connect(self._run_delivery_step)
+
+        for idx, btn in enumerate(
+            (
+                self.step_transcript_btn,
+                self.step_minutes_btn,
+                self.step_bilingual_btn,
+                self.step_actions_btn,
+                self.step_deliver_btn,
+            )
+        ):
+            if idx > 0:
+                arr = QLabel("→", self.flow_bar)
+                arr.setObjectName("FlowStepArrow")
+                flow_lay.addWidget(arr)
+            flow_lay.addWidget(btn)
+        flow_lay.addStretch(1)
+        flow_lay.addWidget(self.next_btn)
+        root.addWidget(self.flow_bar)
 
         # ---- SSE 5-Step Progress Strip (visible during minutes generation) ----
         self.sse_banner = QFrame(self)
@@ -277,27 +320,61 @@ class WorkbenchInterface(QWidget):
         welcome = QFrame(self.body)
         welcome.setObjectName("SectionPanel")
         welcome_lay = QVBoxLayout(welcome)
+        welcome_lay.setContentsMargins(40, 24, 40, 24)
         welcome_lay.setSpacing(14)
         welcome_lay.addStretch()
-        self.welcome_title = SubtitleLabel("先选择一场会议", welcome)
-        self.welcome_note = BodyLabel("从会议大厅打开已有会议，或新建会议，开始录音与记录。", welcome)
+        self.welcome_title = SubtitleLabel("选择或新建一场会议开始全流程", welcome)
+        self.welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.welcome_title.setWordWrap(True)
+        self.welcome_note = BodyLabel(
+            "标准闭环：① 录入或上传录音/文字 → ② 一键生成结构化纪要 → ③ 生成双语对照 → ④ 核对并确认待办 → ⑤ 起草邮件并归档入库。",
+            welcome,
+        )
+        self.welcome_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.welcome_note.setWordWrap(True)
-        welcome_lay.addWidget(self.welcome_title, 0, Qt.AlignmentFlag.AlignCenter)
-        welcome_lay.addWidget(self.welcome_note, 0, Qt.AlignmentFlag.AlignCenter)
+        self.welcome_note.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        welcome_lay.addWidget(self.welcome_title)
+        welcome_lay.addWidget(self.welcome_note)
         self.welcome_buttons = QWidget(welcome)
         buttons = QHBoxLayout(self.welcome_buttons)
-        choose = PrimaryPushButton(FIF.HOME, "去会议大厅", welcome)
+        choose = PrimaryPushButton(FIF.HOME, "去会议中心选会", welcome)
         choose.clicked.connect(self.back_requested.emit)
         create = PushButton(FIF.ADD, "新建会议", welcome)
         create.clicked.connect(self.new_requested.emit)
+        sample_btn = PushButton(FIF.PLAY, "用示例文字体验", welcome)
+        sample_btn.clicked.connect(lambda: self.sample_requested.emit("text"))
+        cfg_btn = PushButton(FIF.SETTING, "调整模型设置", welcome)
+        cfg_btn.clicked.connect(self.open_settings_requested.emit)
         buttons.addWidget(choose)
         buttons.addWidget(create)
+        buttons.addWidget(sample_btn)
+        buttons.addWidget(cfg_btn)
         welcome_lay.addWidget(self.welcome_buttons, 0, Qt.AlignmentFlag.AlignCenter)
+
+        # Quick-resume recent meetings card inside empty Workbench so users don't bounce back to Meetings Center
+        self.recent_card = QFrame(welcome)
+        self.recent_card.setObjectName("AgentTraceBox")
+        self.recent_card.setMaximumWidth(680)
+        rc_lay = QVBoxLayout(self.recent_card)
+        rc_lay.setContentsMargins(16, 12, 16, 12)
+        rc_lay.setSpacing(6)
+        rc_hdr = QHBoxLayout()
+        rc_hdr.addWidget(StrongBodyLabel("最近会议快捷进入", self.recent_card))
+        rc_hdr.addStretch(1)
+        rc_hdr.addWidget(CaptionLabel("点击任意会议直接打开工作台", self.recent_card))
+        rc_lay.addLayout(rc_hdr)
+        self._recent_list_layout = QVBoxLayout()
+        self._recent_list_layout.setSpacing(6)
+        rc_lay.addLayout(self._recent_list_layout)
+        self.recent_card.setVisible(False)
+        welcome_lay.addWidget(self.recent_card, 0, Qt.AlignmentFlag.AlignHCenter)
+
         welcome_lay.addStretch()
         self.body.addWidget(welcome)
         root.addWidget(self.body, 1)
 
         self._set_loaded_state(False)
+        self.refresh_recent_meetings()
 
     @property
     def has_unsaved_or_recording(self) -> bool:
@@ -311,9 +388,42 @@ class WorkbenchInterface(QWidget):
     def _set_loaded_state(self, loaded: bool) -> None:
         self.body.setCurrentIndex(0 if loaded else 1)
         for w in (self.status_combo, self.info_btn, self.caption_btn, self.qa_btn, self.auto_agent_btn,
-                  self.email_btn, self.meta_label, self.tabs, self.ws_status_lbl, self.refresh_btn, self.next_btn):
+                  self.email_btn, self.meta_label, self.flow_bar, self.tabs, self.ws_status_lbl,
+                  self.refresh_btn, self.next_btn):
             w.setVisible(loaded)
         self._update_flow()
+
+    @staticmethod
+    def _make_flow_step(text: str, tooltip: str, parent: QWidget) -> QPushButton:
+        btn = QPushButton(text, parent)
+        btn.setObjectName("FlowStepBtn")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tooltip)
+        btn.setProperty("stepState", "pending")
+        return btn
+
+    @staticmethod
+    def _set_step_state(btn: QPushButton, text: str, state: str) -> None:
+        if btn.text() != text:
+            btn.setText(text)
+        if btn.property("stepState") != state:
+            btn.setProperty("stepState", state)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.update()
+
+    def _run_delivery_step(self) -> None:
+        if not self._meeting or self.busy or self._loading:
+            return
+        menu = RoundMenu(parent=self.step_deliver_btn)
+        act_email = Action(FIF.MAIL, "起草 / 发送跟进邮件", menu)
+        act_email.triggered.connect(lambda: self.open_email_draft(generate=not bool(self._meeting.get("email_drafts"))))
+        menu.addAction(act_email)
+        if self._minutes:
+            act_archive = Action(FIF.LIBRARY, "发布纪要并归档至知识库", menu)
+            act_archive.triggered.connect(self._archive_minutes)
+            menu.addAction(act_archive)
+        menu.exec(self.step_deliver_btn.mapToGlobal(self.step_deliver_btn.rect().bottomLeft()))
 
     def go_to(self, key: str) -> None:
         index = ("transcript", "bilingual", "minutes", "actions").index(key)
@@ -399,9 +509,18 @@ class WorkbenchInterface(QWidget):
         self.min_export_btn.setEnabled(active and bool(self._minutes))
         self.min_mode_seg.setEnabled(bool(self._minutes))
         self.min_note_edit.setEnabled(bool(self._minutes))
-        self.min_version_label.setText(
-            ("未保存" if self._minutes_dirty else f"v{self._minutes.get('current_version')}") if self._minutes else ""
-        )
+        if self._minutes:
+            ver_txt = "未保存" if self._minutes_dirty else f"v{self._minutes.get('current_version')}"
+            ver_tone = "warning" if self._minutes_dirty else "accent"
+            self.min_version_label.setText(ver_txt)
+            if self.min_version_label.property("tagTone") != ver_tone:
+                self.min_version_label.setProperty("tagTone", ver_tone)
+                self.min_version_label.style().unpolish(self.min_version_label)
+                self.min_version_label.style().polish(self.min_version_label)
+            self.min_version_label.setVisible(True)
+        else:
+            self.min_version_label.setText("")
+            self.min_version_label.setVisible(False)
         self.min_status_combo.setEnabled(bool(self._minutes))
         is_minutes = self.bi_stack.currentIndex() == 1
         self.translate_btn.setEnabled(active and bool(self._minutes if is_minutes else count) and not recording)
@@ -441,12 +560,50 @@ class WorkbenchInterface(QWidget):
         else:
             action, label = "generate", "生成纪要"
         self._next_action = action
-        self.translate_btn.setVisible(not (page == 1 and action == "translate"))
+        self.translate_btn.setVisible(True)
         self.next_btn.setText(label)
         self.next_btn.setVisible(bool(action))
         self.next_btn.setEnabled(active and not recording)
         self.email_btn.setVisible(action != "email")
         self.gen_minutes_btn.setVisible(bool(count) and not self._minutes and action != "generate")
+
+        # Sync 5-step workflow stepper pills (compact labels)
+        published = bool(self._minutes and self._minutes.get("status") == "published")
+        self._set_step_state(
+            self.step_transcript_btn,
+            f"✓ 1 转写({count})" if count else "1 转写",
+            "done" if count else "current",
+        )
+        self._set_step_state(
+            self.step_minutes_btn,
+            f"✓ 2 纪要(v{self._minutes.get('current_version')})" if self._minutes else "2 纪要",
+            "done" if self._minutes else ("current" if count else "pending"),
+        )
+        bi_done = bool(count and translated >= count)
+        self._set_step_state(
+            self.step_bilingual_btn,
+            f"✓ 3 双语" if bi_done else (f"3 双语({translated}/{count})" if count else "3 双语"),
+            "done" if bi_done else ("current" if (self._minutes and not bi_done and self._has_translation_model()) else "pending"),
+        )
+        act_done = bool(self._action_items) and pending == 0
+        self._set_step_state(
+            self.step_actions_btn,
+            f"✓ 4 待办({len(self._action_items)})" if act_done else (f"4 待办({pending}待确认)" if pending else "4 待办"),
+            "done" if act_done else ("warn" if pending else ("current" if self._minutes else "pending")),
+        )
+        self._set_step_state(
+            self.step_deliver_btn,
+            "✓ 5 已入库" if published else "5 交付",
+            "done" if published else ("current" if (self._minutes and pending == 0) else "pending"),
+        )
+        for step_btn in (
+            self.step_transcript_btn,
+            self.step_minutes_btn,
+            self.step_bilingual_btn,
+            self.step_actions_btn,
+            self.step_deliver_btn,
+        ):
+            step_btn.setEnabled(active and not recording)
 
     def _has_translation_model(self) -> bool:
         pair = f"{self.bi_src_combo.currentData()}-{self.bi_tgt_combo.currentData()}"
@@ -487,7 +644,41 @@ class WorkbenchInterface(QWidget):
         self.welcome_title.setText(title)
         self.welcome_note.setText(note)
         self.welcome_buttons.hide()
+        self.recent_card.hide()
         self._set_loaded_state(False)
+
+    def refresh_recent_meetings(self) -> None:
+        """Populate the 1-click recent meetings list on the Workbench empty state."""
+        list_fn = getattr(self._client, "list_meetings", None)
+        if self._closing or self._meeting is not None or not callable(list_fn):
+            return
+
+        def _ok(meetings: list[dict[str, Any]]) -> None:
+            if self._closing or self._meeting is not None:
+                return
+            while self._recent_list_layout.count():
+                item = self._recent_list_layout.takeAt(0)
+                if item.widget():
+                    item.widget().deleteLater()
+            top5 = list(meetings or [])[:5]
+            if not top5:
+                self.recent_card.setVisible(False)
+                return
+            for m in top5:
+                mid = int(m["id"])
+                title = str(m.get("title") or f"会议 #{mid}")
+                scene = SCENE_LABELS.get(str(m.get("scene_type") or ""), "")
+                st = MEETING_STATUS_LABELS.get(str(m.get("status") or ""), "")
+                tr_cnt = int(m.get("transcript_count") or 0)
+                has_min = "已有纪要" if m.get("has_minutes") else "待生成纪要"
+                btn = QPushButton(f"#{mid}  {title}    ·    {scene} / {st} · {tr_cnt}句 · {has_min}", self.recent_card)
+                btn.setObjectName("AgentPromptChip")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, x=mid: self.load_meeting(x))
+                self._recent_list_layout.addWidget(btn)
+            self.recent_card.setVisible(self.welcome_buttons.isVisible())
+
+        self._workers.run(self._client.list_meetings, on_ok=_ok)
 
     def _load_error(self, error: Any) -> None:
         self._loading = False
@@ -603,16 +794,22 @@ class WorkbenchInterface(QWidget):
         self.empty_input = QFrame(page)
         self.empty_input.setObjectName("SectionPanel")
         empty = QVBoxLayout(self.empty_input)
-        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty.setContentsMargins(40, 20, 40, 20)
         empty.setSpacing(10)
+        empty.addStretch(1)
         self.empty_title = SubtitleLabel("记录第一句发言", self.empty_input)
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_title.setWordWrap(True)
         self.empty_help = BodyLabel("上传一段会议录音、导入多行文字，或直接在下方输入发言。", self.empty_input)
+        self.empty_help.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_help.setWordWrap(True)
-        empty.addWidget(self.empty_title, 0, Qt.AlignmentFlag.AlignCenter)
-        empty.addWidget(self.empty_help, 0, Qt.AlignmentFlag.AlignCenter)
+        self.empty_help.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        empty.addWidget(self.empty_title)
+        empty.addWidget(self.empty_help)
         self.retry_btn = PushButton(FIF.SYNC, "重新识别当前录音", self.empty_input)
         self.retry_btn.clicked.connect(self._retranscribe_audio)
         empty.addWidget(self.retry_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        empty.addStretch(1)
         lay.addWidget(self.empty_input, 1)
 
         splitter = QSplitter(Qt.Orientation.Horizontal, page)
@@ -827,7 +1024,7 @@ class WorkbenchInterface(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         self.min_tpl_combo = ComboBox(page)
-        self.min_tpl_combo.setFixedWidth(164)
+        self.min_tpl_combo.setMinimumWidth(210)
         self.min_status_combo = ComboBox(page)
         for code, lbl in MINUTES_STATUS_LABELS.items():
             self.min_status_combo.addItem(lbl, userData=code)
@@ -868,10 +1065,18 @@ class WorkbenchInterface(QWidget):
         l_lay.setContentsMargins(0, 0, 0, 0)
         l_lay.setSpacing(8)
 
-        self.min_version_label = StrongBodyLabel(left)
+        self.min_version_label = make_tag("", "accent")
+        self.min_version_label.setVisible(False)
+        self.min_enter_edit_btn = PushButton(FIF.EDIT, "编辑纪要", left)
+        self.min_enter_edit_btn.setFixedHeight(28)
+        self.min_enter_edit_btn.setToolTip("切换到结构化卡片编辑模式修订纪要内容")
+        self.min_enter_edit_btn.clicked.connect(lambda: (self.min_mode_seg.setCurrentItem("cards"), self._switch_minutes_mode(1)))
         min_header = QHBoxLayout()
+        min_header.setContentsMargins(0, 0, 8, 0)
+        min_header.setSpacing(8)
         min_header.addWidget(self.min_mode_seg)
         min_header.addStretch(1)
+        min_header.addWidget(self.min_enter_edit_btn)
         min_header.addWidget(self.min_version_label)
         l_lay.addLayout(min_header)
         self.min_stack = QStackedWidget(left)
@@ -921,16 +1126,19 @@ class WorkbenchInterface(QWidget):
 
         l_lay.addWidget(self.min_stack, 1)
 
-        save_row = QHBoxLayout()
+        self.min_save_bar = QWidget(left)
+        save_row = QHBoxLayout(self.min_save_bar)
+        save_row.setContentsMargins(0, 0, 0, 0)
         save_row.setSpacing(8)
-        self.min_note_edit = LineEdit(left)
+        self.min_note_edit = LineEdit(self.min_save_bar)
         self.min_note_edit.setPlaceholderText("变更说明（选填），例如 补充决议的理由")
         self.min_note_edit.textChanged.connect(self._mark_minutes_dirty)
-        self.min_save_btn = PrimaryPushButton(FIF.SAVE, "保存为新版本", left)
+        self.min_save_btn = PrimaryPushButton(FIF.SAVE, "保存为新版本", self.min_save_bar)
         self.min_save_btn.clicked.connect(self._save_minutes_new_version)
         save_row.addWidget(self.min_note_edit, 1)
         save_row.addWidget(self.min_save_btn)
-        l_lay.addLayout(save_row)
+        self.min_save_bar.setVisible(False)
+        l_lay.addWidget(self.min_save_bar)
 
         # Right: Version History + Diff + Rollback
         right = QFrame(split)
@@ -986,7 +1194,7 @@ class WorkbenchInterface(QWidget):
 
         self.diff_browser = QTextBrowser(right)
         self.diff_browser.setObjectName("MarkdownViewer")
-        self.diff_browser.setHtml("<p style='color:#71717A;'>选择两个历史版本点击“对比”查看逐行差异。</p>")
+        self.diff_browser.setPlainText("选择两个历史版本点击“对比”查看逐行差异。")
         history_layout.addWidget(self.diff_browser, 1)
 
         split.addWidget(left)
@@ -1109,11 +1317,12 @@ class WorkbenchInterface(QWidget):
         self.bi_min_src.clear()
         self.bi_min_tgt.clear()
         self.title_label.setText("会议工作台")
-        self.welcome_title.setText("先选择一场会议")
-        self.welcome_note.setText("从会议大厅打开已有会议，或新建会议，开始录音与记录。")
+        self.welcome_title.setText("选择或新建一场会议开始全流程")
+        self.welcome_note.setText("标准闭环：① 录入或上传录音/文字 → ② 一键生成结构化纪要 → ③ 生成双语对照 → ④ 核对并确认待办 → ⑤ 起草邮件并归档入库。")
         self.welcome_buttons.show()
         self._set_busy()
         self._set_loaded_state(False)
+        self.refresh_recent_meetings()
 
     def load_meeting(self, meeting_id: int, *, discard: bool = False) -> None:
         meeting_id = int(meeting_id)
@@ -1868,7 +2077,13 @@ class WorkbenchInterface(QWidget):
             hint = "请先录入会议内容。"
         elif not is_minutes:
             count = sum(bool(s.get("translated_text")) and not is_reference(s["translated_text"]) for s in self._segments)
-            hint = f"已译 {count} / {len(self._segments)} 句   ·   " + hint
+            if count > 0 and not self._settings.get("has_llm_api_key") and not self._has_translation_model():
+                hint = (
+                    f"已译 {count} / {len(self._segments)} 句   ·   "
+                    "当前未配置外部翻译模型，点击「翻译转写」重译时将仅提供词表参考（建议在「模型与设置」配置 LLM）。"
+                )
+            else:
+                hint = f"已译 {count} / {len(self._segments)} 句   ·   " + hint
         self.translation_hint.setText(hint)
         self.translate_btn.setText("翻译纪要" if is_minutes else "翻译转写")
         self._update_flow()
@@ -2162,6 +2377,7 @@ class WorkbenchInterface(QWidget):
             self._updating_minutes_ui = False
         self._populate_cards()
         self._minutes_dirty = self._cards_dirty = False
+        self._sync_minutes_edit_chrome()
         return rendered_html
 
     def _apply_card_edits(self) -> None:
@@ -2179,6 +2395,11 @@ class WorkbenchInterface(QWidget):
         self._card_baseline = read_cards(md, self._minutes or {})
         self._cards_dirty = False
 
+    def _sync_minutes_edit_chrome(self) -> None:
+        in_edit = self.min_stack.currentIndex() != 0
+        self.min_save_bar.setVisible(in_edit or self._minutes_dirty)
+        self.min_enter_edit_btn.setVisible((not in_edit) and bool(self._minutes))
+
     def _switch_minutes_mode(self, idx: int) -> None:
         if idx != 1:
             self._apply_card_edits()
@@ -2187,10 +2408,12 @@ class WorkbenchInterface(QWidget):
         if idx == 0:
             self.min_preview.setHtml(render_markdown_html(self.min_md_edit.toPlainText()))
         self.min_stack.setCurrentIndex(idx)
+        self._sync_minutes_edit_chrome()
 
     def _mark_minutes_dirty(self) -> None:
         if not self._updating_minutes_ui and self._minutes and not self._minutes_dirty:
             self._minutes_dirty = True
+            self._sync_minutes_edit_chrome()
             self._update_flow()
 
     def _mark_cards_dirty(self) -> None:
@@ -2639,10 +2862,13 @@ class WorkbenchInterface(QWidget):
             return
         if not self._check_edits():
             return
+        mid = self._meeting_id
         dlg = _AutonomousAgentDialog(self._client, self._meeting, parent=self.window())
         dlg.exec()
         if dlg.mutated and self._meeting_id:
             self.load_meeting(self._meeting_id)
+        if getattr(dlg, "open_in_hub", False):
+            self.open_agent_requested.emit(mid)
 
     def open_email_draft(self, _checked=False, *, generate: bool = False) -> None:
         if not self._meeting:

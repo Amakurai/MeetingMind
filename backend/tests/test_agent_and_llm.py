@@ -710,3 +710,96 @@ def test_bilingual_offline_translation_en_to_zh_and_zh_to_en(
     assert "multi-currency reconciliation" in quick.lower()
     assert "intranet deployment" in quick.lower()
 
+
+def test_standalone_conversational_agent_global_and_meeting_modes(
+    seeded_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify POST /api/agent/chat and /chat/stream across global workspace and meeting-bound modes."""
+    from app.services.llm_service import LLMConfig
+
+    monkeypatch.setattr(
+        agent_service,
+        "get_llm_config",
+        lambda _db=None: LLMConfig(api_key="", base_url="", model="deepseek-flash"),
+    )
+    meetings = seeded_client.get("/api/meetings").json()
+    assert len(meetings) >= 1
+    first_id = meetings[0]["id"]
+
+    # 1. Global conversational greeting (does not mutate data)
+    greet = seeded_client.post(
+        "/api/agent/chat",
+        json={"message": "你好，你能做什么？", "meeting_id": None, "history": []},
+    )
+    assert greet.status_code == 200
+    gdata = greet.json()
+    assert gdata["mutated"] is False
+    assert gdata["executed_tools"] == []
+    assert "AI Agent" in gdata["answer"]
+
+    # 2. Global meeting overview + SQL stats
+    list_resp = seeded_client.post(
+        "/api/agent/chat",
+        json={"message": "列出最近的会议清单", "meeting_id": None, "history": []},
+    )
+    assert list_resp.status_code == 200
+    ldata = list_resp.json()
+    assert "list_workspace_meetings" in ldata["executed_tools"]
+    assert ldata["mutated"] is False
+
+    sql_resp = seeded_client.post(
+        "/api/agent/chat",
+        json={"message": "统计所有未确认待办事项数量", "meeting_id": None},
+    )
+    assert sql_resp.status_code == 200
+    sdata = sql_resp.json()
+    assert "meeting_sql_agent" in sdata["executed_tools"]
+    assert sdata["artifacts"].get("sql_result", {}).get("sql", "").upper().startswith("SELECT")
+
+    # 3. Global write request without meeting politely asks to choose a meeting
+    no_mid_resp = seeded_client.post(
+        "/api/agent/chat",
+        json={"message": "帮我起草一封跟进邮件草稿", "meeting_id": None},
+    )
+    assert no_mid_resp.status_code == 200
+    assert no_mid_resp.json()["mutated"] is False
+    assert "目标会议" in no_mid_resp.json()["answer"]
+
+    # 4. Read-only guard blocks write tools when allow_actions=False
+    ro_resp = seeded_client.post(
+        "/api/agent/chat",
+        json={"message": "帮我起草跟进邮件草稿", "meeting_id": first_id, "allow_actions": False},
+    )
+    assert ro_resp.status_code == 200
+    assert ro_resp.json()["mutated"] is False
+    assert "仅咨询分析" in ro_resp.json()["answer"]
+
+    # 5. Meeting-bound task execution over SSE stream with multi-turn history
+    with seeded_client.stream(
+        "POST",
+        "/api/agent/chat/stream",
+        json={
+            "message": "帮我起草一封中文跟进邮件草稿",
+            "meeting_id": first_id,
+            "history": [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好"}],
+            "allow_actions": True,
+        },
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        raw_sse = "".join(stream_resp.iter_text())
+    assert "event: step" in raw_sse
+    assert "event: result" in raw_sse
+    assert "event: done" in raw_sse
+    assert "generate_email_draft" in raw_sse
+
+    # 6. Auto-resolve `#ID` in global mode
+    auto_resp = seeded_client.post(
+        "/api/agent/chat",
+        json={"message": f"帮我给会议 #{first_id} 起草一封跟进邮件草稿", "meeting_id": None},
+    )
+    assert auto_resp.status_code == 200
+    adata = auto_resp.json()
+    assert adata["resolved_meeting_id"] == first_id
+    assert "generate_email_draft" in adata["executed_tools"]
+    assert adata["mutated"] is True
+

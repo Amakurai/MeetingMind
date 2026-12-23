@@ -15,6 +15,8 @@ import {
   Sparkles,
   Languages,
   Volume2,
+  Settings,
+  CheckCircle2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -24,6 +26,7 @@ import type {
   MeetingTemplate,
   Organization,
   Participant,
+  SystemSettings,
 } from '../types';
 import {
   formatDateTime,
@@ -39,6 +42,7 @@ import { useConfirm } from '../components/ConfirmDialog';
 interface MeetingsPageProps {
   onSelectMeeting: (meetingId: number) => void;
   onAutoRunMeeting?: (meetingId: number) => void;
+  onOpenSettings?: () => void;
   onMeetingDeleted?: (meetingId: number) => void;
   createSignal?: number;
 }
@@ -46,6 +50,7 @@ interface MeetingsPageProps {
 export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   onSelectMeeting,
   onAutoRunMeeting,
+  onOpenSettings,
   onMeetingDeleted,
   createSignal = 0,
 }) => {
@@ -59,6 +64,7 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
   const [templates, setTemplates] = useState<MeetingTemplate[]>([]);
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [defaultLangs, setDefaultLangs] = useState({ language: 'zh', target_language: 'en' });
+  const [engineSettings, setEngineSettings] = useState<SystemSettings | null>(null);
 
   const [sceneFilter, setSceneFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -107,6 +113,7 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
       setTemplates(tList);
       setParticipants(pList);
       if (st) {
+        setEngineSettings(st);
         setDefaultLangs({
           language: st.default_language || 'zh',
           target_language: st.default_target_language || 'en',
@@ -374,17 +381,27 @@ export const MeetingsPage: React.FC<MeetingsPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
-            智能会议工作台
+            会议中心
             <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/80 text-[11px] font-medium">
               MeetingMind AI
             </span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            覆盖录音转写、剧场大屏双语同传、混合 RAG 知识增强、结构化纪要 Agent、版本演进与待办闭环确认
+            管理全部会议，点击任意会议进入工作台完成转写、纪要、双语对照、待办确认与邮件交付
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="h-10 px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Settings className="w-3.5 h-3.5 text-slate-500" />
+              模型与设置
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

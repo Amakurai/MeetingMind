@@ -76,6 +76,8 @@ import { Modal } from '../components/Modal';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 import type { WorkbenchTab } from './WorkbenchPage';
+import { SettingsPage } from './SettingsPage';
+import { InsightsPage } from './InsightsPage';
 
 function KeyInput({ label, stored, value, onChange }: {
   label: string;
@@ -375,8 +377,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   };
 
   useEffect(() => {
+    if (module === 'settings' || module === 'agent_runs') return;
     loadAll();
-  }, []);
+  }, [module === 'settings' || module === 'agent_runs']);
 
   const loadAgentRuns = async () => {
     if (typeof api.listAdminAgentRuns !== 'function') return;
@@ -1042,32 +1045,23 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     { id: 'meetings', label: '会议管理', icon: Calendar, count: meetings.length },
     { id: 'minutes', label: '纪要管理', icon: FileText, count: minutesList.length },
     { id: 'action_items', label: '待办事项管理', icon: CheckSquare, count: actionItems.length },
-    { id: 'agent_runs', label: 'Agent 运行审计', icon: Cpu, count: agentRuns.length || undefined },
-    { id: 'settings', label: '系统设置', icon: Sliders },
   ];
 
-  const maxRoomMeetings = Math.max(1, ...(analytics?.room_utilization || []).map((r) => r.meeting_count));
-  const maxOrgActivity = Math.max(
-    1,
-    ...(analytics?.org_activity || []).map((o) => o.meeting_count + o.participant_count)
-  );
-  const totalActionStatus = Math.max(
-    1,
-    (analytics?.action_items_by_status || []).reduce((acc, a) => acc + a.count, 0)
-  );
-  const totalActionPriority = Math.max(
-    1,
-    (analytics?.action_items_by_priority || []).reduce((acc, a) => acc + a.count, 0)
-  );
+  if (module === 'settings') {
+    return <SettingsPage onHealthChanged={onHealthChanged} />;
+  }
+  if (module === 'agent_runs') {
+    return <InsightsPage />;
+  }
 
   return (
     <div className="p-6 max-w-[1440px] w-full mx-auto space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">后台管理与数据洞察中心</h1>
+          <h1 className="text-xl font-bold text-slate-900">后台管理</h1>
           <p className="text-xs text-slate-500 mt-1">
-            全局数据可视化分析、组织/会议室/参会人/纪要/待办治理，以及大模型连通性检测与演示库管理
+            独立后台业务管理模块：统一支持组织管理、会议室管理、参会人管理、会议管理、纪要管理与待办事项管理
           </p>
         </div>
         <button
@@ -1097,174 +1091,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           );
         })}
       </div>
-
-      {/* Data Visualization Analytics Grid (Pure SVG + CSS) */}
-      {analytics && (
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Card 1: Scene Distribution Donut Chart */}
-          <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200/80 p-4 shadow-soft flex flex-col justify-between gap-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                <PieChart className="w-4 h-4 text-indigo-600" />
-                会议场景分布
-              </h2>
-              <span className="text-[11px] font-mono text-slate-400">
-                转写 {analytics.total_transcript_segments} 句 · 音频 {formatSeconds(analytics.total_audio_duration_sec)}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-5 py-1">
-              <div className="relative w-28 h-28 shrink-0">
-                <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
-                  <circle cx="50" cy="50" r="42" fill="none" stroke="#f1f5f9" strokeWidth="13" />
-                  {donutSegments.arcs.map((arc) => (
-                    <circle
-                      key={arc.scene_type}
-                      cx="50"
-                      cy="50"
-                      r="42"
-                      fill="none"
-                      stroke={arc.color}
-                      strokeWidth="13"
-                      strokeDasharray={`${arc.dash} ${arc.gap}`}
-                      strokeDashoffset={arc.offset}
-                    />
-                  ))}
-                </svg>
-                <div className="absolute inset-0 flex flex-col items-center justify-center">
-                  <span className="text-lg font-bold font-mono text-slate-900">{donutSegments.total}</span>
-                  <span className="text-[10px] text-slate-400">场会议</span>
-                </div>
-              </div>
-
-              <div className="flex-1 space-y-2 text-xs">
-                {donutSegments.arcs.map((arc) => (
-                  <div key={arc.scene_type} className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 text-slate-700 truncate">
-                      <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: arc.color }} />
-                      <span className="truncate">{arc.label}</span>
-                    </span>
-                    <span className="font-mono text-slate-600 shrink-0">
-                      {arc.count} <span className="text-slate-400">({arc.pct}%)</span>
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Card 2: Action Items Status & Priority Breakdown */}
-          <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200/80 p-4 shadow-soft space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                <CheckSquare className="w-4 h-4 text-emerald-600" />
-                待办状态与优先级分布
-              </h2>
-              <span className="text-[11px] font-mono text-slate-400">
-                知识 {analytics.knowledge_doc_count} · 术语 {analytics.glossary_count}
-              </span>
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">按流转状态</div>
-              {(analytics.action_items_by_status || []).map((row) => {
-                const pct = Math.round((row.count / totalActionStatus) * 100);
-                const label = ACTION_STATUS_META[row.status]?.label || row.status;
-                return (
-                  <div key={row.status} className="space-y-1 text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-700 font-medium">{label}</span>
-                      <span className="font-mono text-slate-500">{row.count} ({pct}%)</span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${STATUS_BAR[row.status] || 'bg-indigo-500'}`}
-                        style={{ width: `${Math.max(4, pct)}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="pt-1 border-t border-slate-100">
-              <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1.5">按优先级占比</div>
-              <div className="h-2.5 w-full rounded-full overflow-hidden bg-slate-100 flex">
-                {(analytics.action_items_by_priority || []).map((row) => {
-                  const pct = Math.max(4, Math.round((row.count / totalActionPriority) * 100));
-                  return (
-                    <div
-                      key={row.priority}
-                      style={{ width: `${pct}%` }}
-                      title={`${PRIORITY_META[row.priority]?.label || row.priority}: ${row.count}`}
-                      className={`${PRIORITY_BAR[row.priority] || 'bg-indigo-400'} h-full`}
-                    />
-                  );
-                })}
-              </div>
-              <div className="flex flex-wrap gap-2 mt-1.5 text-[10px] text-slate-500">
-                {(analytics.action_items_by_priority || []).map((row) => (
-                  <span key={row.priority} className="inline-flex items-center gap-1 font-mono">
-                    <span className={`w-2 h-2 rounded-full ${PRIORITY_BAR[row.priority] || 'bg-indigo-400'}`} />
-                    {PRIORITY_META[row.priority]?.label || row.priority}:{row.count}
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Card 3: Room Utilization & Organization Activity */}
-          <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200/80 p-4 shadow-soft space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                <Activity className="w-4 h-4 text-violet-600" />
-                会议室使用与组织活跃度排行
-              </h2>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 text-[11px]">
-              <div className="space-y-2">
-                <div className="text-[10px] font-semibold text-slate-400 uppercase">会议室排期频次</div>
-                {(analytics.room_utilization || []).slice(0, 4).map((rm) => {
-                  const pct = Math.round((rm.meeting_count / maxRoomMeetings) * 100);
-                  return (
-                    <div key={rm.room_id} className="space-y-1">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate text-slate-700 font-medium">{rm.room_name}</span>
-                        <span className="font-mono text-indigo-600 shrink-0">{rm.meeting_count}</span>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
-                        <div className="h-full bg-sky-500 rounded-full" style={{ width: `${Math.max(8, pct)}%` }} />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="space-y-2">
-                <div className="text-[10px] font-semibold text-slate-400 uppercase">组织协作活跃度</div>
-                {(analytics.org_activity || []).slice(0, 4).map((org) => {
-                  const score = org.meeting_count + org.participant_count;
-                  const pct = Math.round((score / maxOrgActivity) * 100);
-                  return (
-                    <div key={org.organization_id} className="space-y-1">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate text-slate-700 font-medium">{org.organization_name}</span>
-                        <span className="font-mono text-violet-600 shrink-0">
-                          {org.meeting_count}会/{org.participant_count}人
-                        </span>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
-                        <div className="h-full bg-violet-500 rounded-full" style={{ width: `${Math.max(8, pct)}%` }} />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
 
       {/* Module Container */}
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-soft overflow-hidden">
@@ -1298,9 +1124,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           })}
         </div>
 
-        {/* Sub-toolbar (for non-settings modules) */}
-        {module !== 'settings' && (
-          <div className="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+        {/* Sub-toolbar */}
+        <div className="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1338,36 +1163,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   <option value="reviewed">已审校 (reviewed)</option>
                   <option value="published">已发布 (published)</option>
                 </select>
-              )}
-
-              {module === 'agent_runs' && (
-                <>
-                  <select
-                    value={agentTaskFilter}
-                    onChange={(e) => setAgentTaskFilter(e.target.value)}
-                    className="h-8 px-2.5 rounded-lg border border-slate-200 text-xs bg-slate-50"
-                  >
-                    <option value="all">全部任务类型</option>
-                    <option value="generate_minutes">纪要生成流水线</option>
-                    <option value="autonomous_agent">多工具自主编排 Agent</option>
-                    <option value="stream_voice_qa">流式语音会议问答</option>
-                    <option value="meeting_sql_agent">只读 SQL 数据分析</option>
-                    <option value="translate_and_polish">双语同传与润色</option>
-                    <option value="generate_email_draft">跟进邮件草稿</option>
-                    <option value="organize_transcript">转写口语整理</option>
-                    <option value="correct_terminology">专业术语纠偏</option>
-                    <option value="admin_audit">后台管理操作审计</option>
-                  </select>
-                  <select
-                    value={agentStatusFilter}
-                    onChange={(e) => setAgentStatusFilter(e.target.value)}
-                    className="h-8 px-2.5 rounded-lg border border-slate-200 text-xs bg-slate-50"
-                  >
-                    <option value="all">全部执行状态</option>
-                    <option value="completed">执行完成 (completed)</option>
-                    <option value="blocked">安全拦截 (blocked)</option>
-                  </select>
-                </>
               )}
 
               {module === 'action_items' && (
@@ -1484,23 +1279,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   <Plus className="w-3.5 h-3.5" /> 新建纪要
                 </button>
               )}
-              {module === 'agent_runs' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPromptsModalOpen(true);
-                    void Promise.all([api.listAgentPrompts(), api.listAgentTools()])
-                      .then(([pRes, tRes]) => {
-                        setPromptsData(pRes.prompts || []);
-                        setToolsData(tRes.tools || []);
-                      })
-                      .catch(() => {});
-                  }}
-                  className="h-8 px-3 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-medium inline-flex items-center gap-1"
-                >
-                  <Cpu className="w-3.5 h-3.5" /> 提示词与工具库
-                </button>
-              )}
               {module === 'meetings' && (
                 <button
                   onClick={() => openMeeting()}
@@ -1543,19 +1321,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   </button>
                 </>
               )}
-              {module === 'agent_runs' && (
-                <button
-                  onClick={() => void loadAgentRuns()}
-                  disabled={agentRunsLoading}
-                  className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${agentRunsLoading ? 'animate-spin text-indigo-600' : ''}`} />
-                  刷新审计日志
-                </button>
-              )}
             </div>
           </div>
-        )}
 
         {/* Module Body */}
         {loading ? (
@@ -2435,9 +2202,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         ...settings,
                         asr_mode: 'doubao_asr',
                         asr_base_url: 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash',
-                        asr_model: 'volc.seedasr.auc_turbo',
+                        asr_model: 'volc.seedasr.auc',
                       });
-                      notify('已填入豆包语音 2.0 Flash (volc.seedasr.auc_turbo) 预设，请补充 API Key 后保存', 'info');
+                      notify('已填入豆包语音 2.0 (volc.seedasr.auc) 预设，请补充 API Key 后保存', 'info');
                     }}
                     className="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 text-emerald-700 font-medium text-[11px]"
                   >
@@ -2503,13 +2270,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                               ? 'https://api.openai.com/v1'
                               : settings.asr_base_url,
                           asr_model: mode === original?.asr_mode ? original.asr_model
-                            : mode === 'doubao_asr' ? 'volc.seedasr.auc_turbo'
+                            : mode === 'doubao_asr' ? 'volc.seedasr.auc'
                               : mode === 'faster_whisper' ? '' : 'whisper-1',
                         });
                       }}
                       className="w-full h-9 px-3 rounded-xl border border-slate-200 bg-white"
                     >
-                      <option value="doubao_asr">豆包语音识别 2.0（火山引擎 Seed-ASR 极速版）</option>
+                      <option value="doubao_asr">豆包语音识别 2.0（火山引擎 Seed-ASR）</option>
                       <option value="openai_whisper">云端语音识别（兼容 OpenAI）</option>
                       <option value="local">{settings.has_offline_model ? '内置离线 Whisper' : '本地录音与分段（无识别模型）'}</option>
                       <option value="faster_whisper">自定义本地 Whisper 模型</option>
@@ -2555,7 +2322,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     <input type="text" value={settings.asr_model ?? ''}
                       onChange={(e) => setSettings({ ...settings, asr_model: e.target.value })}
                       placeholder={settings.asr_mode === 'doubao_asr'
-                        ? 'volc.seedasr.auc_turbo（兼容 volc.bigasr.auc_turbo）'
+                        ? 'volc.seedasr.auc（录音文件识别 2.0，兼容 volc.bigasr.auc_turbo）'
                         : settings.asr_mode === 'openai_whisper' ? 'whisper-1' : '留空使用内置模型或本地 tiny 缓存'}
                       className="mt-1 w-full h-9 px-3 rounded-xl border border-slate-200 font-mono" />
                   </label>
@@ -2917,7 +2684,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         )}
 
         {/* Lightweight Pagination Footer (only rendered when total > PAGE_SIZE) */}
-        {module !== 'settings' && activeTotalCount > PAGE_SIZE && (
+        {activeTotalCount > PAGE_SIZE && (
           <div className="px-4 py-3 border-t border-slate-100 bg-slate-50/50 flex items-center justify-between text-xs text-slate-600">
             <span>
               共 <span className="font-mono font-semibold text-slate-800">{activeTotalCount}</span> 条记录 · 第{' '}

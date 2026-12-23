@@ -123,29 +123,43 @@ def test_audio_helper_pcm_wav_and_cli_flags() -> None:
 
 
 def test_main_window_loads_meetings_navigates_and_toggles_theme(qtbot, live_pyqt_server: str) -> None:
-    """Verify MeetingMindMainWindow loads seeded data across all 4 views and toggles Light/Dark theme."""
+    """Verify MeetingMindMainWindow loads seeded data across all 7 views and toggles Light/Dark theme."""
     from qfluentwidgets import isDarkTheme
     from qt_frontend.main_window import MeetingMindMainWindow
 
     win = MeetingMindMainWindow(live_pyqt_server, dark=False, auto_load=True)
     qtbot.addWidget(win)
 
-    # All 4 Fluent sub-interfaces have distinct non-empty objectNames
+    # All 7 Fluent sub-interfaces have distinct non-empty objectNames
     names = {
         win.meetings_view.objectName(),
         win.workbench_view.objectName(),
+        win.agent_view.objectName(),
         win.knowledge_view.objectName(),
+        win.insights_view.objectName(),
         win.admin_view.objectName(),
+        win.settings_view.objectName(),
     }
-    assert len(names) == 4 and all(names)
+    assert len(names) == 7 and all(names)
     # Heavyweight workspaces stay unbuilt until their first navigation.
     assert win.workbench_view.is_built is False
+    assert win.agent_view.is_built is False
     assert win.knowledge_view.is_built is False
+    assert win.insights_view.is_built is False
     assert win.admin_view.is_built is False
+    assert win.settings_view.is_built is False
 
     # Meetings lobby loads seeded rows via QThread
     qtbot.waitUntil(lambda: win.meetings_view.table.rowCount() >= 6, timeout=8000)
     assert int(win.meetings_view.ledger._value_labels["meetings"].text()) >= 6
+    assert not win.meetings_view.sample_menu_btn.isHidden()
+
+    # Navigate to standalone AI Agent Hub and send a live conversational message
+    win.switchTo(win.agent_view)
+    qtbot.waitUntil(lambda: win.agent_view.is_built and win.agent_view.scope_combo.count() >= 7, timeout=8000)
+    win.agent_view.send_message("列出最近的会议清单")
+    qtbot.waitUntil(lambda: not win.agent_view._sending and len(win.agent_view._history) >= 2, timeout=10000)
+    assert "会议" in win.agent_view._history[-1]["content"]
 
     # Navigate to Knowledge Base
     win.switchTo(win.knowledge_view)
@@ -153,11 +167,28 @@ def test_main_window_loads_meetings_navigates_and_toggles_theme(qtbot, live_pyqt
     assert win.knowledge_view.glos_table.rowCount() >= 1
     assert win.knowledge_view.is_built is True
 
-    # Navigate to Admin & Data Insights Center
+    # Navigate to Data Insights & Agent Audit Center
+    win.switchTo(win.insights_view)
+    qtbot.waitUntil(lambda: len(win.insights_view.scene_donut._items) >= 1, timeout=8000)
+    assert len(win.insights_view.action_bars._rows) >= 1
+    assert win.insights_view.is_built is True
+
+    # Navigate to standalone Admin Management Center (Task 5: 6 modules)
     win.switchTo(win.admin_view)
     qtbot.waitUntil(lambda: win.admin_view.org_table.rowCount() >= 1, timeout=8000)
-    assert len(win.admin_view.scene_donut._items) >= 1
-    assert len(win.admin_view.action_bars._rows) >= 1
+    assert win.admin_view.is_built is True
+    for tab_key in ("rooms", "participants", "meetings", "minutes", "actions"):
+        win.admin_view.switch_to_tab(tab_key)
+    assert win.admin_view.room_table.rowCount() >= 1
+    assert win.admin_view.part_table.rowCount() >= 1
+    assert win.admin_view.mtg_table.rowCount() >= 1
+    assert win.admin_view.min_table.rowCount() >= 1
+    assert win.admin_view.act_table.rowCount() >= 1
+
+    # Navigate directly to dedicated Model & System Settings page
+    win.open_ai_settings()
+    qtbot.waitUntil(lambda: win.settings_view.is_built and win.settings_view._loaded_once, timeout=8000)
+    assert win.settings_view.db_info_lbl.text().startswith("应用版本")
 
     # Toggle Light <-> Dark Fluent Theme cleanly
     initial_dark = isDarkTheme()
@@ -316,10 +347,11 @@ def test_voice_qa_sse_and_email_draft_dialogs(qtbot, live_pyqt_server: str) -> N
 
 
 def test_knowledge_rag_search_and_admin_connectivity(qtbot, live_pyqt_server: str) -> None:
-    """Verify KnowledgeInterface Hybrid RAG search UI and AdminInterface connectivity testing."""
+    """Verify KnowledgeInterface Hybrid RAG search UI, Insights definitions dialog, and dedicated SettingsInterface."""
     from qt_frontend.api_client import BackendClient
-    from qt_frontend.views.admin_view import AdminInterface
+    from qt_frontend.views.insights_view import InsightsInterface
     from qt_frontend.views.knowledge_view import KnowledgeInterface
+    from qt_frontend.views.settings_view import SettingsInterface
 
     client = BackendClient(live_pyqt_server)
     try:
@@ -355,15 +387,30 @@ def test_knowledge_rag_search_and_admin_connectivity(qtbot, live_pyqt_server: st
         assert tools[0]["description"] in inspector.viewer.toPlainText()
         inspector.close()
 
-        adm = AdminInterface(client)
-        qtbot.addWidget(adm)
-        adm.refresh_data()
-        qtbot.waitUntil(lambda: adm.org_table.rowCount() >= 1 and bool(adm._health.get("data_dir")), timeout=8000)
-        assert adm._locate_db_path() == Path(adm._health["data_dir"]) / "meetingmind.db"
-        adm._test_conn("llm")
-        qtbot.waitUntil(lambda: "[LLM]" in adm.conn_result_lbl.text(), timeout=8000)
-        adm.shutdown()
-        adm.close()
+        ins = InsightsInterface(client)
+        qtbot.addWidget(ins)
+        ins.refresh_data()
+        qtbot.waitUntil(lambda: len(ins.scene_donut._items) >= 1, timeout=8000)
+        ins.switch_to_tab("runs")
+        qtbot.waitUntil(lambda: ins.run_table.rowCount() >= 1, timeout=8000)
+        ins.shutdown()
+        ins.close()
+
+        cfg = SettingsInterface(client)
+        qtbot.addWidget(cfg)
+        cfg.refresh_data()
+        qtbot.waitUntil(lambda: cfg._loaded_once and bool(cfg._health.get("data_dir")), timeout=8000)
+        assert cfg._locate_db_path() == Path(cfg._health["data_dir"]) / "meetingmind.db"
+        cfg._apply_ai_preset("deepseek_pro")
+        assert cfg.llm_model.text() == "deepseek-v4-pro"
+        cfg._apply_ai_preset("gemini_embedding")
+        assert cfg.emb_model.text() == "gemini-embedding-001"
+        cfg._apply_ai_preset("doubao_asr")
+        assert cfg.asr_model.text() == "volc.seedasr.auc"
+        cfg._test_conn("llm")
+        qtbot.waitUntil(lambda: "[LLM]" in cfg.conn_result_lbl.text(), timeout=8000)
+        cfg.shutdown()
+        cfg.close()
     finally:
         client.close()
 
@@ -494,8 +541,12 @@ def test_demo_minutes_review_and_followup(qtbot, live_pyqt_server: str, monkeypa
         idle()
         mid = wb._meeting_id
         assert mid and len(wb._segments) == 5 and wb._next_action == "generate"
+        assert wb.step_transcript_btn.property("stepState") == "done"
+        assert wb.step_minutes_btn.property("stepState") == "current"
         wb.next_btn.click()
         idle()
+        assert wb.step_minutes_btn.property("stepState") == "done"
+        assert wb.step_actions_btn.property("stepState") == "warn"
         original = wb._minutes
         assert len(json.loads(original["decisions_json"])) == len(json.loads(original["risks_json"])) == 1
         assert original["current_version"] == 1
@@ -611,13 +662,18 @@ def test_module_switch_optimizations_and_lazy_rendering(qtbot, live_pyqt_server:
         _ = win.client.search_knowledge("RAG")
         assert win.client.mutation_seq == seq0
 
-        # Navigate across Knowledge & Admin to populate initial caches
+        # Navigate across Knowledge, Insights, Admin & Settings to populate initial caches
         win.switchTo(win.knowledge_view)
         qtbot.waitUntil(lambda: win.knowledge_view.docs_table.rowCount() >= 1, timeout=8000)
+        win.switchTo(win.insights_view)
+        qtbot.waitUntil(lambda: len(win.insights_view.scene_donut._items) >= 1, timeout=8000)
+        win.insights_view.switch_to_tab("runs")
+        qtbot.waitUntil(lambda: win.insights_view.run_table.rowCount() >= 1, timeout=8000)
+
         win.switchTo(win.admin_view)
         qtbot.waitUntil(lambda: win.admin_view.org_table.rowCount() >= 1, timeout=8000)
 
-        # Hidden admin tabs are lazily deferred until visited
+        # Hidden admin tabs are lazily deferred until visited (6 focused tabs)
         assert 1 in win.admin_view._dirty_tabs
         assert win.admin_view._built_tabs == {0}
         for key, idx, table_attr in (
@@ -626,35 +682,41 @@ def test_module_switch_optimizations_and_lazy_rendering(qtbot, live_pyqt_server:
             ("meetings", 3, "mtg_table"),
             ("minutes", 4, "min_table"),
             ("actions", 5, "act_table"),
-            ("runs", 6, "run_table"),
         ):
             win.admin_view.pivot.setCurrentItem(key)
             win.admin_view.stack.setCurrentIndex(idx)
             assert idx not in win.admin_view._dirty_tabs
             assert idx in win.admin_view._built_tabs
             assert getattr(win.admin_view, table_attr).rowCount() >= 1
-        win.admin_view.pivot.setCurrentItem("settings")
-        win.admin_view.stack.setCurrentIndex(7)
-        assert 7 in win.admin_view._built_tabs
-        assert win.admin_view.db_info_lbl.text().startswith("应用版本")
-        win.admin_view.llm_model.setText("unsaved-local-edit")
-        win.admin_view.stack.setCurrentIndex(0)
-        win.admin_view.stack.setCurrentIndex(7)
-        assert win.admin_view.llm_model.text() == "unsaved-local-edit"
+
+        # Dedicated Settings page loads on demand and preserves unsaved edits when switching away/back
+        win.switchTo(win.settings_view)
+        qtbot.waitUntil(lambda: win.settings_view._loaded_once, timeout=8000)
+        assert win.settings_view.db_info_lbl.text().startswith("应用版本")
+        win.settings_view.llm_model.setText("unsaved-local-edit")
+        win.switchTo(win.admin_view)
+        win.switchTo(win.settings_view)
+        assert win.settings_view.llm_model.text() == "unsaved-local-edit"
 
         # Revisiting views without mutations skips redundant refresh_data calls
-        calls = {"meetings": 0, "knowledge": 0, "admin": 0}
+        calls = {"meetings": 0, "knowledge": 0, "insights": 0, "admin": 0, "settings": 0}
         orig_m = win.meetings_view.refresh_data
         orig_k = win.knowledge_view.refresh_data
+        orig_i = win.insights_view.refresh_data
         orig_a = win.admin_view.refresh_data
+        orig_s = win.settings_view.refresh_data
         win.meetings_view.refresh_data = lambda: (calls.__setitem__("meetings", calls["meetings"] + 1), orig_m())[1]  # type: ignore[method-assign]
         win.knowledge_view.refresh_data = lambda: (calls.__setitem__("knowledge", calls["knowledge"] + 1), orig_k())[1]  # type: ignore[method-assign]
+        win.insights_view.refresh_data = lambda: (calls.__setitem__("insights", calls["insights"] + 1), orig_i())[1]  # type: ignore[method-assign]
         win.admin_view.refresh_data = lambda: (calls.__setitem__("admin", calls["admin"] + 1), orig_a())[1]  # type: ignore[method-assign]
+        win.settings_view.refresh_data = lambda: (calls.__setitem__("settings", calls["settings"] + 1), orig_s())[1]  # type: ignore[method-assign]
 
         win.switchTo(win.meetings_view)
         win.switchTo(win.knowledge_view)
+        win.switchTo(win.insights_view)
         win.switchTo(win.admin_view)
-        assert calls == {"meetings": 0, "knowledge": 0, "admin": 0}
+        win.switchTo(win.settings_view)
+        assert calls == {"meetings": 0, "knowledge": 0, "insights": 0, "admin": 0, "settings": 0}
 
         # Mutating via win.client bumps mutation_seq and invalidates cached views on switch
         created = win.client.create_meeting({"title": "模块切换缓存失效测试会议", "language": "zh", "target_language": "en"})
@@ -671,7 +733,7 @@ def test_module_switch_optimizations_and_lazy_rendering(qtbot, live_pyqt_server:
         )
         win.switchTo(win.admin_view)
         qtbot.waitUntil(lambda: calls["admin"] == 1, timeout=4000)
-        qtbot.waitUntil(lambda: not win.admin_view._dirty_tabs or 6 not in win.admin_view._dirty_tabs, timeout=8000)
+        qtbot.waitUntil(lambda: not win.admin_view._dirty_tabs or 5 not in win.admin_view._dirty_tabs, timeout=8000)
         win.client.delete_meeting(int(created["id"]))
         assert win.client.mutation_seq == seq0 + 2
 

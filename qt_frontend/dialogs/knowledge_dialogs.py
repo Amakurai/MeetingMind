@@ -317,9 +317,103 @@ class _GlossarySuggestDialog(MessageBoxBase):
         super().closeEvent(event)
 
 
+class _KnowledgeChunksDialog(MessageBoxBase):
+    """Inspect RAG chunk breakdown & embedding vectorization coverage for a KnowledgeDocument."""
+
+    def __init__(
+        self,
+        client: BackendClient,
+        doc: dict[str, Any],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._client = client
+        self._doc = doc
+        self._workers = WorkerPool()
+
+        self.viewLayout.addWidget(
+            SubtitleLabel(f"文档切片与向量化预览 — {doc.get('title', '')}", self)
+        )
+        self.meta_lbl = CaptionLabel("正在加载文档分片与向量状态…", self)
+        self.meta_lbl.setWordWrap(True)
+        self.viewLayout.addWidget(self.meta_lbl)
+
+        self.table = TableWidget(self)
+        self.table.setColumnCount(4)
+        self.table.setHorizontalHeaderLabels(["分片", "字数", "向量维度", "切片内容预览"])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setWordWrap(True)
+        self.table.setMinimumHeight(200)
+        self.table.setMaximumHeight(420)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 62)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(1, 88)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(2, 96)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.viewLayout.addWidget(self.table)
+
+        self.yesButton.setText("关闭")
+        self.yesButton.setFixedWidth(120)
+        self.cancelButton.setVisible(False)
+        self.buttonLayout.insertStretch(0, 1)
+        self.widget.setMinimumWidth(720)
+        apply_dialog_qss(self.widget)
+        self._load_chunks()
+
+    def _load_chunks(self) -> None:
+        doc_id = int(self._doc["id"])
+
+        def _ok(res: dict[str, Any]) -> None:
+            chunks = res.get("chunks") or []
+            total = int(res.get("total_chunks") or len(chunks))
+            vec_cnt = int(res.get("vectorized_chunks") or 0)
+            provider = str(res.get("embedding_provider") or "local")
+            model = str(res.get("embedding_model") or "BM25+TF-IDF")
+            self.meta_lbl.setText(
+                f"共切分为 {total} 个片段 · 已持久化向量 {vec_cnt}/{total} · "
+                f"当前向量引擎：{provider} ({model})"
+                + (f" · 原始附件：{res.get('source_filename')}" if res.get("has_attachment") else "")
+            )
+            with freeze_table(self.table):
+                self.table.setRowCount(0)
+                self.table.setRowCount(len(chunks))
+                for idx, ch in enumerate(chunks):
+                    txt = str(ch.get("text") or "").strip()
+                    self.table.setItem(idx, 0, QTableWidgetItem(f"#{int(ch.get('index', idx)) + 1}"))
+                    self.table.setItem(idx, 1, QTableWidgetItem(f"{int(ch.get('length') or len(txt))} 字"))
+                    dim = int(ch.get("embedding_dim") or 0)
+                    vec_lbl = f"{dim} 维" if ch.get("has_embedding") and dim > 0 else "稀疏索引"
+                    self.table.setItem(idx, 2, QTableWidgetItem(vec_lbl))
+                    clean_txt = "\n".join(
+                        line.lstrip("#").strip() if line.lstrip().startswith("#") else line
+                        for line in txt.splitlines()
+                    ).strip()
+                    preview = QTableWidgetItem(clean_txt[:320] + ("…" if len(clean_txt) > 320 else ""))
+                    preview.setToolTip(txt)
+                    self.table.setItem(idx, 3, preview)
+                    self.table.setRowHeight(idx, max(54, min(124, 28 + (len(clean_txt[:320]) // 36) * 18)))
+
+        self._workers.run(
+            self._client.get_knowledge_doc_chunks,
+            doc_id,
+            on_ok=_ok,
+            on_err=lambda e: self.meta_lbl.setText(f"加载切片失败：{format_error(e)}"),
+        )
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._workers.wait_all(800)
+        super().closeEvent(event)
+
+
 
 # Public class aliases.
 DocEditDialog = _DocEditDialog
 GlossaryEditDialog = _GlossaryEditDialog
 TemplateEditDialog = _TemplateEditDialog
 GlossarySuggestDialog = _GlossarySuggestDialog
+KnowledgeChunksDialog = _KnowledgeChunksDialog

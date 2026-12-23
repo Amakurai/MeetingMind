@@ -296,7 +296,7 @@ it('切标签、命令面板打开当前会议和跨会议跳转均可取消放�
   expect(screen.getByDisplayValue('人工修改')).toBeTruthy();
   await chooseMeeting(2);
   click('放弃并离开');
-  await screen.findByTitle(/当前会议.*会议 2/);
+  await screen.findByTitle(/会议工作台.*会议 2/);
   expect(wouldWarn()).toBe(false);
   click('纪要编辑与版本');
   click('Markdown 编辑');
@@ -313,11 +313,11 @@ it('音频处理期间阻止离开、切标签及切会议，完成后恢复导�
   fireEvent.click(screen.getByTitle('返回会议列表'));
   await chooseMeeting(2);
   expect(api.getMeeting).toHaveBeenCalledTimes(1);
-  expect(screen.getByTitle(/当前会议.*会议 1/)).toBeTruthy();
+  expect(screen.getByTitle(/会议工作台.*会议 1/)).toBeTruthy();
   click('处理完成');
   expect(wouldWarn()).toBe(false);
   await chooseMeeting(2);
-  await screen.findByTitle(/当前会议.*会议 2/);
+  await screen.findByTitle(/会议工作台.*会议 2/);
 });
 
 it('全流程运行时新开始的录音不会被自动跳转打断', async () => {
@@ -345,13 +345,13 @@ it('切换会议会清空旧标题，迟到的刷新与全流程结果不能切�
   click('刷新详情');
   click(/一键运行全流程/);
   await chooseMeeting(2);
-  await screen.findByTitle(/当前会议.*工作台视图/);
+  await screen.findByTitle(/会议工作台.*当前会议 5 步闭环/);
   await act(async () => second.resolve(meeting(2)));
   await act(async () => {
     detail.resolve(meeting(1));
     generation.resolve({ minutes: minutes(1, '旧结果', 3) });
   });
-  expect(screen.getByTitle(/当前会议.*会议 2/)).toBeTruthy();
+  expect(screen.getByTitle(/会议工作台.*会议 2/)).toBeTruthy();
   expect(screen.getByText('开始录音')).toBeTruthy();
   expect(screen.queryByText(/全流程纪要 Agent 完成/)).toBeNull();
 });
@@ -371,7 +371,7 @@ it('语音问答连接失败后可以重试，切换会议会中止旧流并清�
   change(input, '继续问');
   click('提问');
   await chooseMeeting(2);
-  await screen.findByTitle(/当前会议.*会议 2/);
+  await screen.findByTitle(/会议工作台.*会议 2/);
   expect(stream.mock.calls[1][3]?.aborted).toBe(true);
   expect(screen.queryByPlaceholderText(/提问会议结论/)).toBeNull();
   click('流式语音问答');

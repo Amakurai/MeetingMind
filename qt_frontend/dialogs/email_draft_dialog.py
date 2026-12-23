@@ -129,6 +129,7 @@ class EmailDraftDialog(QDialog):
         sw_row.addWidget(CaptionLabel("历史草稿：", self))
         self.draft_combo = ComboBox(self)
         self.draft_combo.setMinimumWidth(260)
+        self.draft_combo.setPlaceholderText("暂无历史草稿，点击上方「生成邮件草稿」创建")
         self.draft_combo.currentIndexChanged.connect(self._on_draft_selected)
         self.delete_btn = PushButton(FIF.DELETE, "删除草稿", self)
         self.delete_btn.clicked.connect(self._delete_current_draft)
@@ -143,6 +144,7 @@ class EmailDraftDialog(QDialog):
         self.recipients_edit.setPlaceholderText("多个收件人邮箱以英文逗号分隔")
         self.subject_edit = LineEdit(self)
         self.subject_edit.setPlaceholderText("邮件主题")
+        self.subject_edit.textChanged.connect(self._sync_buttons)
         form.addRow("收件人", self.recipients_edit)
         form.addRow("邮件主题", self.subject_edit)
         root.addLayout(form)
@@ -160,6 +162,7 @@ class EmailDraftDialog(QDialog):
         self.body_stack = QStackedWidget(self)
         self.body_edit = PlainTextEdit(self)
         self.body_edit.setPlaceholderText("点击上方“生成邮件草稿”或直接撰写会后跟进邮件正文…")
+        self.body_edit.textChanged.connect(self._sync_buttons)
         self.body_preview = QTextBrowser(self)
         self.body_preview.setObjectName("MarkdownViewer")
         self.body_stack.addWidget(self.body_edit)
@@ -376,15 +379,18 @@ class EmailDraftDialog(QDialog):
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
-        has = (
-            self._current_draft_id is not None
-            and not self._generating
-            and not self._transition_in_progress
+        locked = self._generating or self._transition_in_progress
+        has = self._current_draft_id is not None and not locked
+        has_content = (
+            bool(self.subject_edit.text().strip() or self.body_edit.toPlainText().strip())
+            and not locked
         )
         self.save_btn.setEnabled(has)
         self.smtp_btn.setEnabled(has)
         self.eml_btn.setEnabled(has)
         self.delete_btn.setEnabled(has)
+        self.copy_btn.setEnabled(has_content)
+        self.mailto_btn.setEnabled(has_content)
 
     def _generate_draft(self) -> None:
         if self._generating or self._transition_in_progress:

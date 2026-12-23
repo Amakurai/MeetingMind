@@ -928,22 +928,26 @@ def test_doubao_seedasr_v2_default_and_fallback(
     from app.services import asr_service
     from app.services.agent.tool_registry import test_llm_connection
 
-    assert asr_service.DOUBAO_DEFAULT_RESOURCE == "volc.seedasr.auc_turbo"
+    assert asr_service.DOUBAO_DEFAULT_RESOURCE == "volc.seedasr.auc"
 
     audio = tmp_path / "seedasr2.wav"
     audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
 
     seen_calls: list[dict[str, Any]] = []
+    granted_resources = {"volc.bigasr.auc_turbo"}
 
     def _fake_post(self, url, headers=None, json=None, **kwargs):
         seen_calls.append({"url": str(url), "headers": dict(headers or {}), "json": dict(json or {})})
         res_id = (headers or {}).get("X-Api-Resource-Id")
         req = httpx.Request("POST", str(url))
-        if res_id == "volc.seedasr.auc_turbo":
+        if res_id not in granted_resources:
             return httpx.Response(
-                200,
+                403,
                 request=req,
-                headers={"X-Api-Status-Code": "45000030", "X-Api-Message": "requested resource not granted"},
+                headers={
+                    "X-Api-Status-Code": "45000030",
+                    "X-Api-Message": f"[resource_id={res_id}] requested resource not granted",
+                },
                 json={"message": "requested resource not granted"},
             )
         return httpx.Response(
@@ -960,11 +964,12 @@ def test_doubao_seedasr_v2_default_and_fallback(
         )
 
     monkeypatch.setattr(httpx.Client, "post", _fake_post)
+    # Case 1: Default volc.seedasr.auc falls back to volc.bigasr.auc_turbo for flash-only accounts
     res = asr_service.recognize(audio, "audio/wav", "zh", 3.0, {"asr_mode": "doubao_asr", "asr_api_key": "volc-k"})
     assert res.status == "transcribed"
     assert res.segments[0]["text"] == "豆包语音2.0测试成功"
     assert len(seen_calls) == 2
-    assert seen_calls[0]["headers"]["X-Api-Resource-Id"] == "volc.seedasr.auc_turbo"
+    assert seen_calls[0]["headers"]["X-Api-Resource-Id"] == "volc.seedasr.auc"
     assert seen_calls[0]["json"]["request"]["model_version"] == "400"
     assert seen_calls[1]["headers"]["X-Api-Resource-Id"] == "volc.bigasr.auc_turbo"
 
@@ -974,11 +979,64 @@ def test_doubao_seedasr_v2_default_and_fallback(
         target="asr",
         asr_mode="doubao_asr",
         asr_api_key="volc-k",
-        asr_model="volc.seedasr.auc_turbo",
+        asr_model="volc.seedasr.auc",
     )
     assert probe["ok"] is True
     assert probe["model"] == "volc.bigasr.auc_turbo"
     assert len(seen_calls) == 2
+
+    # Case 2: Legacy saved volc.seedasr.auc_turbo falls back cleanly to volc.seedasr.auc (录音文件识别 2.0)
+    granted_resources.clear()
+    granted_resources.add("volc.seedasr.auc")
+    seen_calls.clear()
+    res2 = asr_service.recognize(
+        audio,
+        "audio/wav",
+        "zh",
+        3.0,
+        {"asr_mode": "doubao_asr", "asr_api_key": "volc-k", "asr_model": "volc.seedasr.auc_turbo"},
+    )
+    assert res2.status == "transcribed"
+    assert [c["headers"]["X-Api-Resource-Id"] for c in seen_calls] == ["volc.seedasr.auc_turbo", "volc.seedasr.auc"]
+
+    seen_calls.clear()
+    probe2 = test_llm_connection(
+        db_session,
+        target="asr",
+        asr_mode="doubao_asr",
+        asr_api_key="volc-k",
+        asr_model="volc.seedasr.auc_turbo",
+    )
+    assert probe2["ok"] is True
+    assert probe2["model"] == "volc.seedasr.auc"
+    assert "volc.seedasr.auc" in probe2["message"]
+
+    # Case 3: When no resource is granted, preserve primary resource & status code 45000030 instead of misreporting last fallback
+    granted_resources.clear()
+    seen_calls.clear()
+    res3 = asr_service.recognize(
+        audio,
+        "audio/wav",
+        "zh",
+        3.0,
+        {"asr_mode": "doubao_asr", "asr_api_key": "volc-k", "asr_model": "volc.seedasr.auc"},
+    )
+    assert res3.status == "unavailable"
+    assert "45000030" in res3.detail
+    assert "volc.seedasr.auc" in res3.detail
+
+    seen_calls.clear()
+    probe3 = test_llm_connection(
+        db_session,
+        target="asr",
+        asr_mode="doubao_asr",
+        asr_api_key="volc-k",
+        asr_model="volc.seedasr.auc",
+    )
+    assert probe3["ok"] is False
+    assert probe3["model"] == "volc.seedasr.auc"
+    assert "45000030" in probe3["message"]
+    assert "volc.seedasr.auc" in probe3["message"]
 
 
 def test_pyqt_modal_dialog_preserves_titlebar_fits_compact_window_and_drags(qtbot) -> None:
@@ -1071,22 +1129,140 @@ def test_pyqt_modal_dialog_preserves_titlebar_fits_compact_window_and_drags(qtbo
     )
     assert win.pos() == win_pos_before + QPoint(40, 25)
 
-    # Verify latest DeepSeek V4.1 & Doubao 2.0 presets in PyQt6 AdminInterface
-    adm = AdminInterface(_StubClient())  # type: ignore[arg-type]
-    qtbot.addWidget(adm)
-    adm._apply_ai_preset("deepseek")
-    assert adm.llm_url.text() == "https://api.deepseek.com/v1"
-    assert adm.llm_model.text() == "deepseek-flash"
-    adm._apply_ai_preset("deepseek_pro")
-    assert adm.llm_model.text() == "deepseek-v4-pro"
-    adm._apply_ai_preset("doubao_asr")
-    assert adm.asr_mode.currentData() == "doubao_asr"
-    assert adm.asr_model.text() == "volc.seedasr.auc_turbo"
+    # Verify latest DeepSeek V4.1 & Doubao 2.0 presets in dedicated PyQt6 SettingsInterface
+    from qt_frontend.views.settings_view import SettingsInterface
 
-    adm.shutdown()
-    adm.close()
+    stg = SettingsInterface(_StubClient())  # type: ignore[arg-type]
+    qtbot.addWidget(stg)
+    stg._apply_ai_preset("deepseek")
+    assert stg.llm_url.text() == "https://api.deepseek.com/v1"
+    assert stg.llm_model.text() == "deepseek-flash"
+    stg._apply_ai_preset("deepseek_pro")
+    assert stg.llm_model.text() == "deepseek-v4-pro"
+    stg._apply_ai_preset("doubao_asr")
+    assert stg.asr_mode.currentData() == "doubao_asr"
+    assert stg.asr_model.text() == "volc.seedasr.auc"
+
+    stg.shutdown()
+    stg.close()
     dlg.close()
     win.close()
+
+
+def test_pyqt_workbench_welcome_and_empty_labels_never_clip(qtbot) -> None:
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from PyQt6.QtWidgets import QApplication
+    from qt_frontend.api_client import BackendClient
+    from qt_frontend.theme import apply_surface_qss, init_fluent_theme
+    from qt_frontend.views.workbench_view import WorkbenchInterface
+
+    init_fluent_theme(False)
+    wb = WorkbenchInterface(BackendClient("http://127.0.0.1:18080"))
+    apply_surface_qss(wb)
+    qtbot.addWidget(wb)
+
+    for width in (1100, 420):
+        wb.resize(width, 640)
+        wb.show()
+        QApplication.processEvents()
+        note = wb.welcome_note
+        assert note.width() > 280
+        assert note.height() >= note.heightForWidth(note.width())
+
+        wb._start_waiting("无法打开会议", "后端连接失败：请确认本地服务端口可用，或在系统设置中重新保存配置后再试。")
+        QApplication.processEvents()
+        assert note.height() >= note.heightForWidth(note.width())
+
+        wb.reset_to_empty()
+        wb._set_loaded_state(True)
+        QApplication.processEvents()
+        help_lbl = wb.empty_help
+        assert help_lbl.width() > 280
+        assert help_lbl.height() >= help_lbl.heightForWidth(help_lbl.width())
+        wb._set_loaded_state(False)
+
+    wb.close()
+
+
+def test_pyqt_nested_freeze_table_never_freezes_workbench_tables(qtbot) -> None:
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from PyQt6.QtWidgets import QApplication
+    from qt_frontend.api_client import BackendClient
+    from qt_frontend.theme import apply_surface_qss, init_fluent_theme
+    from qt_frontend.ui_utils import freeze_table
+    from qt_frontend.views.workbench_view import WorkbenchInterface
+
+    init_fluent_theme(False)
+    wb = WorkbenchInterface(BackendClient("http://127.0.0.1:18080"))
+    apply_surface_qss(wb)
+    qtbot.addWidget(wb)
+    wb.resize(1100, 720)
+    wb.show()
+
+    meeting = {
+        "id": 99,
+        "title": "嵌套 freeze_table 渲染测试",
+        "scene_type": "meeting",
+        "language": "zh",
+        "target_language": "en",
+        "status": "in_progress",
+        "audio_file_path": "",
+        "audio_duration_sec": 12.0,
+        "transcripts": [
+            {"id": i, "seq_no": i, "start_time": float(i - 1) * 3, "end_time": float(i) * 3,
+             "speaker_name": "说话人 1", "text": f"第 {i} 句测试", "source": "asr"}
+            for i in range(1, 4)
+        ],
+        "action_items": [
+            {"id": 10, "title": "提交测试报告", "owner_name": "张经理", "priority": "high", "status": "pending_confirm"}
+        ],
+        "minutes": None,
+        "agent_runs": [],
+    }
+    wb._settings = {"has_llm_api_key": True}
+    wb._meeting_id = 99
+    wb._meeting = meeting
+    wb._segments = list(meeting["transcripts"])
+    wb._action_items = list(meeting["action_items"])
+    wb._versions = [{"id": 1, "version_number": 1, "status": "draft", "change_note": "初稿", "created_at": "2026-12-23T10:00:00"}]
+
+    try:
+        with freeze_table(wb):
+            wb._defer_flow = True
+            try:
+                wb._render_meeting_header(meeting)
+                wb._render_bilingual(drafts={}, minutes_html=None)
+                wb._render_transcripts()
+                wb._render_versions()
+                wb._render_action_items()
+            finally:
+                wb._defer_flow = False
+            wb._set_loaded_state(True)
+        QApplication.processEvents()
+        wb._fit_tables()
+        QApplication.processEvents()
+
+        assert wb.updatesEnabled() is True
+        for tbl in (wb.tr_table, wb.bi_table, wb.ver_table, wb.act_table):
+            assert tbl.updatesEnabled() is True
+
+        wb.go_to("bilingual")
+        QApplication.processEvents()
+        assert wb.translate_btn.isVisible() is True
+        assert wb.bi_table.rowCount() == 3
+    finally:
+        wb.shutdown()
+        wb.close()
 
 
 

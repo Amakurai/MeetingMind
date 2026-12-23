@@ -71,6 +71,7 @@ interface WorkbenchPageProps {
   onBack: () => void;
   onMeetingLoaded?: (meeting: Meeting) => void;
   onUnsavedMinutesChange?: (dirty: boolean) => void;
+  onOpenAgent?: (meetingId: number) => void;
 }
 
 const PIPELINE_STEPS = [
@@ -95,6 +96,7 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   onBack,
   onMeetingLoaded,
   onUnsavedMinutesChange,
+  onOpenAgent,
 }) => {
   const { notify } = useToast();
   const confirm = useConfirm();
@@ -709,31 +711,36 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
   const tabs: {
     id: WorkbenchTab;
     label: string;
+    stepNum: number;
     icon: React.FC<{ className?: string }>;
     badge?: string | number;
   }[] = [
-    { id: 'transcript', label: '转写与实时输入', icon: Mic, badge: segments.length },
-    {
-      id: 'bilingual',
-      label: '双语翻译与同传',
-      icon: Languages,
-      badge: segments.filter((s) => s.translated_text).length || undefined,
-    },
+    { id: 'transcript', label: '转写与实时输入', stepNum: 1, icon: Mic, badge: segments.length },
     {
       id: 'minutes',
       label: '纪要编辑与版本',
+      stepNum: 2,
       icon: FileText,
       badge: minutes ? `v${minutes.current_version}` : undefined,
     },
     {
       id: 'versions',
       label: '历史版本',
+      stepNum: 2,
       icon: History,
       badge: versions.length > 0 ? versions.length : undefined,
     },
     {
+      id: 'bilingual',
+      label: '双语翻译与同传',
+      stepNum: 3,
+      icon: Languages,
+      badge: segments.filter((s) => s.translated_text).length || undefined,
+    },
+    {
       id: 'actions',
       label: '待办确认',
+      stepNum: 4,
       icon: CheckSquare,
       badge: pendingActions > 0 ? `${pendingActions}待确认` : actionItems.length,
     },
@@ -801,18 +808,8 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
             </div>
           </div>
 
-          {/* Primary Actions */}
+          {/* Primary Pipeline vs Auxiliary AI Tools */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={openEditMetaModal}
-              className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
-              title="编辑会议元信息与管理参会人员"
-            >
-              <Settings2 className="w-3.5 h-3.5 text-slate-500" />
-              会议信息与参会人
-            </button>
-
             <button
               onClick={() => void handleRunFullAgent()}
               disabled={minutesWriteBlocked}
@@ -826,39 +823,53 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
               一键运行全流程纪要 Agent
             </button>
 
-            <button
-              onClick={() => setLiveCaptionOpen(true)}
-              className="h-9 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-sm transition-colors"
-            >
-              <Maximize2 className="w-3.5 h-3.5 text-indigo-300" />
-              同传大屏
-            </button>
+            <span className="hidden sm:inline-block w-px h-5 bg-slate-200 mx-0.5" aria-hidden="true" />
 
-            <button
-              onClick={() => setEmailModalOpen(true)}
-              className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
-            >
-              <Mail className="w-3.5 h-3.5 text-slate-500" />
-              邮件草稿
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                onClick={() => setLiveCaptionOpen(true)}
+                className="h-9 px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-sm transition-colors"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-indigo-300" />
+                同传大屏
+              </button>
 
-            <button
-              onClick={() => setAutoAgentOpen(true)}
-              disabled={minutesWriteBlocked}
-              className="h-9 px-3 rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
-              title="下达自然语言复合指令，自主编排 9 个会议工具"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              自主调度 Agent
-            </button>
+              <button
+                onClick={() => setQaDrawerOpen(true)}
+                className="h-9 px-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+              >
+                <MessageSquareText className="w-3.5 h-3.5" />
+                流式语音问答
+              </button>
 
-            <button
-              onClick={() => setQaDrawerOpen(true)}
-              className="h-9 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
-            >
-              <MessageSquareText className="w-3.5 h-3.5" />
-              流式语音问答
-            </button>
+              <button
+                onClick={() => setAutoAgentOpen(true)}
+                disabled={minutesWriteBlocked}
+                className="h-9 px-2.5 rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                title="下达自然语言复合指令，自主编排 9 个会议工具"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                自主调度 Agent
+              </button>
+
+              <button
+                onClick={() => setEmailModalOpen(true)}
+                className="h-9 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Mail className="w-3.5 h-3.5 text-slate-500" />
+                邮件草稿
+              </button>
+
+              <button
+                type="button"
+                onClick={openEditMetaModal}
+                className="h-9 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+                title="编辑会议元信息与管理参会人员"
+              >
+                <Settings2 className="w-3.5 h-3.5 text-slate-500" />
+                会议信息与参会人
+              </button>
+            </div>
           </div>
         </div>
 
@@ -973,6 +984,20 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
                 }`}
               >
                 4. 待办 ({pendingActions > 0 ? `${pendingActions}待确认` : actionItems.length})
+              </button>
+              <span className="text-slate-300">→</span>
+              <button
+                type="button"
+                onClick={() => setEmailModalOpen(true)}
+                className={`px-2 py-0.5 rounded-full border transition-colors ${
+                  minutes?.status === 'published'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : minutes
+                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                      : 'bg-white text-slate-500 border-slate-200'
+                }`}
+              >
+                5. 交付归档 ({minutes?.status === 'published' ? '已入库' : '邮件/归档'})
               </button>
             </div>
 
@@ -1217,6 +1242,20 @@ const MeetingWorkbench: React.FC<WorkbenchPageProps> = ({
               className="w-full p-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 text-xs"
             />
             <div className="flex justify-end">
+              {onOpenAgent && (
+                <button
+                  type="button"
+                  disabled={autoAgentRunning}
+                  onClick={() => {
+                    setAutoAgentOpen(false);
+                    onOpenAgent(meeting.id);
+                  }}
+                  className="h-9 px-3 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <MessageSquareText className="w-3.5 h-3.5" />
+                  在独立 AI Agent 中继续对话
+                </button>
+              )}
               <button
                 type="button"
                 disabled={autoAgentRunning || !autoAgentPrompt.trim()}

@@ -1,6 +1,7 @@
 import type {
   ActionItem,
   AdminAnalytics,
+  AgentChatResponse,
   AgentRunLog,
   AudioSnippetResult,
   AudioUploadResult,
@@ -1010,6 +1011,106 @@ export const api = {
     return request(`/agent/meetings/${meetingId}/autonomous-run`, {
       method: 'POST',
       body: JSON.stringify({ instruction, max_steps: maxSteps }),
+    });
+  },
+
+  async chatWithAgent(
+    payload: {
+      message: string;
+      meeting_id?: number | null;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      max_steps?: number;
+      allow_actions?: boolean;
+    },
+    onProgress?: (stepIndex: number, trace: ToolTrace) => void,
+    signal?: AbortSignal
+  ): Promise<AgentChatResponse> {
+    const body = {
+      message: payload.message,
+      meeting_id: payload.meeting_id ?? null,
+      history: (payload.history || []).slice(-10),
+      max_steps: payload.max_steps ?? 6,
+      allow_actions: payload.allow_actions ?? true,
+    };
+
+    if (onProgress) {
+      const res = await fetch(`${API_BASE}/agent/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify(body),
+        signal,
+      });
+      if (!res.ok) {
+        let msg = `AI Agent 请求失败 (${res.status})`;
+        try {
+          const errData = await res.json();
+          if (typeof errData?.detail === 'string') msg = errData.detail;
+        } catch {
+          // ignore
+        }
+        throw new ApiError(res.status, msg);
+      }
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        return (await res.json()) as AgentChatResponse;
+      }
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('当前浏览器不支持 SSE 流读取');
+      }
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let finalResult: AgentChatResponse | null = null;
+      let streamError: ApiError | null = null;
+
+      const handleBlock = (block: string) => {
+        if (!block.trim()) return;
+        let evtName = 'message';
+        const dataLines: string[] = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) evtName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (!dataLines.length) return;
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (evtName === 'step') {
+          const stepIdx = Number(parsed.step_index ?? 0);
+          const trace = (parsed.trace ?? {}) as ToolTrace;
+          onProgress(stepIdx, trace);
+        } else if (evtName === 'result') {
+          finalResult = parsed as unknown as AgentChatResponse;
+        } else if (evtName === 'error') {
+          const code = Number(parsed.status_code ?? 500);
+          const detail = String(parsed.detail ?? parsed.message ?? 'AI Agent 执行失败');
+          streamError = new ApiError(code, detail, parsed);
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() || '';
+        blocks.forEach(handleBlock);
+      }
+      if (buffer.trim()) handleBlock(buffer);
+      if (streamError) throw streamError;
+      if (!finalResult) {
+        throw new Error('未收到 AI Agent 回复，请重试');
+      }
+      return finalResult;
+    }
+
+    return request<AgentChatResponse>('/agent/chat', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
     });
   },
 

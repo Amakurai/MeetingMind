@@ -282,6 +282,20 @@ class BackendClient:
     def delete_participant(self, pid: int) -> None:
         self._request("DELETE", f"/admin/participants/{pid}")
 
+    def import_participants_csv(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        organization_id: int | None = None,
+    ) -> dict[str, Any]:
+        form_data = {"organization_id": str(organization_id)} if organization_id is not None else None
+        return self._request(
+            "POST",
+            "/admin/participants/import-csv",
+            files={"file": (filename, raw_bytes, "text/csv")},
+            data=form_data,
+        )
+
     # --- Meetings ---
     def list_meetings(
         self,
@@ -320,6 +334,9 @@ class BackendClient:
     # --- Admin Minutes, Action Items, Agent Runs & Settings ---
     def list_admin_minutes(self, status: str | None = None, q: str | None = None) -> list[dict[str, Any]]:
         return _unwrap_list(self._request("GET", "/admin/minutes", params={"status": status, "q": q}))
+
+    def create_admin_minutes(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/admin/minutes", json_body=payload)
 
     def update_admin_minutes(self, doc_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("PUT", f"/admin/minutes/{doc_id}", json_body=payload)
@@ -370,6 +387,19 @@ class BackendClient:
         return self._request("POST", "/action-items/batch-confirm", json_body={
             "ids": ids, "status": status, "pending_only": pending_only,
         })
+
+    def export_action_items_csv(
+        self,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+    ) -> bytes:
+        return self._request(
+            "GET",
+            "/action-items/export",
+            params={"status": status or None, "priority": priority or None},
+            raw_bytes=True,
+        )
 
     def get_settings(self) -> dict[str, Any]:
         raw = self._request("GET", "/admin/settings") or {}
@@ -519,6 +549,12 @@ class BackendClient:
     def delete_knowledge_doc(self, doc_id: int) -> None:
         self._request("DELETE", f"/knowledge/documents/{doc_id}")
 
+    def get_knowledge_doc_chunks(self, doc_id: int) -> dict[str, Any]:
+        return self._request("GET", f"/knowledge/documents/{doc_id}/chunks")
+
+    def download_knowledge_doc(self, doc_id: int) -> bytes:
+        return self._request("GET", f"/knowledge/documents/{doc_id}/download", raw_bytes=True)
+
     def upload_knowledge_file(
         self,
         filepath: Path,
@@ -666,6 +702,28 @@ class BackendClient:
             "POST",
             f"/agent/meetings/{meeting_id}/autonomous-run",
             json_body={"instruction": instruction, "max_steps": max_steps},
+            timeout=300.0,
+        )
+
+    def agent_chat(
+        self,
+        message: str,
+        meeting_id: int | None = None,
+        history: list[dict[str, str]] | None = None,
+        max_steps: int = 6,
+        allow_actions: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "message": message,
+            "meeting_id": meeting_id,
+            "history": history or [],
+            "max_steps": max_steps,
+            "allow_actions": allow_actions,
+        }
+        return self._request(
+            "POST",
+            "/agent/chat",
+            json_body=payload,
             timeout=300.0,
         )
 
@@ -823,6 +881,74 @@ class AutonomousAgentStreamWorker(QThread):
                 self.failed.emit(500, "未收到自主编排结果，请重试")
         except Exception as exc:
             self.failed.emit(500, str(exc))
+
+
+class AgentChatStreamWorker(QThread):
+    """Stream live step progress and final reply from POST /api/agent/chat/stream."""
+
+    step_progress = pyqtSignal(int, dict)
+    completed = pyqtSignal(dict)
+    failed = pyqtSignal(int, str)
+
+    def __init__(
+        self,
+        api_base: str,
+        message: str,
+        meeting_id: int | None = None,
+        history: list[dict[str, str]] | None = None,
+        max_steps: int = 6,
+        allow_actions: bool = True,
+    ) -> None:
+        super().__init__()
+        self._url = f"{api_base}/agent/chat/stream"
+        self._payload: dict[str, Any] = {
+            "message": message,
+            "meeting_id": meeting_id,
+            "history": history or [],
+            "max_steps": max_steps,
+            "allow_actions": allow_actions,
+        }
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        final_result: dict[str, Any] | None = None
+        try:
+            with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0), trust_env=False) as client:
+                with client.stream(
+                    "POST",
+                    self._url,
+                    json=self._payload,
+                    headers={"Accept": "text/event-stream"},
+                ) as resp:
+                    if resp.status_code >= 400:
+                        resp.read()
+                        if not self._cancel_event.is_set():
+                            self.failed.emit(resp.status_code, _extract_error_message(resp))
+                        return
+                    for evt_name, data in _iter_sse_events(resp):
+                        if self._cancel_event.is_set():
+                            return
+                        if evt_name == "step" and isinstance(data, dict):
+                            self.step_progress.emit(int(data.get("step_index", 0)), data.get("trace") or {})
+                        elif evt_name == "result" and isinstance(data, dict):
+                            final_result = data
+                        elif evt_name == "error" and isinstance(data, dict):
+                            code = int(data.get("status_code", 500))
+                            msg = str(data.get("detail") or data.get("message") or "AI Agent 请求失败")
+                            self.failed.emit(code, msg)
+                            return
+            if self._cancel_event.is_set():
+                return
+            if final_result is not None:
+                self.completed.emit(final_result)
+            else:
+                self.failed.emit(500, "未收到 AI Agent 回复，请重试")
+        except Exception as exc:
+            if not self._cancel_event.is_set():
+                self.failed.emit(500, str(exc))
 
 
 class QaStreamWorker(QThread):

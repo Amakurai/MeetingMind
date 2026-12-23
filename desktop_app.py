@@ -1177,6 +1177,16 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["MEETINGMIND_SERVE_FRONTEND"] = "1" if has_web_dist else "0"
         os.environ["MEETINGMIND_HOST"] = "127.0.0.1"
         os.environ["MEETINGMIND_PORT"] = str(port)
+        # Ensure local loopback traffic (API / WebSocket / QtMultimedia audio streams)
+        # never gets routed through an external system HTTP proxy.
+        existing_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        no_proxy_items = [x.strip() for x in existing_no_proxy.split(",") if x.strip()]
+        for host in ("127.0.0.1", "localhost"):
+            if host not in no_proxy_items:
+                no_proxy_items.append(host)
+        merged_no_proxy = ",".join(no_proxy_items)
+        os.environ["NO_PROXY"] = merged_no_proxy
+        os.environ["no_proxy"] = merged_no_proxy
 
         # 3. Import backend config/database/app AFTER env vars are configured
         import uvicorn

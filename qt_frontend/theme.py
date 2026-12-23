@@ -89,6 +89,12 @@ AGENT_TASK_LABELS: dict[str, str] = {
     "email_draft": "跟进邮件草稿",
     "organize_transcript": "转写口语整理",
     "terminology_check": "专业术语纠偏",
+    "autonomous_agent": "多工具自主编排 Agent",
+    "agent_chat": "AI Agent 对话协同",
+    "list_workspace_meetings": "会议列表检索",
+    "send_email": "SMTP 邮件发送",
+    "grounding_check": "纪要事实核验",
+    "admin_audit": "后台管理操作审计",
 }
 
 # Restrained Win11 editorial palette for charts (Graphite, Slate Teal, Warm Amber, Slate Blue)
@@ -684,8 +690,11 @@ def apply_surface_qss(root: QWidget) -> None:
         f"""
         QWidget#meetingsInterface,
         QWidget#workbenchInterface,
+        QWidget#agentInterface,
         QWidget#knowledgeInterface,
-        QWidget#adminInterface {{
+        QWidget#insightsInterface,
+        QWidget#adminInterface,
+        QWidget#settingsInterface {{
             background-color: {t["bg"]};
             color: {t["text"]};
         }}
@@ -717,6 +726,93 @@ def apply_surface_qss(root: QWidget) -> None:
             background-color: {t["surface"]};
             border: 1px solid {t["border"]};
             border-radius: 10px;
+        }}
+        QFrame#SettingsStatusCell {{
+            background-color: transparent;
+            border: 1px solid transparent;
+            border-radius: 8px;
+        }}
+        QFrame#SettingsStatusCell:hover {{
+            background-color: {t["accent_bg"]};
+            border: 1px solid {t["accent_border"]};
+        }}
+        QFrame#ChatUserCard {{
+            background-color: {t["accent_bg"]};
+            border: 1px solid {t["accent_border"]};
+            border-radius: 12px;
+        }}
+        QFrame#ChatAgentCard {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["border"]};
+            border-radius: 12px;
+        }}
+        QFrame#AgentTraceBox {{
+            background-color: {t["surface_alt"]};
+            border: 1px solid {t["border_subtle"]};
+            border-radius: 8px;
+        }}
+        QTextBrowser#ChatMarkdownBody {{
+            background-color: transparent;
+            color: {t["text"]};
+            border: none;
+            padding: 0px;
+            selection-background-color: {t["accent"]};
+        }}
+        QPushButton#AgentPromptChip {{
+            background-color: {t["surface_alt"]};
+            color: {t["text"]};
+            border: 1px solid {t["border"]};
+            border-radius: 8px;
+            padding: 6px 11px;
+            font-size: 12px;
+            text-align: left;
+        }}
+        QPushButton#AgentPromptChip:hover {{
+            background-color: {t["accent_bg"]};
+            border-color: {t["accent_border"]};
+            color: {t["accent"]};
+        }}
+        QFrame#FlowStepperCard {{
+            background-color: {t["surface"]};
+            border: 1px solid {t["border"]};
+            border-radius: 10px;
+        }}
+        QPushButton#FlowStepBtn {{
+            background-color: {t["surface_alt"]};
+            color: {t["text_secondary"]};
+            border: 1px solid {t["border"]};
+            border-radius: 7px;
+            padding: 4px 10px;
+            font-size: 12px;
+            font-weight: 500;
+        }}
+        QPushButton#FlowStepBtn:hover {{
+            background-color: {t["row_hover"]};
+            border-color: {t["accent_border"]};
+            color: {t["text"]};
+        }}
+        QPushButton#FlowStepBtn[stepState="done"] {{
+            background-color: {t["ok_bg"]};
+            color: {t["ok"]};
+            border: 1px solid {t["ok_border"]};
+            font-weight: 600;
+        }}
+        QPushButton#FlowStepBtn[stepState="current"] {{
+            background-color: {t["accent_bg"]};
+            color: {t["accent"]};
+            border: 1px solid {t["accent"]};
+            font-weight: 600;
+        }}
+        QPushButton#FlowStepBtn[stepState="warn"] {{
+            background-color: {t["warn_bg"]};
+            color: {t["warn"]};
+            border: 1px solid {t["warn_border"]};
+            font-weight: 600;
+        }}
+        QLabel#FlowStepArrow {{
+            color: {t["text_muted"]};
+            font-size: 12px;
+            background: transparent;
         }}
         QWidget#TableCellWrap {{
             background-color: transparent;

@@ -9,7 +9,6 @@ from typing import Any
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QTableWidgetItem,
@@ -17,17 +16,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    Action,
     CaptionLabel,
     ComboBox,
+    DropDownPushButton,
     FluentIcon as FIF,
     PrimaryPushButton,
     PushButton,
+    RoundMenu,
     SearchLineEdit,
     SegmentedWidget,
-    StrongBodyLabel,
     TableWidget,
     TitleLabel,
-    TransparentToolButton,
     isDarkTheme,
 )
 
@@ -51,6 +51,7 @@ from qt_frontend.ui_utils import (
     freeze_table,
     make_cell_button,
     make_cell_icon_button,
+    refresh_cell_icon_button,
     toast_error,
     toast_success,
     toast_warning,
@@ -90,40 +91,46 @@ class MeetingsInterface(QWidget):
         # Top header
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
-        hdr.addWidget(TitleLabel("会议大厅", self), 1)
+        t_col = QVBoxLayout()
+        t_col.setSpacing(2)
+        t_col.addWidget(TitleLabel("会议中心", self))
+        t_col.addWidget(
+            CaptionLabel(
+                "管理全部会议，双击或点击「进入」打开会议工作台完成转写、纪要、双语与待办流程。",
+                self,
+            )
+        )
+        hdr.addLayout(t_col, 1)
+
+        # Compact dropdown for optional sample runs (no bulky banner)
+        self.sample_menu_btn = DropDownPushButton(FIF.PLAY, "快速体验", self)
+        sample_menu = RoundMenu(parent=self.sample_menu_btn)
+        self._sample_text_action = Action(FIF.DOCUMENT, "用示例文字体验", sample_menu)
+        self._sample_text_action.triggered.connect(lambda: self.sample_requested.emit("text"))
+        self._sample_audio_action = Action(FIF.MICROPHONE, "识别示例录音 (25秒)", sample_menu)
+        self._sample_audio_action.triggered.connect(lambda: self.sample_requested.emit("audio"))
+        self._sample_audio_action.setEnabled(False)
+        sample_menu.addAction(self._sample_text_action)
+        sample_menu.addAction(self._sample_audio_action)
+        self.sample_menu_btn.setMenu(sample_menu)
+
+        # Compatibility handles used by automated self-checks (demo_check.py)
+        self.sample_text_btn = PushButton(FIF.DOCUMENT, "用示例文字体验", self)
+        self.sample_text_btn.clicked.connect(lambda: self.sample_requested.emit("text"))
+        self.sample_text_btn.hide()
+        self.sample_audio_btn = PrimaryPushButton(FIF.PLAY, "识别示例录音", self)
+        self.sample_audio_btn.clicked.connect(lambda: self.sample_requested.emit("audio"))
+        self.sample_audio_btn.setEnabled(False)
+        self.sample_audio_btn.hide()
 
         self.refresh_btn = PushButton(FIF.SYNC, "刷新", self)
         self.refresh_btn.clicked.connect(self.refresh_data)
         self.new_btn = PrimaryPushButton(FIF.ADD, "新建会议", self)
         self.new_btn.clicked.connect(self.open_create_dialog)
+        hdr.addWidget(self.sample_menu_btn)
         hdr.addWidget(self.refresh_btn)
         hdr.addWidget(self.new_btn)
         root.addLayout(hdr)
-
-        example = QFrame(self)
-        example.setObjectName("StartExample")
-        row = QHBoxLayout(example)
-        row.setContentsMargins(18, 14, 18, 14)
-        row.setSpacing(10)
-        copy = QVBoxLayout()
-        copy.setSpacing(5)
-        copy.addWidget(StrongBodyLabel("快速体验  ·  示例会议流程", example))
-        self.example_note = CaptionLabel("用 25 秒示例录音或示例文本新建会议，快速体验转写、纪要、翻译与待办确认。", example)
-        self.example_note.setWordWrap(True)
-        copy.addWidget(self.example_note)
-        row.addLayout(copy, 1)
-        self.config_ai_btn = PushButton(FIF.SETTING, "配置 AI 服务", example)
-        self.config_ai_btn.clicked.connect(self.open_settings_requested.emit)
-        self.config_ai_btn.hide()
-        self.sample_text_btn = PushButton(FIF.DOCUMENT, "用示例文字", example)
-        self.sample_audio_btn = PrimaryPushButton(FIF.PLAY, "识别示例录音", example)
-        self.sample_text_btn.clicked.connect(lambda: self.sample_requested.emit("text"))
-        self.sample_audio_btn.clicked.connect(lambda: self.sample_requested.emit("audio"))
-        self.sample_audio_btn.setEnabled(False)
-        row.addWidget(self.config_ai_btn)
-        row.addWidget(self.sample_text_btn)
-        row.addWidget(self.sample_audio_btn)
-        root.addWidget(example)
 
         # Unified 4-cell KPI ledger
         self.ledger = MetricLedger(
@@ -191,7 +198,7 @@ class MeetingsInterface(QWidget):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(2, 78)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(3, 88)
+        self.table.setColumnWidth(3, 104)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         self.table.setColumnWidth(4, 168)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
@@ -237,15 +244,12 @@ class MeetingsInterface(QWidget):
     def apply_settings(self, settings: dict[str, Any]) -> None:
         self._settings = dict(settings or {})
         ready = asr_available(self._settings) and sample_recording().is_file()
-        needs_ai_setup = (not ready) or (not bool(self._settings.get("has_llm_api_key")))
-        self.config_ai_btn.setVisible(needs_ai_setup)
         self.sample_audio_btn.setEnabled(ready)
+        self._sample_audio_action.setEnabled(ready)
         self.sample_audio_btn.setToolTip(
-            "用当前配置的语音识别服务处理 25 秒示例录音" if ready else "请先在系统设置中接入豆包语音或 OpenAI 语音服务"
-        )
-        self.example_note.setText(
-            "用 25 秒示例录音或示例文本新建会议，体验语音转写、AI 纪要、翻译与待办确认。"
-            if ready else "前往系统设置接入豆包语音与 LLM（DeepSeek / OpenAI 兼容），即可使用语音转写与 AI Agent 全流程；也可先用示例文字体验。"
+            "用当前配置的语音识别服务处理 25 秒示例录音"
+            if ready
+            else "请先在左侧「模型与设置」接入豆包语音或 OpenAI 语音服务"
         )
 
     def refresh_data(self) -> None:
@@ -476,6 +480,9 @@ class MeetingsInterface(QWidget):
 
     def reapply_theme(self) -> None:
         self._last_render_snapshot = None
+        for row in self._meeting_rows:
+            refresh_cell_icon_button(row["edit_btn"])
+            refresh_cell_icon_button(row["del_btn"])
         if self._filtered:
             self._render_page()
 

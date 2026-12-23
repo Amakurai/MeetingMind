@@ -432,7 +432,13 @@ class _MciAudioBackend(QObject):
     def play(self) -> None:
         if not self._is_open:
             return
-        _mci_send(f"play {self._alias}")
+        err_p, pos_str = _mci_send(f"status {self._alias} position")
+        cur_ms = int(pos_str) if err_p == 0 and pos_str.isdigit() else 0
+        if self._duration_ms > 0 and cur_ms >= max(0, self._duration_ms - 150):
+            _mci_send(f"play {self._alias} from 0")
+            self.position_changed.emit(0)
+        else:
+            _mci_send(f"play {self._alias}")
         self._is_playing = True
         self._poll.start()
         self.playing_changed.emit(True)
@@ -548,6 +554,8 @@ class AudioPlayerBar(CardWidget):
         self.slider.sliderPressed.connect(self._on_slider_pressed)
         self.slider.sliderReleased.connect(self._on_slider_released)
         self.slider.sliderMoved.connect(self._on_slider_moved)
+        if hasattr(self.slider, "clicked"):
+            self.slider.clicked.connect(self._on_slider_clicked)
 
         self.speed_combo = ComboBox(self)
         self.speed_combo.addItems(["1.0x", "1.25x", "1.5x", "2.0x"])
@@ -563,25 +571,62 @@ class AudioPlayerBar(CardWidget):
         layout.addWidget(self.speed_combo)
         layout.addWidget(self.status_hint)
 
+        self._media_devices = None
         if HAS_QT_MULTIMEDIA:
-            self._qt_player = QMediaPlayer(self)
-            self._audio_output = QAudioOutput(self)
-            self._audio_output.setVolume(0.95)
-            self._qt_player.setAudioOutput(self._audio_output)
-            self._qt_player.positionChanged.connect(self._on_position_changed)
-            self._qt_player.durationChanged.connect(self._on_duration_changed)
-            self._qt_player.playbackStateChanged.connect(self._on_qt_state_changed)
-            self._qt_player.mediaStatusChanged.connect(self._on_qt_media_status)
-        else:
-            self._mci_player = _MciAudioBackend(self)
-            self._mci_player.position_changed.connect(self._on_position_changed)
-            self._mci_player.duration_changed.connect(self._on_duration_changed)
-            self._mci_player.playing_changed.connect(
-                lambda playing: self.play_btn.setIcon(FIF.PAUSE if playing else FIF.PLAY)
-            )
-            self._mci_player.load_failed.connect(lambda msg: self.status_hint.setText(msg[:40]))
+            player = QMediaPlayer(self)
+            if player.isAvailable():
+                self._qt_player = player
+                self._media_devices = QMediaDevices(self)
+                self._audio_output = QAudioOutput(QMediaDevices.defaultAudioOutput(), self)
+                self._audio_output.setVolume(1.0)
+                self._qt_player.setAudioOutput(self._audio_output)
+                self._media_devices.audioOutputsChanged.connect(self._sync_audio_output_device)
+                self._qt_player.positionChanged.connect(self._on_position_changed)
+                self._qt_player.durationChanged.connect(self._on_duration_changed)
+                self._qt_player.playbackStateChanged.connect(self._on_qt_state_changed)
+                self._qt_player.mediaStatusChanged.connect(self._on_qt_media_status)
+                self._qt_player.errorOccurred.connect(self._on_qt_error)
+            else:
+                player.deleteLater()
+        if self._qt_player is None:
+            self._init_mci_fallback()
 
         self.set_enabled_state(False)
+
+    def _init_mci_fallback(self) -> None:
+        if self._mci_player is not None:
+            return
+        self._mci_player = _MciAudioBackend(self)
+        self._mci_player.position_changed.connect(self._on_position_changed)
+        self._mci_player.duration_changed.connect(self._on_duration_changed)
+        self._mci_player.playing_changed.connect(
+            lambda playing: self.play_btn.setIcon(FIF.PAUSE if playing else FIF.PLAY)
+        )
+        self._mci_player.load_failed.connect(lambda msg: self.status_hint.setText(msg[:40]))
+
+    def _sync_audio_output_device(self) -> None:
+        if not HAS_QT_MULTIMEDIA or self._qt_player is None or not hasattr(self, "_audio_output"):
+            return
+        default_dev = QMediaDevices.defaultAudioOutput()
+        if not default_dev.isNull() and self._audio_output.device() != default_dev:
+            self._audio_output.setDevice(default_dev)
+
+    def _on_qt_error(self, _error, error_string: str) -> None:
+        if not self._audio_url or self._mci_player is not None:
+            if error_string:
+                self.status_hint.setText(f"播放异常：{error_string[:32]}")
+            return
+        # Transparently fall back to WinMM MCI local download when QtMultimedia fails.
+        if self._qt_player is not None:
+            try:
+                self._qt_player.stop()
+                self._qt_player.setSource(QUrl())
+            except Exception:
+                pass
+            self._qt_player = None
+        self._init_mci_fallback()
+        if self._mci_player is not None:
+            self._mci_player.load_url(self._audio_url)
 
     def set_enabled_state(self, has_audio: bool, hint: str = "") -> None:
         self.play_btn.setEnabled(has_audio)
@@ -622,6 +667,14 @@ class AudioPlayerBar(CardWidget):
             if self._qt_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self._qt_player.pause()
             else:
+                self._sync_audio_output_device()
+                dur = self._qt_player.duration() or self._duration_ms
+                at_end = (
+                    self._qt_player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+                    or (dur > 0 and self._qt_player.position() >= max(0, dur - 150))
+                )
+                if at_end:
+                    self._qt_player.setPosition(0)
                 self._qt_player.play()
         elif self._mci_player is not None:
             self._mci_player.toggle_play()
@@ -633,6 +686,7 @@ class AudioPlayerBar(CardWidget):
         if self._duration_ms > 0:
             ms = min(ms, max(0, self._duration_ms - 100))
         if self._qt_player is not None:
+            self._sync_audio_output_device()
             self._pending_seek_ms = None if self._qt_player.isSeekable() else ms
             self._qt_player.setPosition(ms)
             self._qt_player.play()
@@ -686,7 +740,17 @@ class AudioPlayerBar(CardWidget):
 
     def _on_slider_released(self) -> None:
         self._seeking = False
-        val = self.slider.value()
+        self._seek_to_ms(self.slider.value())
+
+    def _on_slider_clicked(self, pos_ms: int) -> None:
+        self._seeking = False
+        self._seek_to_ms(pos_ms)
+
+    def _seek_to_ms(self, val: int) -> None:
+        self._position_ms = val
+        self.time_label.setText(
+            f"{format_seconds(val / 1000.0)} / {format_seconds(self._duration_ms / 1000.0)}"
+        )
         if self._qt_player is not None:
             self._qt_player.setPosition(val)
         elif self._mci_player is not None:

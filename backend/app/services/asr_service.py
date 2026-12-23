@@ -23,8 +23,14 @@ CLOUD_MODES = {"openai_whisper", "openai", "whisper", "whisper_api", "api", "ext
 DOUBAO_MODES = {"doubao_asr", "doubao", "volcengine", "volc", "doubao_flash", "bytedance"}
 LOCAL_MODES = {"faster_whisper", "faster-whisper", "local_whisper"}
 DOUBAO_DEFAULT_ENDPOINT = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
-DOUBAO_DEFAULT_RESOURCE = "volc.seedasr.auc_turbo"
+DOUBAO_DEFAULT_RESOURCE = "volc.seedasr.auc"
 DOUBAO_FALLBACK_RESOURCE = "volc.bigasr.auc_turbo"
+DOUBAO_KNOWN_RESOURCES = (
+    "volc.seedasr.auc",
+    "volc.bigasr.auc_turbo",
+    "volc.seedasr.auc_turbo",
+    "volc.bigasr.auc",
+)
 DOUBAO_MODEL_VERSION = "400"
 Status = Literal["transcribed", "audio_only", "no_speech", "unavailable"]
 
@@ -96,6 +102,12 @@ def _doubao_resource_id(settings: dict[str, str]) -> str:
     return raw
 
 
+def _doubao_fallback_resources(primary_resource: str) -> tuple[str, ...]:
+    if primary_resource not in DOUBAO_KNOWN_RESOURCES:
+        return ()
+    return tuple(res for res in DOUBAO_KNOWN_RESOURCES if res != primary_resource)
+
+
 def _should_retry_doubao_legacy_resource(
     primary_resource: str,
     http_status: int,
@@ -103,12 +115,18 @@ def _should_retry_doubao_legacy_resource(
     api_msg: str,
     body_text: str,
 ) -> bool:
-    if primary_resource != DOUBAO_DEFAULT_RESOURCE:
+    if not _doubao_fallback_resources(primary_resource):
         return False
     combined = f"{api_msg} {body_text}".lower()
-    if http_status == 403 or api_status_code.startswith("450"):
+    if api_status_code == "45000030" or http_status == 403:
         return True
-    return any(kw in combined for kw in ("not granted", "invalid resource", "resource", "permission"))
+    if any(kw in combined for kw in ("not granted", "invalid resource", "resource_id", "permission")):
+        return True
+    if api_status_code.startswith("450") and not any(
+        kw in combined for kw in ("invalid api key", "invalid token", "unauthorized", "signature")
+    ):
+        return True
+    return False
 
 
 def _doubao_auth_headers(settings: dict[str, str], resource_id: str | None = None) -> dict[str, str] | None:
@@ -195,36 +213,44 @@ def _doubao(
         status_code = (response.headers.get("X-Api-Status-Code") or "").strip()
         status_msg = (response.headers.get("X-Api-Message") or "").strip()
         if (
-            response.status_code == 403 or (status_code and status_code not in {"20000000", "20000003"})
-        ) and _should_retry_doubao_legacy_resource(
-            primary_resource,
-            response.status_code,
-            status_code,
-            status_msg,
-            response.text[:240],
+            not (200 <= response.status_code < 300 and status_code in {"", "20000000", "20000003"})
+            and _should_retry_doubao_legacy_resource(
+                primary_resource,
+                response.status_code,
+                status_code,
+                status_msg,
+                response.text[:240],
+            )
         ):
-            fallback_headers = _doubao_auth_headers(settings, resource_id=DOUBAO_FALLBACK_RESOURCE)
-            if fallback_headers:
+            for fallback_resource in _doubao_fallback_resources(primary_resource):
+                fallback_headers = _doubao_auth_headers(settings, resource_id=fallback_resource)
+                if not fallback_headers:
+                    continue
                 logger.info(
-                    "Doubao Seed-ASR resource %s not granted (%s/%s); retrying with %s",
+                    "Doubao ASR resource %s rejected (%s/%s); retrying with %s",
                     primary_resource,
                     response.status_code,
                     status_code,
-                    DOUBAO_FALLBACK_RESOURCE,
+                    fallback_resource,
                 )
-                response = client.post(endpoint, headers=fallback_headers, json=payload)
-                status_code = (response.headers.get("X-Api-Status-Code") or "").strip()
-                status_msg = (response.headers.get("X-Api-Message") or "").strip()
+                fb_resp = client.post(endpoint, headers=fallback_headers, json=payload)
+                fb_code = (fb_resp.headers.get("X-Api-Status-Code") or "").strip()
+                fb_msg = (fb_resp.headers.get("X-Api-Message") or "").strip()
+                if 200 <= fb_resp.status_code < 300 and fb_code in {"", "20000000", "20000003"}:
+                    response = fb_resp
+                    status_code = fb_code
+                    status_msg = fb_msg
+                    break
+
+        if status_code == "20000003":
+            return Recognition(engine, "no_speech", "未识别到可用语音，请核对录音和语种。")
+        if status_code and status_code != "20000000":
+            detail = f"豆包语音返回状态码 {status_code}"
+            if status_msg:
+                detail += f"：{status_msg[:160]}"
+            return Recognition(engine, "unavailable", detail)
         response.raise_for_status()
         data = response.json()
-
-    if status_code == "20000003":
-        return Recognition(engine, "no_speech", "未识别到可用语音，请核对录音和语种。")
-    if status_code and status_code != "20000000":
-        detail = f"豆包语音返回状态码 {status_code}"
-        if status_msg:
-            detail += f"：{status_msg[:120]}"
-        return Recognition(engine, "unavailable", detail)
 
     if not isinstance(data, dict):
         raise ValueError("Missing Doubao ASR payload")

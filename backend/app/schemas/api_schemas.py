@@ -649,6 +649,28 @@ class AutonomousAgentResponse(BaseModel):
     run_log: Optional[AgentRunLogRead] = None
 
 
+class AgentChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    meeting_id: Optional[int] = None
+    history: list[dict[str, str]] = Field(default_factory=list)
+    max_steps: int = Field(default=6, ge=1, le=10)
+    allow_actions: bool = True
+
+
+class AgentChatResponse(BaseModel):
+    meeting_id: Optional[int] = None
+    resolved_meeting_id: Optional[int] = None
+    resolved_meeting_title: Optional[str] = None
+    message: str
+    mode: str
+    executed_tools: list[str] = Field(default_factory=list)
+    answer: str
+    artifacts: dict[str, Any] = Field(default_factory=dict)
+    tool_traces: list[dict[str, Any]] = Field(default_factory=list)
+    mutated: bool = False
+    run_log: Optional[AgentRunLogRead] = None
+
+
 # ---------------------------------------------------------------------------
 # Meeting & MeetingParticipant
 # ---------------------------------------------------------------------------

@@ -263,13 +263,21 @@ class PaginationBar(QWidget):
 
 @contextmanager
 def freeze_table(table: QWidget):
-    """Temporarily suspend repaints while rebuilding table rows/cell widgets."""
-    prev = table.updatesEnabled()
+    """Temporarily suspend repaints while rebuilding table rows/cell widgets.
+
+    If updates are already disabled (e.g. inherited from an outer freeze_table on a
+    parent container), do not call setUpdatesEnabled(False) again: Qt marks the child
+    with WA_ForceUpdatesDisabled and leaves it permanently unpainted after the parent
+    re-enables updates.
+    """
+    if not table.updatesEnabled():
+        yield
+        return
     table.setUpdatesEnabled(False)
     try:
         yield
     finally:
-        table.setUpdatesEnabled(prev)
+        table.setUpdatesEnabled(True)
 
 
 def make_cell_button(
@@ -298,6 +306,8 @@ def make_cell_icon_button(
 ) -> QToolButton:
     btn = QToolButton(parent)
     btn.setObjectName("CellIconBtn")
+    btn.setProperty("_fluent_icon", icon)
+    btn.setProperty("_fluent_icon_size", icon_size)
     btn.setIcon(cached_fluent_icon(icon, icon_size))
     btn.setIconSize(QSize(icon_size, icon_size))
     btn.setFixedSize(size, size)
@@ -305,6 +315,15 @@ def make_cell_icon_button(
     if tooltip:
         btn.setToolTip(tooltip)
     return btn
+
+
+def refresh_cell_icon_button(btn: QToolButton) -> None:
+    """Re-apply theme-aware cached Fluent icon on pooled table icon buttons."""
+    icon = btn.property("_fluent_icon")
+    if icon is None:
+        return
+    size = int(btn.property("_fluent_icon_size") or 15)
+    btn.setIcon(cached_fluent_icon(icon, size))
 
 
 def make_cell_checkbox(parent: QWidget | None = None, *, tooltip: str = "") -> QCheckBox:

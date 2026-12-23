@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,7 @@ from qt_frontend.ui_utils import (
     format_error,
     freeze_table,
     make_cell_button,
+    make_cell_icon_button,
     make_crud_cell,
     toast_error,
     toast_info,
@@ -74,6 +76,7 @@ from qt_frontend.dialogs.knowledge_dialogs import (
     _DocEditDialog,
     _GlossaryEditDialog,
     _GlossarySuggestDialog,
+    _KnowledgeChunksDialog,
     _TemplateEditDialog,
 )
 
@@ -128,7 +131,7 @@ class KnowledgeInterface(QWidget):
         # KPI Ledger
         self.ledger = MetricLedger(
             [
-                ("docs", "项目知识文档"),
+                ("docs", "知识文档总数"),
                 ("minutes", "已发布纪要"),
                 ("glossary", "专业术语词条"),
                 ("chunks", "RAG 索引分片"),
@@ -222,10 +225,18 @@ class KnowledgeInterface(QWidget):
         root.addLayout(tab_row)
 
         self.stack = QStackedWidget(self)
-        self.docs_table, self.docs_pager = self._build_table_page(["文档标题", "分类", "所属组织", "标签", "更新时间", "操作"])
-        self.mins_table, self.mins_pager = self._build_table_page(["纪要标题", "关联会议", "版本", "状态", "更新时间", "操作"])
-        self.glos_table, self.glos_pager = self._build_table_page(["标准术语", "标准译文", "类别", "别名/纠偏词", "说明", "操作"])
-        self.tpls_table, self.tpls_pager = self._build_table_page(["模板名称", "适用场景", "默认", "标准章节数", "简介", "操作"])
+        self.docs_table, self.docs_pager = self._build_table_page(
+            ["文档标题", "分类", "所属组织", "标签", "更新时间", "操作"], action_width=216
+        )
+        self.mins_table, self.mins_pager = self._build_table_page(
+            ["纪要标题", "关联会议", "版本", "状态", "更新时间", "操作"], action_width=158
+        )
+        self.glos_table, self.glos_pager = self._build_table_page(
+            ["标准术语", "标准译文", "类别", "别名/纠偏词", "说明", "操作"]
+        )
+        self.tpls_table, self.tpls_pager = self._build_table_page(
+            ["模板名称", "适用场景", "默认", "标准章节数", "简介", "操作"]
+        )
         self.docs_pager.page_changed.connect(lambda _: self._render_docs(False))
         self.mins_pager.page_changed.connect(lambda _: self._render_minutes(False))
         self.glos_pager.page_changed.connect(lambda _: self._render_glossary(False))
@@ -233,7 +244,7 @@ class KnowledgeInterface(QWidget):
         self.stack.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.stack, 1)
 
-    def _build_table_page(self, headers: list[str]) -> tuple[TableWidget, PaginationBar]:
+    def _build_table_page(self, headers: list[str], action_width: int = 136) -> tuple[TableWidget, PaginationBar]:
         page = QWidget(self.stack)
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 4, 0, 0)
@@ -253,9 +264,9 @@ class KnowledgeInterface(QWidget):
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for i in range(1, len(headers) - 1):
             hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
-            tbl.setColumnWidth(i, 156 if i == len(headers) - 2 else 148)
+            tbl.setColumnWidth(i, 156 if i == len(headers) - 2 else 140)
         hdr.setSectionResizeMode(len(headers) - 1, QHeaderView.ResizeMode.Fixed)
-        tbl.setColumnWidth(len(headers) - 1, 136)
+        tbl.setColumnWidth(len(headers) - 1, action_width)
         pager = PaginationBar(page_size=15, parent=page)
         lay.addWidget(tbl, 1)
         lay.addWidget(pager)
@@ -337,7 +348,7 @@ class KnowledgeInterface(QWidget):
             self._minutes = mins
             self._glossary = glos
             self._templates = tpls
-            self.ledger.set_metric("docs", len([d for d in docs if d.get("category") != "historical_minutes"]))
+            self.ledger.set_metric("docs", len(docs), sub=f"项目资料 {len([d for d in docs if d.get('category') != 'historical_minutes'])}")
             self.ledger.set_metric("minutes", sum(m.get("status") == "published" for m in mins), sub=f"已归档文档 {len([d for d in docs if d.get('category') == 'historical_minutes'])}")
             self.ledger.set_metric("glossary", len(glos))
             chunks = stats.get("total_chunks") or stats.get("chunk_count") or stats.get("indexed_chunks") or 0
@@ -391,13 +402,28 @@ class KnowledgeInterface(QWidget):
                 self.docs_table.setItem(i, 2, QTableWidgetItem(str(d.get("organization_name") or "全局")))
                 self.docs_table.setItem(i, 3, QTableWidgetItem(str(d.get("tags") or "—")))
                 self.docs_table.setItem(i, 4, QTableWidgetItem(format_datetime(d.get("updated_at"))))
-                self.docs_table.setCellWidget(
-                    i, 5, make_crud_cell(
-                        on_edit=lambda _=False, item=d: self._edit_doc(item),
-                        on_del=lambda _=False, item=d: self._delete_doc(item),
-                        parent=self.docs_table,
-                    )
-                )
+                box = QWidget(self.docs_table)
+                box.setObjectName("TableCellWrap")
+                bl = QHBoxLayout(box)
+                bl.setContentsMargins(6, 2, 6, 2)
+                bl.setSpacing(4)
+                chunk_btn = make_cell_button("切片", box, tooltip="查看文档 RAG 切片与向量化状态", height=26)
+                chunk_btn.setFixedWidth(54)
+                chunk_btn.clicked.connect(lambda _=False, item=d: self._preview_doc_chunks(item))
+                bl.addWidget(chunk_btn)
+                if d.get("has_attachment"):
+                    dl_btn = make_cell_button("附件", box, tooltip=f"下载原文件：{d.get('source_filename') or ''}", height=26)
+                    dl_btn.setFixedWidth(54)
+                    dl_btn.clicked.connect(lambda _=False, item=d: self._download_doc_attachment(item))
+                    bl.addWidget(dl_btn)
+                bl.addStretch(1)
+                edit_btn = make_cell_icon_button(FIF.EDIT, box, tooltip="编辑文档")
+                edit_btn.clicked.connect(lambda _=False, item=d: self._edit_doc(item))
+                del_btn = make_cell_icon_button(FIF.DELETE, box, tooltip="删除文档")
+                del_btn.clicked.connect(lambda _=False, item=d: self._delete_doc(item))
+                bl.addWidget(edit_btn)
+                bl.addWidget(del_btn)
+                self.docs_table.setCellWidget(i, 5, box)
 
     def _render_minutes(self, reset_page: bool = False) -> None:
         q = self.filter_edit.text().strip().lower()
@@ -584,7 +610,11 @@ class KnowledgeInterface(QWidget):
                     go.clicked.connect(lambda _=False, x=int(meta["meeting_id"]): self.open_meeting_requested.emit(x))
                     top.addWidget(go)
                 c_lay.addLayout(top)
-                snip = BodyLabel(str(h.get("snippet") or "")[:220], card)
+                raw_snip = str(h.get("snippet") or "")
+                clean_snip = re.sub(r"(?:^|\s)#{1,6}\s+", " ", raw_snip)
+                clean_snip = re.sub(r"[*_`]+", "", clean_snip)
+                clean_snip = re.sub(r"\s{2,}", " ", clean_snip).strip()
+                snip = BodyLabel(clean_snip[:220], card)
                 snip.setWordWrap(True)
                 c_lay.addWidget(snip)
                 self.rag_hits_lay.addWidget(card)
@@ -752,6 +782,29 @@ class KnowledgeInterface(QWidget):
             int(tpl["id"]),
             on_ok=lambda _: (toast_success(self, "已删除模板"), self.refresh_data()),
             on_err=lambda e: toast_error(self, "删除失败", format_error(e)),
+        )
+
+    def _preview_doc_chunks(self, doc: dict[str, Any]) -> None:
+        dlg = _KnowledgeChunksDialog(self._client, doc, parent=self.window())
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _download_doc_attachment(self, doc: dict[str, Any]) -> None:
+        default_name = str(doc.get("source_filename") or f"document_{doc.get('id')}.bin")
+        path, _ = QFileDialog.getSaveFileName(self, "保存知识库原始附件", default_name, "所有文件 (*)")
+        if not path:
+            return
+        doc_id = int(doc["id"])
+
+        def _saved(raw: bytes) -> None:
+            Path(path).write_bytes(raw)
+            toast_success(self, "原始附件已保存", Path(path).name)
+
+        self._workers.run(
+            self._client.download_knowledge_doc,
+            doc_id,
+            on_ok=_saved,
+            on_err=lambda e: toast_error(self, "下载附件失败", format_error(e)),
         )
 
     def shutdown(self) -> None:

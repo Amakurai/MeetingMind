@@ -13,10 +13,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_runtime_settings
 from app.services.asr_service import (
-    DOUBAO_FALLBACK_RESOURCE,
     DOUBAO_MODEL_VERSION,
     _doubao_auth_headers,
     _doubao_endpoint,
+    _doubao_fallback_resources,
     _doubao_resource_id,
     _should_retry_doubao_legacy_resource,
     bundled_model,
@@ -37,6 +37,8 @@ TOOL_LABELS: dict[str, str] = {
     "intent_router": "问答意图路由",
     "transcript_search": "会议转写溯源检索",
     "autonomous_agent": "多工具自主编排 Agent",
+    "agent_chat": "AI Agent 对话协同",
+    "list_workspace_meetings": "会议列表检索",
     "admin_audit": "后台管理操作审计",
 }
 
@@ -173,6 +175,24 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
 def get_agent_tool_schemas() -> list[dict[str, Any]]:
     """Return registered OpenAI-compatible function-calling schemas for all MeetingMind Agent tools."""
     return [dict(item) for item in AGENT_TOOL_SCHEMAS]
+
+
+WORKSPACE_EXTRA_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_workspace_meetings",
+            "description": "列出工作区中的会议清单（含会议 ID、标题、场景、状态、转写句数、是否已有纪要与待办数），便于定位或汇总会议进展。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "可选：按会议标题关键词过滤"},
+                    "limit": {"type": "integer", "description": "返回数量上限，默认 10", "default": 10},
+                },
+            },
+        },
+    },
+]
 
 
 
@@ -362,6 +382,7 @@ def test_llm_connection(
             }
             try:
                 used_model = eff_model
+                tried_fallbacks: list[str] = []
                 with httpx.Client(timeout=10.0) as client:
                     resp = client.post(eff_base, headers=headers, json=probe_payload)
                     status_code = (resp.headers.get("X-Api-Status-Code") or "").strip()
@@ -376,18 +397,26 @@ def test_llm_connection(
                             resp.text[:240],
                         )
                     ):
-                        fb_headers = _doubao_auth_headers(merged, resource_id=DOUBAO_FALLBACK_RESOURCE)
-                        if fb_headers:
-                            resp = client.post(eff_base, headers=fb_headers, json=probe_payload)
-                            status_code = (resp.headers.get("X-Api-Status-Code") or "").strip()
-                            status_msg = (resp.headers.get("X-Api-Message") or "").strip()
-                            used_model = DOUBAO_FALLBACK_RESOURCE
+                        for fb_resource in _doubao_fallback_resources(eff_model):
+                            fb_headers = _doubao_auth_headers(merged, resource_id=fb_resource)
+                            if not fb_headers:
+                                continue
+                            tried_fallbacks.append(fb_resource)
+                            fb_resp = client.post(eff_base, headers=fb_headers, json=probe_payload)
+                            fb_code = (fb_resp.headers.get("X-Api-Status-Code") or "").strip()
+                            fb_msg = (fb_resp.headers.get("X-Api-Message") or "").strip()
+                            if 200 <= fb_resp.status_code < 300 and fb_code in {"", "20000000", "20000003"}:
+                                resp = fb_resp
+                                status_code = fb_code
+                                status_msg = fb_msg
+                                used_model = fb_resource
+                                break
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
                 if 200 <= resp.status_code < 300 and status_code in {"", "20000000", "20000003"}:
                     if used_model != eff_model:
                         msg = (
-                            f"豆包语音识别连通正常（Seed-ASR 2.0 内核，账号授权资源 {used_model}，"
-                            f"耗时 {latency_ms}ms）"
+                            f"豆包语音识别连通正常（账号授权资源 {used_model}，耗时 {latency_ms}ms；"
+                            f"建议将 Resource ID 改为 {used_model}）"
                         )
                     else:
                         msg = f"豆包语音识别连通正常（{used_model}，耗时 {latency_ms}ms）"
@@ -401,13 +430,18 @@ def test_llm_connection(
                     }
                 reason = status_msg or resp.text[:160].strip() or f"HTTP {resp.status_code}"
                 code_part = f"状态码 {status_code}，" if status_code else f"HTTP {resp.status_code}，"
+                retry_hint = (
+                    f"；已兼容尝试 {' / '.join(tried_fallbacks)} 均未获授权，请核对火山引擎控制台已开通服务与 API Key 所属项目"
+                    if tried_fallbacks
+                    else ""
+                )
                 return {
                     "ok": False,
                     "mode": "doubao_asr",
                     "model": used_model,
                     "base_url": eff_base,
                     "latency_ms": latency_ms,
-                    "message": f"豆包语音鉴权或资源配置异常（{code_part}{reason}）",
+                    "message": f"豆包语音鉴权或资源配置异常（{code_part}{reason}{retry_hint}）",
                 }
             except Exception as exc:
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))

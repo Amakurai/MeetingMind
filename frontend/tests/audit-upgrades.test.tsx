@@ -408,7 +408,7 @@ describe('AdminPage Prompts Viewer, VoiceQADrawer Timestamp Seek & Workbench Sma
     expect(modelInput.value).toBe('deepseek-flash');
 
     fireEvent.click(doubaoBtn);
-    const resourceInput = screen.getByPlaceholderText(/volc\.seedasr\.auc_turbo/) as HTMLInputElement;
-    expect(resourceInput.value).toBe('volc.seedasr.auc_turbo');
+    const resourceInput = screen.getByPlaceholderText(/volc\.seedasr\.auc/) as HTMLInputElement;
+    expect(resourceInput.value).toBe('volc.seedasr.auc');
   });
 });

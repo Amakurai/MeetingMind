@@ -195,6 +195,7 @@ class _AutonomousAgentDialog(QDialog):
         self._worker: AutonomousAgentStreamWorker | None = None
         self._live_traces: list[dict[str, Any]] = []
         self.mutated = False
+        self.open_in_hub = False
 
         self.setWindowTitle(f"自主多工具编排 Agent — {meeting.get('title', '')}")
         screen = self.screen().availableGeometry()
@@ -235,11 +236,15 @@ class _AutonomousAgentDialog(QDialog):
         ctl_row = QHBoxLayout()
         ctl_row.setSpacing(8)
         self.status_lbl = StrongBodyLabel("就绪：点击「开始自主执行」实时调度工具", self)
+        self.hub_btn = PushButton(FIF.CHAT, "打开独立对话页", self)
+        self.hub_btn.setToolTip("切换到独立的「AI Agent」模块，以多轮对话方式继续沟通和执行本场会议任务")
+        self.hub_btn.clicked.connect(self._switch_to_hub)
         self.run_btn = PrimaryPushButton(FIF.ROBOT, "开始自主执行", self)
         self.run_btn.clicked.connect(self._start_run)
         self.close_btn = PushButton("关闭", self)
         self.close_btn.clicked.connect(self.close)
         ctl_row.addWidget(self.status_lbl, 1)
+        ctl_row.addWidget(self.hub_btn)
         ctl_row.addWidget(self.run_btn)
         ctl_row.addWidget(self.close_btn)
         root.addLayout(ctl_row)
@@ -256,10 +261,15 @@ class _AutonomousAgentDialog(QDialog):
 
     def _set_running(self, running: bool) -> None:
         self.run_btn.setEnabled(not running)
+        self.hub_btn.setEnabled(not running)
         self.prompt_edit.setEnabled(not running)
         for btn in self._preset_btns:
             btn.setEnabled(not running)
         self.progress.setVisible(running)
+
+    def _switch_to_hub(self) -> None:
+        self.open_in_hub = True
+        self.accept()
 
     def _start_run(self) -> None:
         instruction = self.prompt_edit.toPlainText().strip()

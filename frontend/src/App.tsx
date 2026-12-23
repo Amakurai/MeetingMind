@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Calendar, Plus, Settings, Sparkles } from 'lucide-react';
 import { api } from './api/client';
 import { Layout, type NavSection } from './components/Layout';
 import { ToastProvider, useToast } from './components/Toast';
@@ -7,8 +8,11 @@ import { CommandPalette } from './components/CommandPalette';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MeetingsPage } from './pages/MeetingsPage';
 import { AUDIO_BUSY_MESSAGE, WorkbenchPage, type WorkbenchTab } from './pages/WorkbenchPage';
+import { AgentPage } from './pages/AgentPage';
 import { KnowledgePage } from './pages/KnowledgePage';
+import { InsightsPage } from './pages/InsightsPage';
 import { AdminPage, type AdminModule } from './pages/AdminPage';
+import { SettingsPage } from './pages/SettingsPage';
 import type { HealthInfo, Meeting } from './types';
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -27,6 +31,7 @@ function AppShell() {
   const activeMeetingId = activeMeeting?.id ?? null;
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('transcript');
   const [autoRunMeetingId, setAutoRunMeetingId] = useState<number | null>(null);
+  const [agentMeetingId, setAgentMeetingId] = useState<number | null>(null);
   const [adminModule, setAdminModule] = useState<AdminModule>('organizations');
   const [createMeetingSignal, setCreateMeetingSignal] = useState(0);
   const [hasUnsavedMinutes, setHasUnsavedMinutes] = useState(false);
@@ -35,6 +40,7 @@ function AppShell() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [healthOk, setHealthOk] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [recentMeetings, setRecentMeetings] = useState<Meeting[]>([]);
 
   const retryTimerRef = useRef<number | null>(null);
   const retryAttemptRef = useRef(0);
@@ -127,13 +133,9 @@ function AppShell() {
       if (nav === activeNav) return;
       const canLeave = await canLeaveWorkbench();
       if (!canLeave) return;
-      if (nav === 'workbench' && !activeMeetingId) {
-        setActiveNav('meetings');
-      } else {
-        setActiveNav(nav);
-      }
+      setActiveNav(nav);
     },
-    [activeNav, activeMeetingId, canLeaveWorkbench]
+    [activeNav, canLeaveWorkbench]
   );
 
   const handleOpenMeeting = useCallback(
@@ -172,11 +174,43 @@ function AppShell() {
   const handleOpenSettings = useCallback(async () => {
     const canLeave = await canLeaveWorkbench();
     if (!canLeave) return;
-    setAdminModule('settings');
-    setActiveNav('admin');
+    setActiveNav('settings');
   }, [canLeaveWorkbench]);
 
-  // Global desktop shortcuts: Ctrl+K (palette), Ctrl+N (new meeting), Ctrl+1..4 (nav)
+  const handleOpenAgent = useCallback(
+    async (meetingId?: number | null) => {
+      const canLeave = await canLeaveWorkbench();
+      if (!canLeave) return;
+      if (meetingId !== undefined) {
+        setAgentMeetingId(meetingId);
+      }
+      setActiveNav('agent');
+    },
+    [canLeaveWorkbench]
+  );
+
+  const handleNewMeeting = useCallback(async () => {
+    const canLeave = await canLeaveWorkbench();
+    if (!canLeave) return;
+    setActiveNav('meetings');
+    setCreateMeetingSignal((n) => n + 1);
+  }, [canLeaveWorkbench]);
+
+  useEffect(() => {
+    if (activeNav !== 'workbench' || activeMeetingId !== null) return;
+    let cancelled = false;
+    api
+      .listMeetings()
+      .then((list) => {
+        if (!cancelled) setRecentMeetings(list.slice(0, 5));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNav, activeMeetingId]);
+
+  // Global desktop shortcuts: Ctrl+K (palette), Ctrl+N (new meeting), Ctrl+, (settings), Ctrl+1..6 (nav)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
@@ -192,33 +226,36 @@ function AppShell() {
 
       if (key === 'n') {
         e.preventDefault();
-        void (async () => {
-          const canLeave = await canLeaveWorkbench();
-          if (!canLeave) return;
-          setActiveNav('meetings');
-          setCreateMeetingSignal((n) => n + 1);
-        })();
+        void handleNewMeeting();
+      } else if (key === ',') {
+        e.preventDefault();
+        void navigateTo('settings');
       } else if (key === '1') {
         e.preventDefault();
         void navigateTo('meetings');
       } else if (key === '2') {
         e.preventDefault();
-        if (activeMeetingId) {
-          void navigateTo('workbench');
-        } else {
-          notify('请先从会议列表中选择一场会议', 'info');
-        }
+        void navigateTo('workbench');
       } else if (key === '3') {
         e.preventDefault();
-        void navigateTo('knowledge');
+        void navigateTo('agent');
       } else if (key === '4') {
         e.preventDefault();
+        void navigateTo('knowledge');
+      } else if (key === '5') {
+        e.preventDefault();
+        void navigateTo('insights');
+      } else if (key === '6') {
+        e.preventDefault();
         void navigateTo('admin');
+      } else if (key === '7') {
+        e.preventDefault();
+        void navigateTo('settings');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeMeetingId, canLeaveWorkbench, navigateTo, notify]);
+  }, [handleNewMeeting, navigateTo]);
 
   return (
     <Layout
@@ -239,10 +276,12 @@ function AppShell() {
             setAutoRunMeetingId(id);
             void handleOpenMeeting(id, 'transcript');
           }}
+          onOpenSettings={() => void handleOpenSettings()}
           onMeetingDeleted={handleMeetingDeleted}
           createSignal={createMeetingSignal}
         />
       )}
+
       {activeNav === 'workbench' && activeMeetingId !== null && (
         <WorkbenchPage
           meetingId={activeMeetingId}
@@ -254,11 +293,93 @@ function AppShell() {
           onBack={() => void navigateTo('meetings')}
           onMeetingLoaded={handleMeetingLoaded}
           onUnsavedMinutesChange={setHasUnsavedMinutes}
+          onOpenAgent={(mid) => void handleOpenAgent(mid)}
         />
       )}
+
+      {activeNav === 'workbench' && activeMeetingId === null && (
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="w-full max-w-xl bg-white rounded-2xl border border-slate-200/90 shadow-soft p-8 text-center space-y-5">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto">
+              <Sparkles className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-bold text-slate-900">选择或新建一场会议开始全流程</h2>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                会议工作台用于单场会议的 5 步端到端执行：
+                <span className="font-medium text-slate-700">
+                  ① 录音/导入转写 → ② AI 生成与校对纪要 → ③ 双语对照 → ④ 核对确认待办 → ⑤ 起草邮件并归档入库
+                </span>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => void navigateTo('meetings')}
+                className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-sm"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                前往会议中心选会
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleNewMeeting()}
+                className="h-9 px-4 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                新建会议
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenSettings()}
+                className="h-9 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                调整模型设置
+              </button>
+            </div>
+            {recentMeetings.length > 0 && (
+              <div className="pt-3 border-t border-slate-100 text-left space-y-2">
+                <div className="text-[11px] font-semibold text-slate-500">最近会议快捷进入</div>
+                <div className="space-y-1.5">
+                  {recentMeetings.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => void handleOpenMeeting(m.id, 'transcript')}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200/90 hover:border-indigo-300 hover:bg-indigo-50/40 text-left flex items-center justify-between gap-2 transition-colors"
+                    >
+                      <span className="text-xs font-medium text-slate-800 truncate">
+                        #{m.id} {m.title}
+                      </span>
+                      <span className="text-[10px] text-slate-400 shrink-0">
+                        {m.has_minutes ? '已有纪要' : '待生成纪要'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeNav === 'agent' && (
+        <AgentPage
+          initialMeetingId={agentMeetingId}
+          activeWorkbenchMeeting={activeMeeting}
+          health={health}
+          onOpenMeeting={(id, tab) => void handleOpenMeeting(id, tab)}
+          onOpenSettings={() => void handleOpenSettings()}
+        />
+      )}
+
       {activeNav === 'knowledge' && (
         <KnowledgePage onOpenMeeting={(id, tab) => void handleOpenMeeting(id, tab)} />
       )}
+
+      {activeNav === 'insights' && <InsightsPage />}
+
       {activeNav === 'admin' && (
         <AdminPage
           initialModule={adminModule}
@@ -269,11 +390,18 @@ function AppShell() {
         />
       )}
 
+      {activeNav === 'settings' && (
+        <SettingsPage onHealthChanged={() => checkHealth(false)} />
+      )}
+
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onOpenMeeting={(id, tab) => void handleOpenMeeting(id, tab)}
-        onNavigate={(nav) => void navigateTo(nav)}
+        onNavigate={(nav) => {
+          if (nav === 'admin') setAdminModule('organizations');
+          void navigateTo(nav);
+        }}
       />
     </Layout>
   );

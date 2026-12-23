@@ -493,22 +493,22 @@ def test_qt_email_draft_guards_unsaved_edits_on_switch_and_generate(
 def test_wal_backup_failure_does_not_raw_copy_database(
     qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import qt_frontend.views.admin_view as admin_mod
-    from qt_frontend.views.admin_view import AdminInterface
+    import qt_frontend.views.settings_view as settings_mod
+    from qt_frontend.views.settings_view import SettingsInterface
 
-    admin = AdminInterface(_DummyClient())
-    qtbot.addWidget(admin)
+    cfg = SettingsInterface(_DummyClient())
+    qtbot.addWidget(cfg)
     src = tmp_path / "meetingmind.db"
     src.write_bytes(b"not a sqlite database: marker-do-not-copy")
     dest = tmp_path / "backup.db"
-    admin._health = {"data_dir": str(tmp_path)}
-    monkeypatch.setattr(admin_mod.QFileDialog, "getSaveFileName", lambda *a, **k: (str(dest), ""))
+    cfg._health = {"data_dir": str(tmp_path)}
+    monkeypatch.setattr(settings_mod.QFileDialog, "getSaveFileName", lambda *a, **k: (str(dest), ""))
     errors: list[Any] = []
     successes: list[Any] = []
-    monkeypatch.setattr(admin_mod, "toast_error", lambda *a, **k: errors.append(a))
-    monkeypatch.setattr(admin_mod, "toast_success", lambda *a, **k: successes.append(a))
+    monkeypatch.setattr(settings_mod, "toast_error", lambda *a, **k: errors.append(a))
+    monkeypatch.setattr(settings_mod, "toast_success", lambda *a, **k: successes.append(a))
 
-    admin._backup_sqlite_db()
+    cfg._backup_sqlite_db()
 
     assert errors and not successes
     assert not dest.exists() or dest.read_bytes() != src.read_bytes()

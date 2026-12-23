@@ -26,10 +26,13 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
    - 封装 9 大标准 OpenAI Function-Calling 工具 Schema（`GET /api/agent/tools`），落库全链路调用轨迹（`AgentRunLog`）；流式语音问答在配置 LLM 时采用最多两轮真实 Function-Calling 循环（`chat_with_tools`）自主编排 `search_meeting_transcripts`、`retrieve_knowledge`、`meeting_sql_agent`，离线自动切换规则路由。
    - 纪要生成通过 `POST /api/agent/meetings/{id}/generate-minutes/stream` 推送真实 5 阶段 SSE 进度；纪要支持可视化结构化卡片双向同步编辑、多版本快照（`MinutesVersion`）、任意两版本 Unified Diff 对比与一键回滚。
    - 跟进邮件草稿支持定制语气/补充说明、在线编辑保存（`PUT`）、删除（`DELETE`）、标准 RFC 5322 `.eml` 导出（含纯文本 + HTML 多部分体）与 `mailto:` 客户端唤起。
-4. **FR-4 现代会议工作台（Frontend Workbench）**
-   - 会议大厅提供录音和文字两个快速体验入口。原生工作台分为录音与转写、纪要与版本、双语对照、确认待办。悬浮窗和工作台共用收音，问答采用语音转写加 SSE 流式回复。按 F1 打开使用指南，支持从待办回到原句核对。
-5. **FR-5 企业级后台管理（Admin Console）**
-   - 仪表盘统计总览与多维图表分析，以及组织（含多跳循环父级防呆校验）、会议室（含排期冲突实时检测与 HTTP 409 强制保护）、参会人、会议、纪要（状态筛选与在线审校发布归档）、待办事项、**全局 Agent 运行审计（`GET /api/admin/agent-runs`）**、动态系统配置（LLM / Embedding / ASR 独立配置与三目标连通性检测、默认语言偏好）。桌面端将统计图表独立为一个标签，共 9 个标签。
+4. **FR-4 现代会议工作台与独立 AI Agent 模块（Frontend Workbench & Standalone Agent Hub）**
+   - 会议中心（`Ctrl+1`）提供跨场景会议检索与「快速体验 ▾」入口；会议工作台（`Ctrl+2`）内置 5 步可视化闭环条，分为「录音与转写」「纪要与版本」「双语对照」「确认待办」，并支持独立悬浮双语字幕、工作台内一键全流程/自主 Agent、语音问答与邮件草稿。
+   - 独立顶层 **AI Agent 助手**（`Ctrl+3`）支持在工作台外以多轮对话沟通思路、跨会议 SQL/RAG 检索分析，或绑定目标会议直接调度全部 9 大执行工具（支持只读咨询开关与工作台双向跳转）。
+5. **FR-5 独立后台管理、数据洞察与模型设置（Admin Console, Insights & Settings）**
+   - **后台管理**（`Ctrl+6`）：专注任务 5 的 6 大业务对象完整治理——组织管理（含多跳循环父级防呆）、会议室管理（含排期冲突实时检测与 HTTP 409 保护）、参会人管理（含 CSV 批量导入）、会议管理（状态筛选与全字段 CRUD）、纪要管理（新建/编辑正文/审校发布/归档入库）与待办事项管理（状态与优先级筛选/批量确认完成/CSV 导出）。
+   - **数据洞察**（`Ctrl+5`）：独立呈现仪表盘与多维统计图表、全局 Agent 运行审计（`GET /api/admin/agent-runs`）以及提示词/工具定义库。
+   - **模型与设置**（`Ctrl+7` / `Ctrl+,`）：独立集中配置 LLM、Gemini Embedding、Rerank、豆包/Whisper/离线 ASR、edge-tts、SMTP 邮件直发与数据库运维，支持分目标连通性测试。
 
 ### 1.3 非功能需求（NFR）
 - **离线能力**。带模型构建可使用 Whisper small 和 OPUS-MT 中英互译。无模型构建保留文字稿导入、规则提取与本地检索。词表参考与模型译文在界面中区分，详见[离线工作流](offline-workflow.md)。
@@ -100,15 +103,16 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    subgraph FE["前端工作台 (React 18 + TypeScript + Vite + Tailwind)"]
-        FE1["会议列表 & 新建会议"]
-        FE2["会议工作台: 转写/双语/纪要版本/待办/SSE问答"]
-        FE3["知识库中心: 5源RAG调试 & CRUD"]
-        FE4["后台管理: 仪表盘 & 8大模块CRUD & Agent审计 & 系统设置"]
+    subgraph FE["前端界面层 (PyQt6 Fluent 桌面端 + React 18 Web 端，7 大独立模块)"]
+        FE1["会议中心 & 会议工作台: 转写/双语/纪要版本/待办"]
+        FE2["AI Agent 助手: 多轮对话协同 & 9工具自主调度"]
+        FE3["知识库中心: 5源 Hybrid RAG 检索 & CRUD"]
+        FE4["后台管理: 组织/会议室/参会人/会议/纪要/待办 6大管理"]
+        FE5["数据洞察 (图表/Agent审计) & 模型与设置 (LLM/ASR/RAG/SMTP)"]
     end
 
     subgraph BE["后端服务层 (FastAPI + Uvicorn + Pydantic v2)"]
-        R1["routers/admin.py\n后台管理/会议/待办/设置"]
+        R1["routers/admin/\n后台管理/会议/待办/设置"]
         R2["routers/transcription.py\n录音转写/导出/WebSocket"]
         R3["routers/knowledge.py\n知识库CRUD/上传/RAG搜索"]
         R4["routers/agent.py\n9大Agent工具/版本Diff/SSE"]
@@ -120,7 +124,7 @@ flowchart LR
     end
 
     subgraph DATA["持久化存储层"]
-        DB[("SQLite 15张核心表\nbackend/data/meetingmind.db")]
+        DB[("MySQL 8.0 / SQLite 3\n16 张核心表 (148 字段)")]
         FS[("音频与上传文件\nbackend/uploads/")]
     end
 
@@ -129,7 +133,7 @@ flowchart LR
         E2["OpenAI Whisper API / faster-whisper"]
     end
 
-    FE1 & FE2 & FE3 & FE4 -->|HTTP REST / SSE / WS| R1 & R2 & R3 & R4
+    FE1 & FE2 & FE3 & FE4 & FE5 -->|HTTP REST / SSE / WS| R1 & R2 & R3 & R4
     R1 --> DB
     R2 --> S1 --> DB & FS
     R3 --> S2 --> DB
@@ -140,7 +144,7 @@ flowchart LR
 
 ---
 
-## 4. 数据模型与 ER 关系设计（15 张核心表）
+## 4. 数据模型与 ER 关系设计（16 张核心表）
 
 ### 4.1 实体关系图（ER Diagram）
 
@@ -251,7 +255,8 @@ erDiagram
 | `POST /api/agent/meetings/{id}/organize-transcript` | Tool 1: 转写整理 |
 | `POST /api/agent/meetings/{id}/correct-terminology` | Tool 3: 术语纠偏 |
 | `POST /api/agent/meetings/{id}/translate` | Tool 7: 双语翻译与润色（支持中→英与英→中双向） |
-| `POST /api/agent/meetings/{id}/autonomous-run` | 多工具自主编排 Agent：基于 9 大 Function-Calling 工具自主规划并执行复合任务（离线自动切意图规划器） |
+| `POST /api/agent/meetings/{id}/autonomous-run` / `.../stream` | 工作台内多工具自主编排 Agent（支持 SSE 实时步骤流与一键全链路闭环） |
+| `POST /api/agent/chat` / `POST /api/agent/chat/stream` | 独立多轮对话与任务执行 Agent（支持全局工作区与单场会议双模式、`allow_actions` 权限控制与 SSE 步骤流） |
 | `POST /api/agent/meetings/{id}/generate-minutes` | Tool 5: 一键全流程纪要 Agent 编排 |
 | `GET/PUT /api/agent/meetings/{id}/minutes` | 读取或编辑纪要（自动创建新 `MinutesVersion`） |
 | `GET /api/agent/meetings/{id}/minutes/export?format=md\|html` | 导出标准 Markdown 或自带打印样式的独立 HTML 会议纪要报告 |
@@ -284,7 +289,7 @@ erDiagram
 │   │   ├── core/
 │   │   │   ├── config.py                  # 端口(18080/15173) + 环境变量 + SQLite 动态系统配置
 │   │   │   └── database.py                # SQLAlchemy 2.0 同步引擎与 Session 管理
-│   │   ├── models/entities.py             # 全部 15 张核心 ORM 数据表
+│   │   ├── models/entities.py             # 全部 16 张核心 ORM 数据表（148 字段）
 │   │   ├── schemas/api_schemas.py         # Pydantic v2 全套请求/响应契约（含 Analytics/DemoReset）
 │   │   ├── seed/
 │   │   │   ├── audio_assets.py            # 示例 WAV 复用与 PCM 合成兜底
@@ -321,8 +326,14 @@ erDiagram
 │   │       └── agent.py                   # Agent 工具、报告导出、版本管理与 SSE 问答路由
 │   └── tests/                             # 全模块单元测试与端到端联调测试
 ├── qt_frontend/                           # PyQt6 + Windows 11 Fluent 原生桌面端
-│   ├── dialogs/                           # 抽离出的编辑弹窗、使用指南与语音问答弹窗
-│   ├── views/                             # 大厅、工作台、知识库与后台管理视图
+│   ├── dialogs/                           # 抽离出的编辑弹窗、使用指南、快捷搜索与语音问答弹窗
+│   ├── views/                             # 7大独立视图：会议中心、工作台、AI Agent、知识库、数据洞察、后台管理、模型与设置
 │   └── widgets/                           # 图表与悬浮字幕控件
+├── scripts/
+│   ├── generate_demo_speech.py            # 示例 WAV 合成脚本
+│   ├── migrate_sqlite_to_mysql.py         # SQLite 3 至 MySQL 8.0 16 表无损迁移脚本
+│   ├── prepare_offline_model.py           # 本地 faster-whisper-small 权重准备脚本
+│   ├── prepare_translation_models.py      # 本地 OPUS-MT INT8 翻译权重准备脚本
+│   └── run_eval_benchmark.py              # 可复现离线评测基准脚本
 └── frontend/                              # Vite + React 18 + TypeScript + Tailwind Web 前端（默认端口 15173）
 ```

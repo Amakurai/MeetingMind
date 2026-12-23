@@ -88,33 +88,66 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'nav-meetings',
         group: 'quick',
-        title: '会议列表与新建工作台',
-        subtitle: '浏览全部跨场景会议、筛选或创建新会议',
-        badge: '导航',
+        title: '会议中心 — 全部会议与快速体验',
+        subtitle: '浏览全部跨场景会议、一键体验或创建新会议',
+        badge: 'Ctrl+1',
         onSelect: () => {
           onNavigate('meetings');
           onClose();
         },
       },
       {
+        id: 'nav-agent',
+        group: 'quick',
+        title: 'AI Agent 助手 — 对话交流与自主执行任务',
+        subtitle: '跨会议问答、SQL 统计、知识库检索或一键调度 9 大工具',
+        badge: 'Ctrl+3',
+        onSelect: () => {
+          onNavigate('agent');
+          onClose();
+        },
+      },
+      {
         id: 'nav-knowledge',
         group: 'quick',
-        title: '会议知识库中心（Hybrid RAG & 术语挖掘）',
-        subtitle: '检索 5 类知识源、上传资料与智能术语挖掘',
-        badge: '导航',
+        title: '知识库中心（Hybrid RAG & 术语挖掘）',
+        subtitle: '检索 5 类知识源、上传资料、术语管理与会议模板',
+        badge: 'Ctrl+4',
         onSelect: () => {
           onNavigate('knowledge');
           onClose();
         },
       },
       {
+        id: 'nav-insights',
+        group: 'quick',
+        title: '数据洞察与 Agent 运行审计',
+        subtitle: '查看会议统计图表、Agent 调用轨迹与提示词/工具库',
+        badge: 'Ctrl+5',
+        onSelect: () => {
+          onNavigate('insights');
+          onClose();
+        },
+      },
+      {
         id: 'nav-admin',
         group: 'quick',
-        title: '后台管理与可视化数据分析',
-        subtitle: '查看数据分析看板、维护组织/会议室/参会人与系统设置',
-        badge: '导航',
+        title: '后台管理 — 组织/会议室/参会人/会议/纪要/待办管理',
+        subtitle: '集中管理组织机构、会议室、参会人、会议、纪要与待办事项',
+        badge: 'Ctrl+6',
         onSelect: () => {
           onNavigate('admin');
+          onClose();
+        },
+      },
+      {
+        id: 'nav-settings',
+        group: 'quick',
+        title: '模型与系统设置（LLM / ASR / RAG 向量 / SMTP）',
+        subtitle: '调整 DeepSeek / OpenAI / 豆包语音 / Gemini 向量模型与连通测试',
+        badge: 'Ctrl+,',
+        onSelect: () => {
+          onNavigate('settings');
           onClose();
         },
       },

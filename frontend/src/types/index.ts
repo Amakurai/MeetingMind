@@ -17,6 +17,8 @@ export interface HealthInfo {
   port?: number;
   environment?: string;
   llm_mode?: string;
+  llm_model?: string;
+  asr_mode?: string;
   desktop_mode?: boolean;
   data_dir?: string;
   db_size_bytes?: number;
@@ -531,5 +533,35 @@ export interface QAMessage {
   citations?: QACitation[];
   sqlResult?: SqlResultData | null;
   streaming?: boolean;
+  createdAt: string;
+}
+
+export interface AgentChatResponse {
+  meeting_id?: number | null;
+  resolved_meeting_id?: number | null;
+  resolved_meeting_title?: string | null;
+  message: string;
+  mode: string;
+  executed_tools: string[];
+  answer: string;
+  artifacts: Record<string, unknown>;
+  tool_traces: ToolTrace[];
+  mutated: boolean;
+  run_log?: AgentRunLog | null;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  scopeLabel?: string;
+  resolvedMeetingId?: number | null;
+  resolvedMeetingTitle?: string | null;
+  mode?: string;
+  traces?: ToolTrace[];
+  artifacts?: Record<string, unknown>;
+  mutated?: boolean;
+  streaming?: boolean;
+  error?: boolean;
   createdAt: string;
 }

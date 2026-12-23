@@ -24,6 +24,8 @@ from app.models.entities import AgentRunLog, EmailDraft, Meeting, MinutesDocumen
 from app.prompts.templates import list_prompts
 from app.schemas.api_schemas import (
     ActionItemRead,
+    AgentChatRequest,
+    AgentChatResponse,
     AgentRunLogRead,
     AutonomousAgentRequest,
     AutonomousAgentResponse,
@@ -880,6 +882,125 @@ async def stream_autonomous_agent_api(
                 answer=res["answer"],
                 artifacts=res["artifacts"],
                 tool_traces=res["tool_traces"],
+                run_log=AgentRunLogRead.model_validate(res["run_log"]) if res.get("run_log") else None,
+            ).model_dump(mode="json")
+            loop.call_soon_threadsafe(queue.put_nowait, ("result", result_payload))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "completed"}))
+        except LookupError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 404, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+        except ValueError as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 400, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", {"status_code": 500, "detail": str(exc)}))
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", {"status": "error"}))
+
+    async def event_generator():
+        worker_task = asyncio.create_task(anyio.to_thread.run_sync(_worker))
+        try:
+            while True:
+                evt_name, evt_data = await queue.get()
+                yield _format_sse(evt_name, evt_data)
+                if evt_name == "done":
+                    break
+        finally:
+            await worker_task
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/chat", response_model=AgentChatResponse)
+def agent_chat_endpoint(
+    payload: AgentChatRequest,
+    db: Session = Depends(get_db),
+) -> AgentChatResponse:
+    """Standalone multi-turn conversational & task-executing Agent (global workspace or meeting-scoped)."""
+    try:
+        res = agent_service.run_conversational_agent(
+            db,
+            message=payload.message,
+            meeting_id=payload.meeting_id,
+            history=payload.history,
+            max_steps=payload.max_steps,
+            allow_actions=payload.allow_actions,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return AgentChatResponse(
+        meeting_id=res["meeting_id"],
+        resolved_meeting_id=res["resolved_meeting_id"],
+        resolved_meeting_title=res["resolved_meeting_title"],
+        message=res["message"],
+        mode=res["mode"],
+        executed_tools=res["executed_tools"],
+        answer=res["answer"],
+        artifacts=res["artifacts"],
+        tool_traces=res["tool_traces"],
+        mutated=res["mutated"],
+        run_log=AgentRunLogRead.model_validate(res["run_log"]) if res.get("run_log") else None,
+    )
+
+
+@router.post("/chat/stream")
+async def agent_chat_stream_endpoint(
+    payload: AgentChatRequest,
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """SSE streaming endpoint for standalone conversational Agent emitting live step progress & final result."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+
+    def _on_step(step_index: int, trace: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(
+            queue.put_nowait,
+            ("step", {"step_index": step_index, "trace": trace}),
+        )
+
+    def _worker() -> None:
+        try:
+            res = agent_service.run_conversational_agent(
+                db,
+                message=payload.message,
+                meeting_id=payload.meeting_id,
+                history=payload.history,
+                max_steps=payload.max_steps,
+                allow_actions=payload.allow_actions,
+                on_step=_on_step,
+            )
+            result_payload = AgentChatResponse(
+                meeting_id=res["meeting_id"],
+                resolved_meeting_id=res["resolved_meeting_id"],
+                resolved_meeting_title=res["resolved_meeting_title"],
+                message=res["message"],
+                mode=res["mode"],
+                executed_tools=res["executed_tools"],
+                answer=res["answer"],
+                artifacts=res["artifacts"],
+                tool_traces=res["tool_traces"],
+                mutated=res["mutated"],
                 run_log=AgentRunLogRead.model_validate(res["run_log"]) if res.get("run_log") else None,
             ).model_dump(mode="json")
             loop.call_soon_threadsafe(queue.put_nowait, ("result", result_payload))

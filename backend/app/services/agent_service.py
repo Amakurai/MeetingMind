@@ -44,6 +44,7 @@ from app.services.minutes_content import apply_text_revision, summary_span
 from app.services.rag_service import (
     get_meeting_rag_context as rag_get_meeting_context,
     invalidate_rag_cache,
+    search_knowledge_with_meta,
 )
 
 logger = logging.getLogger("meetingmind.agent")
@@ -83,6 +84,7 @@ from app.services.agent.sql_sandbox import (
 from app.services.agent.tool_registry import (
     AGENT_TOOL_SCHEMAS,
     TOOL_LABELS,
+    WORKSPACE_EXTRA_TOOL_SCHEMAS,
     get_agent_tool_schemas,
     test_llm_connection,
 )
@@ -2615,6 +2617,569 @@ def run_autonomous_meeting_agent(
         "answer": final_answer,
         "artifacts": artifacts,
         "tool_traces": traces,
+        "run_log": run_log,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Standalone Conversational & Task-Executing AI Agent (Global or Meeting Scope)
+# ---------------------------------------------------------------------------
+_WRITE_AGENT_TOOLS = frozenset(
+    {
+        "organize_transcript",
+        "correct_terminology",
+        "generate_minutes",
+        "extract_action_items",
+        "translate_and_polish",
+        "generate_email_draft",
+    }
+)
+_GLOBAL_SAFE_TOOL_NAMES = frozenset(
+    {"list_workspace_meetings", "retrieve_knowledge", "meeting_sql_agent"}
+)
+_READONLY_MEETING_TOOL_NAMES = frozenset(
+    {"list_workspace_meetings", "search_meeting_transcripts", "retrieve_knowledge", "meeting_sql_agent"}
+)
+
+
+def _list_workspace_meetings_summary(
+    db: Session, query: str = "", limit: int = 10
+) -> tuple[str, list[dict[str, Any]]]:
+    """Return a concise overview of recent workspace meetings for conversational Agent tools."""
+    q = (query or "").strip().lower()
+    cap = max(1, min(25, int(limit or 10)))
+    rows = (
+        db.query(Meeting)
+        .options(
+            selectinload(Meeting.transcripts),
+            joinedload(Meeting.minutes),
+            selectinload(Meeting.action_items),
+        )
+        .order_by(Meeting.updated_at.desc(), Meeting.id.desc())
+        .all()
+    )
+    items: list[dict[str, Any]] = []
+    for m in rows:
+        if q and q not in (m.title or "").lower() and q not in (m.scene_type or "").lower():
+            continue
+        pending_actions = sum(1 for a in m.action_items if a.status == "pending_confirm")
+        items.append(
+            {
+                "id": m.id,
+                "title": m.title,
+                "scene_type": m.scene_type,
+                "status": m.status,
+                "transcript_count": len(m.transcripts),
+                "has_minutes": m.minutes is not None,
+                "action_item_count": len(m.action_items),
+                "pending_action_count": pending_actions,
+            }
+        )
+        if len(items) >= cap:
+            break
+    if not items:
+        return "当前工作区暂无匹配的会议记录。", []
+    status_zh = {
+        "scheduled": "待开始",
+        "in_progress": "进行中",
+        "completed": "已完成",
+        "archived": "已归档",
+    }
+    lines = [
+        f"- **#{it['id']} 《{it['title']}》**（{status_zh.get(str(it['status']), it['status'])} · 转写 {it['transcript_count']} 句 · "
+        f"{'已有纪要' if it['has_minutes'] else '未生成纪要'} · 待办 {it['action_item_count']} 条 / 待确认 {it['pending_action_count']} 条）"
+        for it in items
+    ]
+    return f"共检索到 {len(items)} 场会议：\n" + "\n".join(lines), items
+
+
+def _resolve_mentioned_meeting(db: Session, message: str) -> Meeting | None:
+    """Resolve a meeting explicitly referenced via `#ID` or unambiguous title match in global chat."""
+    text = (message or "").strip()
+    if not text:
+        return None
+    id_match = re.search(r"(?:会议\s*#?|#|ID\s*[=:：]\s*)(\d+)\b", text, re.IGNORECASE)
+    if id_match:
+        mid = int(id_match.group(1))
+        found = db.get(Meeting, mid)
+        if found is not None:
+            return found
+    low = text.lower()
+    quoted = re.findall(r"[《「\"']([^》」\"']{2,80})[》」\"']", text)
+    meetings = db.query(Meeting).order_by(Meeting.updated_at.desc(), Meeting.id.desc()).limit(30).all()
+    for q_title in quoted:
+        ql = q_title.strip().lower()
+        matches = [m for m in meetings if ql in (m.title or "").lower() or (m.title or "").lower() in ql]
+        if len(matches) == 1:
+            return matches[0]
+    direct_matches = [m for m in meetings if len((m.title or "").strip()) >= 4 and m.title.strip().lower() in low]
+    if len(direct_matches) == 1:
+        return direct_matches[0]
+    return None
+
+
+def _is_greeting_or_help(message: str) -> bool:
+    low = (message or "").strip().lower()
+    if not low:
+        return True
+    pure_greetings = {
+        "你好", "您好", "hi", "hello", "hey", "在吗", "在不在", "哈喽", "早上好", "下午好", "晚上好",
+        "help", "帮助", "怎么用", "你是谁", "你能做什么", "你可以做什么", "介绍一下", "功能介绍",
+    }
+    if low.rstrip("？?！!。.") in pure_greetings:
+        return True
+    if len(low) <= 24 and any(
+        k in low for k in ("你能做什么", "你可以做什么", "怎么使用", "你是谁", "能帮我干嘛", "能帮我做什么")
+    ):
+        return True
+    return False
+
+
+def _is_explicit_task_request(message: str) -> bool:
+    low = (message or "").lower()
+    if any(k in low for k in ("全链路", "全流程", "一键闭环", "全部处理", "autopilot", "端到端")):
+        return True
+    action_verbs = ("生成", "提取", "抽取", "整理", "清洗", "纠偏", "修正", "翻译", "润色", "起草", "写一封", "发一封", "帮我做", "执行", "跑一遍", "一键")
+    targets = ("纪要", "待办", "行动项", "转写", "术语", "双语", "英文", "译文", "邮件", "草稿")
+    return any(v in low for v in action_verbs) and any(t in low for t in targets)
+
+
+def _dispatch_conversational_tool(
+    db: Session,
+    meeting: Meeting | None,
+    fn_name: str,
+    fn_args: dict[str, Any],
+    artifacts: dict[str, Any],
+    completed_tools: set[str],
+    allow_actions: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Dispatch read-only global tools or meeting-scoped tools safely."""
+    if fn_name == "list_workspace_meetings":
+        q_arg = str(fn_args.get("query") or "")
+        lim_arg = int(fn_args.get("limit") or 10)
+        summary_txt, items = _list_workspace_meetings_summary(db, query=q_arg, limit=lim_arg)
+        artifacts["meetings_preview"] = items
+        completed_tools.add("list_workspace_meetings")
+        return summary_txt, {"count": len(items), "query": q_arg}
+
+    if not allow_actions and fn_name in _WRITE_AGENT_TOOLS:
+        raise ValueError(f"当前对话为「仅咨询与分析」模式，已阻止执行修改类工具 `{fn_name}`。开启执行权限后可继续。")
+
+    if meeting is None:
+        if fn_name == "retrieve_knowledge":
+            q_arg = str(fn_args.get("query") or "会议纪要 术语 项目资料")
+            k_arg = max(1, min(12, int(fn_args.get("top_k") or 6)))
+            search_res = search_knowledge_with_meta(db, query=q_arg, top_k=k_arg)
+            hits = search_res.get("hits") or []
+            citations = [
+                {
+                    "source_type": h.get("source_type", "project_doc"),
+                    "source_id": h.get("source_id"),
+                    "title": h.get("title", "参考资料"),
+                    "snippet": str(h.get("snippet") or "")[:240],
+                    "score": h.get("score"),
+                }
+                for h in hits[:k_arg]
+            ]
+            artifacts["rag_citations"] = citations
+            completed_tools.add("retrieve_knowledge")
+            preview = "\n".join(f"- [{c['title']}] {c['snippet']}" for c in citations[:5]) or "暂无匹配资料"
+            return f"全局知识库检索命中 {len(citations)} 条资料：\n{preview}", {"hits": len(citations), "query": q_arg}
+
+        if fn_name == "meeting_sql_agent":
+            q_arg = str(fn_args.get("question") or "统计全部会议与待办分布")
+            res = meeting_sql_agent(db, question=q_arg, meeting_id=None)
+            artifacts["sql_result"] = {
+                "sql": res["sql"],
+                "columns": res["columns"],
+                "row_count": res["row_count"],
+                "summary": res["summary"],
+                "rows": res["rows"][:20],
+            }
+            completed_tools.add("meeting_sql_agent")
+            return res["summary"], {"sql": res["sql"], "row_count": res["row_count"]}
+
+        raise ValueError("该操作需要指定目标会议。请先在顶部下拉框选择一场会议，或在对话中指明会议名称或 #ID。")
+
+    return _dispatch_agent_tool(db, meeting, fn_name, fn_args, artifacts, completed_tools=completed_tools)
+
+
+def run_conversational_agent(
+    db: Session,
+    message: str,
+    meeting_id: int | None = None,
+    history: list[dict[str, str]] | None = None,
+    max_steps: int = 6,
+    allow_actions: bool = True,
+    on_step: Callable[[int, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Standalone multi-turn conversational & task-executing Agent supporting both Global Workspace and Meeting scope."""
+    def _emit_step(idx: int, trace: dict[str, Any]) -> None:
+        if on_step is not None:
+            try:
+                on_step(idx, trace)
+            except Exception:
+                pass
+
+    cleaned_message = (message or "").strip()
+    if not cleaned_message:
+        raise ValueError("消息内容不能为空")
+
+    target_meeting: Meeting | None = None
+    if meeting_id is not None:
+        target_meeting = _require_meeting(db, meeting_id)
+    else:
+        target_meeting = _resolve_mentioned_meeting(db, cleaned_message)
+
+    llm_cfg = get_llm_config(db)
+    traces: list[dict[str, Any]] = []
+    executed_tools: list[str] = []
+    completed_tools: set[str] = set()
+    artifacts: dict[str, Any] = {}
+    step_no = 1
+    mode = "offline_conversational"
+    final_answer = ""
+
+    # Select available tool schemas according to scope & allow_actions flag
+    all_schemas = list(WORKSPACE_EXTRA_TOOL_SCHEMAS) + list(AGENT_TOOL_SCHEMAS)
+    if target_meeting is not None:
+        if allow_actions:
+            active_tools = all_schemas
+        else:
+            active_tools = [t for t in all_schemas if t["function"]["name"] in _READONLY_MEETING_TOOL_NAMES]
+    else:
+        active_tools = [t for t in all_schemas if t["function"]["name"] in _GLOBAL_SAFE_TOOL_NAMES]
+
+    if llm_cfg.is_configured:
+        mode = "llm_function_calling"
+        if target_meeting is not None:
+            scope_desc = (
+                f"当前已绑定目标会议：《{target_meeting.title}》（ID={target_meeting.id}，场景={target_meeting.scene_type}，"
+                f"状态={target_meeting.status}，转写 {len(target_meeting.transcripts)} 句，"
+                f"{'已有纪要' if target_meeting.minutes else '尚未生成纪要'}，待办 {len(target_meeting.action_items)} 条）。"
+            )
+        else:
+            scope_desc = (
+                "当前处于【全局工作区模式】（未绑定单场会议）。你可以使用 list_workspace_meetings 查看所有会议、"
+                "retrieve_knowledge 检索 5 大知识源、meeting_sql_agent 执行跨会议只读 SQL 数据分析。"
+                "如果用户要求对某场具体会议执行生成纪要/翻译/邮件等任务，请先列出可选会议并引导用户在顶部选择会议或在对话中说明会议 #ID。"
+            )
+        action_policy = (
+            "当用户只是闲聊、讨论思路、咨询建议或追问细节时，请直接自然对话回答，不要盲目触发写入工具；"
+            "当用户需要查数据或查资料时，调用只读检索/SQL工具；"
+            "当用户明确要求执行处理任务（如整理转写、术语纠偏、生成纪要、提取待办、双语翻译、起草跟进邮件或全流程闭环）时，自主按序调用工具并汇报清晰结果。"
+            if allow_actions
+            else "当前为「仅咨询分析」模式，仅可调用只读检索与分析工具，不可修改会议数据。"
+        )
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "你是 MeetingMind 独立 AI Agent 助手，既可以像伙伴一样自然对话沟通、梳理会议与工作思路，"
+                    "也可以自主调用工具落地执行任务。\n"
+                    f"{scope_desc}\n"
+                    f"{action_policy}\n"
+                    "请始终使用清晰、友好、结构化的中文回复。"
+                ),
+            }
+        ]
+        for turn in (history or [])[-8:]:
+            role = turn.get("role")
+            content = str(turn.get("content") or "").strip()
+            if role in {"user", "assistant"} and content:
+                messages.append({"role": role, "content": content[:1200]})
+        messages.append({"role": "user", "content": cleaned_message})
+
+        executed_keys: set[tuple[str, str]] = set()
+        max_rounds = max(1, min(6, max_steps))
+        for _round in range(max_rounds):
+            plan = llm_service.chat_with_tools(
+                messages=messages,
+                tools=active_tools,
+                db=None,
+                llm_config=llm_cfg,
+            )
+            if plan is None:
+                mode = "offline_conversational"
+                break
+            tool_calls = plan.get("tool_calls") or []
+            if not tool_calls:
+                final_answer = str(plan.get("content") or "").strip()
+                break
+            messages.append(plan["raw_message"])
+            any_new_exec = False
+            for tc in tool_calls:
+                if len(executed_tools) >= max_steps:
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "已达最大工具调用步数上限，请输出总结。"})
+                    continue
+                fn_name = tc["name"]
+                fn_args = tc.get("arguments") or {}
+                call_key = (fn_name, json.dumps(fn_args, ensure_ascii=False, sort_keys=True))
+                if call_key in executed_keys:
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": "该工具已在当前轮次以相同参数执行完毕，请直接给出答复。"}
+                    )
+                    continue
+                executed_keys.add(call_key)
+                any_new_exec = True
+                step_idx = step_no - 1
+                _emit_step(
+                    step_idx,
+                    _make_trace(
+                        step_no,
+                        fn_name,
+                        f"正在执行 {TOOL_LABELS.get(fn_name, fn_name)}...",
+                        1,
+                        status="running",
+                    ),
+                )
+                t_tool = time.perf_counter()
+                try:
+                    fresh_meeting = _require_meeting(db, target_meeting.id) if target_meeting is not None else None
+                    summary_txt, detail_obj = _dispatch_conversational_tool(
+                        db,
+                        fresh_meeting,
+                        fn_name,
+                        fn_args,
+                        artifacts,
+                        completed_tools=completed_tools,
+                        allow_actions=allow_actions,
+                    )
+                    executed_tools.append(fn_name)
+                    trace_brief = summary_txt.splitlines()[0].rstrip("：:")[:120] if summary_txt else "执行完成"
+                    done_trace = _make_trace(
+                        step_no,
+                        fn_name,
+                        trace_brief,
+                        int((time.perf_counter() - t_tool) * 1000),
+                        detail=detail_obj,
+                    )
+                    traces.append(done_trace)
+                    _emit_step(step_idx, done_trace)
+                    step_no += 1
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": summary_txt[:2000]})
+                except Exception as exc:
+                    err_trace = _make_trace(
+                        step_no,
+                        fn_name,
+                        f"工具执行失败：{exc}",
+                        int((time.perf_counter() - t_tool) * 1000),
+                        status="error",
+                    )
+                    traces.append(err_trace)
+                    _emit_step(step_idx, err_trace)
+                    step_no += 1
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": f"执行失败：{exc}"})
+            if not any_new_exec:
+                break
+
+        if mode == "llm_function_calling" and not final_answer:
+            final_answer = (
+                f"已完成 {len(executed_tools)} 项工具调用（{' → '.join(TOOL_LABELS.get(t, t) for t in executed_tools)}），"
+                "结果已同步更新到工作区。"
+                if executed_tools
+                else "我已了解你的需求，请问还需要我继续处理哪项会议任务？"
+            )
+
+    if mode == "offline_conversational":
+        low = cleaned_message.lower()
+
+        def _run_offline_tool(fn_name: str, fn_args: dict[str, Any]) -> tuple[bool, str]:
+            nonlocal step_no
+            step_idx = step_no - 1
+            _emit_step(
+                step_idx,
+                _make_trace(
+                    step_no,
+                    fn_name,
+                    f"正在执行 {TOOL_LABELS.get(fn_name, fn_name)}...",
+                    1,
+                    status="running",
+                ),
+            )
+            t_tool = time.perf_counter()
+            try:
+                fresh_meeting = _require_meeting(db, target_meeting.id) if target_meeting is not None else None
+                summary_txt, detail_obj = _dispatch_conversational_tool(
+                    db,
+                    fresh_meeting,
+                    fn_name,
+                    fn_args,
+                    artifacts,
+                    completed_tools=completed_tools,
+                    allow_actions=allow_actions,
+                )
+                executed_tools.append(fn_name)
+                trace_brief = summary_txt.splitlines()[0].rstrip("：:")[:120] if summary_txt else "执行完成"
+                done_trace = _make_trace(
+                    step_no,
+                    fn_name,
+                    trace_brief,
+                    int((time.perf_counter() - t_tool) * 1000),
+                    detail=detail_obj,
+                )
+                traces.append(done_trace)
+                _emit_step(step_idx, done_trace)
+                step_no += 1
+                return True, summary_txt
+            except Exception as exc:
+                err_trace = _make_trace(
+                    step_no,
+                    fn_name,
+                    f"执行受限：{exc}",
+                    int((time.perf_counter() - t_tool) * 1000),
+                    status="error",
+                )
+                traces.append(err_trace)
+                _emit_step(step_idx, err_trace)
+                step_no += 1
+                return False, str(exc)
+
+        if _is_greeting_or_help(cleaned_message):
+            if target_meeting is not None:
+                final_answer = (
+                    f"你好！我是 **MeetingMind AI Agent**，当前已连接会议 **《{target_meeting.title}》**（#{target_meeting.id}）。\n\n"
+                    "你可以直接用自然语言和我沟通，例如：\n"
+                    "- **一键执行任务**：说「一键全流程闭环」「生成会议纪要并提取待办」「翻译成双语并起草跟进邮件」\n"
+                    "- **追问会议细节**：说「总结本次会议的核心决议和风险点」「查找关于预算/排期的发言」\n"
+                    "- **跨库分析**：说「统计全部未确认的待办事项」「检索知识库相关术语和历史方案」\n\n"
+                    "当前处于离线规则引擎模式；如需开启多轮自由对话与大模型自主推理，可在左侧 **模型与设置** 填入 API Key。"
+                )
+            else:
+                final_answer = (
+                    "你好！我是 **MeetingMind AI Agent**，当前处于 **全局工作区模式**。\n\n"
+                    "你可以直接和我交流或下达任务：\n"
+                    "- **全局盘点与统计**：「查看最近的会议进展」「统计所有待确认和高优先级待办」「各会议室使用情况如何」\n"
+                    "- **知识库检索**：「检索知识库中关于扫码入库/项目架构的资料和术语」\n"
+                    "- **单场会议执行**：在上方下拉框选择一场会议（或在对话里提到会议 `#ID` / 名称），即可直接让我生成纪要、翻译双语、抽取待办或起草跟进邮件。\n\n"
+                    "提示：在左侧 **模型与设置** 配置 DeepSeek / OpenAI 等大模型后，可解锁更自然的多轮对话与 Function-Calling 自主规划。"
+                )
+        elif any(
+            k in low
+            for k in (
+                "有哪些会议",
+                "最近会议",
+                "最近的会议",
+                "会议列表",
+                "会议清单",
+                "列出会议",
+                "列出最近",
+                "会议进展",
+                "几场会议",
+                "全部会议",
+            )
+        ):
+            ok, summary_txt = _run_offline_tool("list_workspace_meetings", {"limit": 10})
+            final_answer = summary_txt if ok else f"获取会议列表失败：{summary_txt}"
+        elif _is_explicit_task_request(cleaned_message):
+            if target_meeting is None:
+                ok_list, list_txt = _run_offline_tool("list_workspace_meetings", {"limit": 8})
+                final_answer = (
+                    "你下达的是一项面向单场会议的执行任务，但当前处于 **全局工作区模式**，尚未指定目标会议。\n\n"
+                    "请先在上方 **目标范围** 下拉框中选中一场会议，或在消息中注明会议 `#ID`（例如：「帮我把会议 #1 生成纪要并起草邮件」）。\n\n"
+                    + (list_txt if ok_list else "")
+                )
+            elif not allow_actions:
+                final_answer = (
+                    f"当前对话已开启 **仅咨询分析模式**，暂不直接修改会议《{target_meeting.title}》的数据。"
+                    "如需让我自动执行生成纪要、双语翻译或起草邮件，请开启「允许执行任务」开关后再试。"
+                )
+            else:
+                planned = _plan_offline_autonomous_tools(cleaned_message, target_meeting)[:max_steps]
+                summaries: list[str] = []
+                for fn_name, fn_args in planned:
+                    ok, out_txt = _run_offline_tool(fn_name, fn_args)
+                    label = TOOL_LABELS.get(fn_name, fn_name)
+                    summaries.append(f"- **{label}**：{out_txt if ok else f'执行受限（{out_txt}）'}")
+                final_answer = (
+                    f"已针对会议 **《{target_meeting.title}》** 完成以下任务调度：\n"
+                    + "\n".join(summaries)
+                    + "\n\n你可以点击下方「前往工作台查看」检查产出，或继续告诉我下一步需要调整的内容。"
+                )
+        elif _should_trigger_sql(cleaned_message) or "sql" in low:
+            ok, out_txt = _run_offline_tool("meeting_sql_agent", {"question": cleaned_message})
+            if ok:
+                sql_art = artifacts.get("sql_result") or {}
+                rows_preview = sql_art.get("rows") or []
+                lines = [f"已完成跨会议只读 SQL 分析：\n\n**结论摘要**：{out_txt}"]
+                if rows_preview:
+                    lines.append("\n**查询明细（前 8 行）**：")
+                    for row in rows_preview[:8]:
+                        if isinstance(row, dict):
+                            pairs = " · ".join(f"{k}: {v}" for k, v in row.items())
+                            lines.append(f"- {pairs}")
+                final_answer = "\n".join(lines)
+            else:
+                final_answer = f"SQL 分析未完成：{out_txt}"
+        elif target_meeting is not None:
+            _run_offline_tool("search_meeting_transcripts", {"query": cleaned_message, "top_k": 5})
+            _run_offline_tool("retrieve_knowledge", {"query": cleaned_message, "top_k": 5})
+            minutes_data: Optional[dict[str, Any]] = None
+            if target_meeting.minutes:
+                summary, decs, rsks = _minutes_highlights(db, target_meeting.minutes)
+                minutes_data = {"title": target_meeting.minutes.title, "summary": summary, "decisions": decs, "risks": rsks}
+            action_dicts = [
+                {
+                    "title": a.title,
+                    "assignee_name": a.assignee_name,
+                    "due_date": a.due_date,
+                    "priority": a.priority,
+                    "status": a.status,
+                }
+                for a in target_meeting.action_items
+            ]
+            final_answer = llm_service.compose_offline_qa_answer(
+                meeting_title=target_meeting.title,
+                question=cleaned_message,
+                transcript_hits=artifacts.get("transcript_hits") or [],
+                minutes_data=minutes_data,
+                rag_hits=artifacts.get("rag_citations") or [],
+                sql_result=artifacts.get("sql_result"),
+                action_items=action_dicts,
+            )
+        else:
+            ok_rag, rag_txt = _run_offline_tool("retrieve_knowledge", {"query": cleaned_message, "top_k": 6})
+            rag_cits = artifacts.get("rag_citations") or []
+            if ok_rag and rag_cits:
+                lines = [f"我在全局知识库中为你检索到 **{len(rag_cits)}** 条相关参考资料：\n"]
+                for idx, cit in enumerate(rag_cits[:5], 1):
+                    lines.append(f"{idx}. **{cit['title']}**：{cit['snippet']}")
+                lines.append("\n如需深入分析某场会议或执行任务，可在上方选择目标会议继续对话。")
+                final_answer = "\n".join(lines)
+            else:
+                ok_list, list_txt = _run_offline_tool("list_workspace_meetings", {"limit": 6})
+                final_answer = (
+                    f"针对「{cleaned_message[:80]}」，全局知识库暂未命中直接资料。\n\n"
+                    "你可以尝试：\n"
+                    "1. 询问结构化统计问题（如「统计待确认待办」「各会议室使用次数」）\n"
+                    "2. 在顶部选择一场具体会议，让我检索原话转写或执行纪要/翻译/邮件任务\n\n"
+                    + (list_txt if ok_list else "")
+                )
+
+    mutated = any(t in _WRITE_AGENT_TOOLS for t in executed_tools)
+    resolved_mid = target_meeting.id if target_meeting is not None else None
+    resolved_title = target_meeting.title if target_meeting is not None else None
+
+    run_log = _record_agent_run(
+        db,
+        meeting_id=resolved_mid,
+        task_type="agent_chat",
+        status="completed",
+        input_summary=cleaned_message[:300],
+        output_summary=final_answer[:300],
+        tool_traces=traces,
+    )
+    return {
+        "meeting_id": meeting_id,
+        "resolved_meeting_id": resolved_mid,
+        "resolved_meeting_title": resolved_title,
+        "message": cleaned_message,
+        "mode": mode,
+        "executed_tools": executed_tools,
+        "answer": final_answer,
+        "artifacts": artifacts,
+        "tool_traces": traces,
+        "mutated": mutated,
         "run_log": run_log,
     }
 

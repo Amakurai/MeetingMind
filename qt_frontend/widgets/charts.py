@@ -35,10 +35,10 @@ class DonutChartWidget(QWidget):
         t = palette_tokens()
 
         w, h = self.width(), self.height()
-        ring_d = min(h - 16, 120)
-        ring_x = 12
+        ring_d = min(h - 16, 104)
+        ring_x = 10
         ring_y = (h - ring_d) // 2
-        stroke = 14
+        stroke = 13
         rect = QRectF(ring_x + stroke / 2, ring_y + stroke / 2, ring_d - stroke, ring_d - stroke)
 
         total = sum(c for _, c, _ in self._items)
@@ -77,8 +77,10 @@ class DonutChartWidget(QWidget):
         )
 
         # Right-hand tabular legend
-        lx = ring_x + ring_d + 22
-        lw = max(80, w - lx - 10)
+        lx = ring_x + ring_d + 14
+        lw = max(110, w - lx - 8)
+        val_w = 58
+        label_w = max(56, lw - 14 - val_w - 6)
         row_h = 26
         total_legend_h = max(1, len(self._items)) * row_h
         ly = max(8, (h - total_legend_h) // 2)
@@ -91,17 +93,18 @@ class DonutChartWidget(QWidget):
 
             painter.setPen(QColor(t["text"]))
             painter.setFont(QFont("Microsoft YaHei UI", 9))
+            elided = painter.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, int(label_w))
             painter.drawText(
-                QRectF(lx + 15, y, lw - 62, row_h),
+                QRectF(lx + 15, y, label_w, row_h),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                label,
+                elided,
             )
 
             pct = int(round((count / total) * 100)) if total > 0 else 0
             painter.setPen(QColor(t["text_secondary"]))
             painter.setFont(QFont("Cascadia Code", 9))
             painter.drawText(
-                QRectF(lx + lw - 62, y, 62, row_h),
+                QRectF(lx + lw - val_w, y, val_w, row_h),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                 f"{count} ({pct}%)",
             )

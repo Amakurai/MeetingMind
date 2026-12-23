@@ -92,3 +92,32 @@ def test_user_guide_sections_and_navigation(qtbot):
     assert not guide.next.isEnabled() and guide.prev.isEnabled()
     assert "F1" in guide.action.text()
     guide.close()
+
+
+def test_read_cards_supports_alias_headings_and_structured_json_fallback():
+    from qt_frontend.minutes_editor import apply_cards, read_cards, revision_fields
+
+    body = (
+        "# 高级后端开发工程师终面评估纪要\n\n"
+        "## 执行摘要\n候选人表现扎实。\n\n"
+        "## 待核查项\n- 核实离职交接周期。\n"
+    )
+    original = {
+        "title": "高级后端开发工程师终面评估纪要",
+        "summary": "候选人表现扎实。",
+        "markdown_content": body,
+        "sections_json": json.dumps([{"title": "一、技术深度", "bullets": ["分库分表改造"]}], ensure_ascii=False),
+        "decisions_json": json.dumps(["一致通过技术终面"], ensure_ascii=False),
+        "risks_json": json.dumps(["核实离职交接周期"], ensure_ascii=False),
+    }
+    cards = read_cards(body, original)
+    assert "一、技术深度" in cards["sections"]
+    assert "分库分表改造" in cards["sections"]
+    assert cards["decisions"] == "一致通过技术终面"
+    assert cards["risks"] == "核实离职交接周期。"
+    # Editing only summary leaves markdown structure untouched and keeps decisions_json intact.
+    updated = apply_cards(body, cards, {**cards, "summary": "候选人表现非常扎实。"})
+    assert updated == body.replace("候选人表现扎实。", "候选人表现非常扎实。")
+    payload = revision_fields(updated, original)
+    assert payload["summary"] == "候选人表现非常扎实。"
+    assert payload["decisions_json"] == original["decisions_json"]

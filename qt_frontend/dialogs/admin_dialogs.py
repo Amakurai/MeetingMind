@@ -176,36 +176,110 @@ class _ParticipantEditDialog(MessageBoxBase):
 
 
 class _MinutesReviewDialog(MessageBoxBase):
-    def __init__(self, doc: dict[str, Any], parent: QWidget | None = None) -> None:
+    """Create or edit/review a meeting minutes document inside Admin Management."""
+
+    def __init__(
+        self,
+        doc: dict[str, Any] | None,
+        parent: QWidget | None = None,
+        *,
+        meetings: list[dict[str, Any]] | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel(f"纪要审阅与发布 — {doc.get('title', '')}", self))
-        row = QHBoxLayout()
-        row.addWidget(CaptionLabel("流转状态：", self))
+        self._doc = doc
+        is_edit = doc is not None
+        self.viewLayout.addWidget(
+            SubtitleLabel(
+                f"编辑与审阅纪要 — {doc.get('title', '')}" if is_edit else "新建会议纪要",
+                self,
+            )
+        )
+
+        form = QFormLayout()
+        self.meeting_combo = ComboBox(self)
+        if not is_edit:
+            for m in meetings or []:
+                self.meeting_combo.addItem(
+                    f"#{m['id']}  {m.get('title') or ''}",
+                    userData=int(m["id"]),
+                )
+            self.meeting_combo.currentIndexChanged.connect(self._sync_default_title)
+            form.addRow("所属会议 *", self.meeting_combo)
+
+        self.title_edit = LineEdit(self)
+        self.title_edit.setPlaceholderText("例如：Q3 项目评审会议纪要")
         self.status_combo = ComboBox(self)
         for c, l in MINUTES_STATUS_LABELS.items():
             self.status_combo.addItem(l, userData=c)
-        for i in range(self.status_combo.count()):
-            if self.status_combo.itemData(i) == doc.get("status"):
-                self.status_combo.setCurrentIndex(i)
-                break
-        row.addWidget(self.status_combo)
-        row.addStretch(1)
-        row.addWidget(CaptionLabel(f"当前版本 v{doc.get('current_version', 1)}", self))
-        self.viewLayout.addLayout(row)
 
-        browser = QTextBrowser(self)
-        browser.setObjectName("MarkdownViewer")
-        browser.setMinimumHeight(200)
-        browser.setHtml(render_markdown_html(str(doc.get("markdown_content") or "")))
-        self.viewLayout.addWidget(browser)
+        self.summary_edit = PlainTextEdit(self)
+        self.summary_edit.setPlaceholderText("填写会议核心摘要…")
+        self.summary_edit.setFixedHeight(74)
 
-        self.yesButton.setText("更新状态")
-        self.cancelButton.setText("关闭")
+        self.md_edit = PlainTextEdit(self)
+        self.md_edit.setPlaceholderText("填写或修订 Markdown 格式会议纪要正文…")
+        self.md_edit.setMinimumHeight(180)
+
+        form.addRow("纪要标题 *", self.title_edit)
+        form.addRow("流转状态", self.status_combo)
+        form.addRow("核心摘要", self.summary_edit)
+        form.addRow("纪要正文", self.md_edit)
+        self.viewLayout.addLayout(form)
+
+        if is_edit and doc is not None:
+            self.title_edit.setText(str(doc.get("title") or ""))
+            self.summary_edit.setPlainText(str(doc.get("summary") or ""))
+            self.md_edit.setPlainText(str(doc.get("markdown_content") or ""))
+            for i in range(self.status_combo.count()):
+                if self.status_combo.itemData(i) == doc.get("status"):
+                    self.status_combo.setCurrentIndex(i)
+                    break
+            meeting_label = doc.get("meeting_title") or f"会议 #{doc.get('meeting_id')}"
+            ver_hint = CaptionLabel(
+                f"当前版本：v{doc.get('current_version', 1)} · 所属会议：{meeting_label}"
+                "（保存正文变更将自动递增版本号）",
+                self,
+            )
+            ver_hint.setWordWrap(True)
+            self.viewLayout.addWidget(ver_hint)
+        else:
+            self._sync_default_title()
+
+        self.yesButton.setText("保存纪要" if is_edit else "创建纪要")
+        self.cancelButton.setText("取消")
         self.widget.setMinimumWidth(680)
         apply_dialog_qss(self.widget)
 
+    def _sync_default_title(self) -> None:
+        if self._doc is not None:
+            return
+        if self.title_edit.text().strip():
+            return
+        txt = self.meeting_combo.currentText()
+        if "  " in txt:
+            self.title_edit.setText(f"{txt.split('  ', 1)[1].strip()} - 会议纪要")
+
+    def validate(self) -> bool:
+        if not self.title_edit.text().strip():
+            return False
+        if self._doc is None and self.meeting_combo.currentData() is None:
+            return False
+        return True
+
     def selected_status(self) -> str:
         return str(self.status_combo.currentData() or "draft")
+
+    def get_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "title": self.title_edit.text().strip(),
+            "summary": self.summary_edit.toPlainText().strip(),
+            "markdown_content": self.md_edit.toPlainText(),
+            "status": self.selected_status(),
+            "change_note": "后台管理维护纪要",
+        }
+        if self._doc is None:
+            payload["meeting_id"] = int(self.meeting_combo.currentData())
+        return payload
 
 
 class _AdminActionEditDialog(MessageBoxBase):
