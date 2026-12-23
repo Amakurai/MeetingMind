@@ -514,112 +514,40 @@ def test_wal_backup_failure_does_not_raw_copy_database(
     assert not dest.exists() or dest.read_bytes() != src.read_bytes()
 
 
-def test_owned_browser_process_is_terminated_then_killed_on_timeout() -> None:
+def test_desktop_parse_args_rejects_removed_web_mode_flags() -> None:
     import desktop_app
 
-    class _Proc:
-        def __init__(self) -> None:
-            self.terminated = 0
-            self.killed = 0
-            self.waits: list[float | None] = []
+    args = desktop_app.parse_args(["--portable", "--port", "0", "--debug"])
+    assert args.portable is True
+    assert args.port == 0
+    assert args.debug is True
+    assert not hasattr(args, "browser")
+    assert not hasattr(args, "webview")
 
-        def poll(self) -> None:
-            return None
-
-        def terminate(self) -> None:
-            self.terminated += 1
-
-        def kill(self) -> None:
-            self.killed += 1
-
-        def wait(self, timeout: float | None = None) -> int:
-            self.waits.append(timeout)
-            if len(self.waits) == 1:
-                raise subprocess.TimeoutExpired("browser", timeout)
-            return 0
-
-    proc = _Proc()
-    desktop_app._stop_owned_browser_process(proc, logging.getLogger("test.qt-review"))  # type: ignore[arg-type]
-    assert proc.terminated == 1 and proc.killed == 1
-    assert proc.waits == [3.0, 2.0]
+    for removed_flag in ("--browser", "--webview"):
+        with pytest.raises(SystemExit):
+            desktop_app.parse_args([removed_flag])
 
 
-def test_browser_tray_exit_invokes_owned_process_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_single_instance_window_matcher_excludes_browsers_and_accepts_client() -> None:
     import desktop_app
 
-    class _FakeProc:
-        returncode = 0
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-    proc = _FakeProc()
-    stopped: list[Any] = []
-    monkeypatch.setattr(
-        desktop_app,
-        "_launch_browser_app_window",
-        lambda *_a, **_k: proc,
-    )
-    monkeypatch.setattr(desktop_app, "get_asset_path", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        desktop_app,
-        "_stop_owned_browser_process",
-        lambda p, _logger, **_k: stopped.append(p),
-    )
-
-    class _Menu:
-        SEPARATOR = object()
-
-        def __init__(self, *items: Any) -> None:
-            self.items = items
-
-    fake_pystray = types.ModuleType("pystray")
-    fake_pystray.Menu = _Menu  # type: ignore[attr-defined]
-    fake_pystray.MenuItem = lambda *a, **k: (a, k)  # type: ignore[attr-defined]
-
-    class _Icon:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        def run(self) -> None:
-            return None
-
-        def stop(self) -> None:
-            return None
-
-    fake_pystray.Icon = _Icon  # type: ignore[attr-defined]
-    fake_image = types.ModuleType("PIL.Image")
-
-    class _Image:
-        @staticmethod
-        def new(*_a: Any, **_k: Any) -> object:
-            return object()
-
-    fake_image.new = _Image.new  # type: ignore[attr-defined]
-    fake_image_draw = types.ModuleType("PIL.ImageDraw")
-
-    class _Draw:
-        @staticmethod
-        def Draw(_img: object) -> Any:
-            return types.SimpleNamespace(ellipse=lambda *_a, **_k: None)
-
-    fake_image_draw.Draw = _Draw.Draw  # type: ignore[attr-defined]
-    fake_pil = types.ModuleType("PIL")
-    fake_pil.Image = fake_image  # type: ignore[attr-defined]
-    fake_pil.ImageDraw = fake_image_draw  # type: ignore[attr-defined]
-    fake_image.ImageDraw = fake_image_draw  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "pystray", fake_pystray)
-    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
-    monkeypatch.setitem(sys.modules, "PIL.Image", fake_image)
-    monkeypatch.setitem(sys.modules, "PIL.ImageDraw", fake_image_draw)
-
-    desktop_app._run_browser_tray_mode(
-        "http://127.0.0.1:9/",
-        Path("."),
-        Path("."),
-        logging.getLogger("test.qt-review"),
-    )
-    assert stopped == [proc]
+    assert desktop_app._is_meetingmind_window(
+        desktop_app.APP_WINDOW_TITLE,
+        r"C:\Apps\MeetingMind\MeetingMind.exe",
+    ) is True
+    assert desktop_app._is_meetingmind_window(
+        "MeetingMind — 沙箱模式",
+        r"C:\Python312\python.exe",
+    ) is True
+    assert desktop_app._is_meetingmind_window(
+        desktop_app.APP_WINDOW_TITLE,
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    ) is False
+    assert desktop_app._is_meetingmind_window(
+        "MeetingMind — 文档",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ) is False
 
 
 def test_live_transcript_updates_are_incremental_and_preserve_drafts(qtbot, monkeypatch: pytest.MonkeyPatch) -> None:

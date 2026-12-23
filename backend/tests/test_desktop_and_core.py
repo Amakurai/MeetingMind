@@ -1,4 +1,4 @@
-"""Tests for PyInstaller EXE readiness, SPA static serving, SQLite tuning, audio hygiene, and WS session lifecycle."""
+"""Tests for PyInstaller EXE readiness, route 404 guards, SQLite tuning, audio hygiene, and WS session lifecycle."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from app.core.config import (
     get_bundled_demo_wavs_dir,
     get_data_root,
     get_database_url,
-    get_frontend_dist_dir,
     is_frozen,
     settings,
 )
@@ -42,28 +41,16 @@ def _create_meeting(client: TestClient, title: str = "桌面版测试会议") ->
 
 
 # ---------------------------------------------------------------------------
-# 1. Single-Origin SPA Static Serving, /api 404, Path Traversal & JSON / Compat
+# 1. Unmatched /api, /ws & Path-Traversal JSON 404 Guard + JSON Root Compat
 # ---------------------------------------------------------------------------
-def test_spa_static_serving_fallback_and_traversal_guard(
+def test_unmatched_api_ws_and_traversal_routes_return_json_404(
     tmp_path: Path,
     test_db_env: dict[str, Any],
 ) -> None:
-    dist_dir = tmp_path / "frontend_dist"
-    assets_dir = dist_dir / "assets"
-    assets_dir.mkdir(parents=True, exist_ok=True)
-
-    (dist_dir / "index.html").write_text(
-        "<!doctype html><html><body><div id='root'>MeetingMind SPA</div></body></html>",
-        encoding="utf-8",
-    )
-    (dist_dir / "favicon.svg").write_text("<svg>icon</svg>", encoding="utf-8")
-    (assets_dir / "main.js").write_text("console.log('meetingmind');", encoding="utf-8")
-
-    # Sensitive sibling file outside dist_dir that must NEVER be readable via HTTP
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("TOP_SECRET_DATA", encoding="utf-8")
 
-    spa_app = app_main.create_app(serve_frontend=True, frontend_dist_dir=dist_dir)
+    api_app = app_main.create_app()
     session_factory = test_db_env["session_factory"]
 
     def _override_get_db() -> Generator[Session, None, None]:
@@ -73,62 +60,31 @@ def test_spa_static_serving_fallback_and_traversal_guard(
         finally:
             db.close()
 
-    spa_app.dependency_overrides[get_db] = _override_get_db
+    api_app.dependency_overrides[get_db] = _override_get_db
 
-    with TestClient(spa_app) as spa_client:
-        # Root serves SPA index.html with no-cache
-        r_root = spa_client.get("/")
+    with TestClient(api_app) as api_client:
+        r_root = api_client.get("/")
         assert r_root.status_code == 200
-        assert "MeetingMind SPA" in r_root.text
-        assert "no-cache" in r_root.headers.get("cache-control", "")
+        assert r_root.json()["version"] == settings.app_version
 
-        # Bundled /assets/* files serve directly
-        r_asset = spa_client.get("/assets/main.js")
-        assert r_asset.status_code == 200
-        assert "meetingmind" in r_asset.text
-
-        # Direct root static file serves directly
-        r_fav = spa_client.get("/favicon.svg")
-        assert r_fav.status_code == 200
-        assert "<svg>icon</svg>" in r_fav.text
-
-        # Arbitrary client-side SPA route falls back to index.html
-        r_spa = spa_client.get("/workbench/meetings/123")
-        assert r_spa.status_code == 200
-        assert "MeetingMind SPA" in r_spa.text
-
-        # Unmatched /api/* and /ws/* MUST return JSON 404 (never index.html)
-        r_api_404 = spa_client.get("/api/nonexistent-endpoint")
-        assert r_api_404.status_code == 404
-        assert "MeetingMind SPA" not in r_api_404.text
-        assert "detail" in r_api_404.json()
-
-        r_ws_404 = spa_client.get("/ws/unknown/channel")
-        assert r_ws_404.status_code == 404
-        assert "MeetingMind SPA" not in r_ws_404.text
-
-        # Valid API routes continue working normally
-        r_health = spa_client.get("/api/health")
+        r_health = api_client.get("/api/health")
         assert r_health.status_code == 200
         assert r_health.json()["status"] == "ok"
 
-        # Path traversal attacks (encoded to bypass httpx client-side URL normalization) MUST return 404
-        for bad_path in (
+        for missing_path in (
+            "/api/nonexistent-endpoint",
+            "/ws/unknown/channel",
             "/..%2Fsecret.txt",
             "/%2e%2e/secret.txt",
             "/..%5csecret.txt",
             "/sub/%2e%2e/%2e%2e/secret.txt",
         ):
-            r_bad = spa_client.get(bad_path)
-            assert "TOP_SECRET_DATA" not in r_bad.text
-            assert r_bad.status_code == 404, f"Expected 404 for {bad_path}, got {r_bad.status_code}"
+            resp = api_client.get(missing_path)
+            assert "TOP_SECRET_DATA" not in resp.text
+            assert resp.status_code == 404, f"Expected 404 for {missing_path}, got {resp.status_code}"
+            assert "detail" in resp.json()
 
-        # Even client-normalized traversal paths must never leak sibling files
-        for norm_path in ("/../secret.txt", "/assets/../../secret.txt"):
-            r_norm = spa_client.get(norm_path)
-            assert "TOP_SECRET_DATA" not in r_norm.text
-
-    spa_app.dependency_overrides.clear()
+    api_app.dependency_overrides.clear()
 
 
 def test_default_api_root_json_compatibility(client: TestClient) -> None:
@@ -183,7 +139,7 @@ def test_audio_playback_inline_header_and_range_request(
     assert "audio/wav" in audio_resp.headers.get("content-type", "")
     assert audio_resp.content == sample_wav_bytes
 
-    # Verify HTTP Range request works for <audio> seeking in WebView2
+    # Verify HTTP Range request works for audio seeking in desktop playback
     range_resp = client.get(
         f"/api/meetings/{mid}/audio",
         headers={"Range": "bytes=0-43"},
@@ -336,7 +292,7 @@ def test_websocket_does_not_hold_db_session_open_while_idle(
             db.close()
             stats["active"] -= 1
 
-    app_instance = app_main.create_app(serve_frontend=False)
+    app_instance = app_main.create_app()
     app_instance.dependency_overrides[get_db] = _tracked_get_db
 
     with TestClient(app_instance) as tracked_client:
@@ -403,7 +359,6 @@ def test_frozen_config_path_helpers(
 
     assert is_frozen() is True
     assert get_bundle_dir() == fake_meipass.resolve()
-    assert get_frontend_dist_dir() == fake_meipass.resolve() / "frontend_dist"
     assert get_bundled_demo_wavs_dir() == fake_meipass.resolve() / "demo_wavs"
     assert get_data_root() == (fake_localappdata / "MeetingMind").resolve()
 

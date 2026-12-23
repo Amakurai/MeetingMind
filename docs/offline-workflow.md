@@ -26,7 +26,7 @@
 
 ## 构建与本地模型准备
 
-Windows 构建环境采用 Python 3.12 x64 与 Node.js 24：
+Windows 构建环境采用 Python 3.12 x64：
 
 ```powershell
 .\build_exe.ps1 -Mode onedir -OfflineASR -OfflineTranslation

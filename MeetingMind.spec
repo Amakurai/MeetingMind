@@ -18,7 +18,6 @@ from PyInstaller.utils.hooks import (
 
 PROJECT_ROOT = Path(SPECPATH).resolve()
 BACKEND_DIR = PROJECT_ROOT / "backend"
-FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 ASSETS_DIR = PROJECT_ROOT / "assets"
 UPLOADS_DIR = BACKEND_DIR / "uploads"
 
@@ -32,8 +31,6 @@ if os.environ.get("MEETINGMIND_BUILD_DEMO") == "1":
     marker_path = Path(tempfile.gettempdir()) / "MeetingMind-Sandbox.marker"
     marker_path.write_text("sandbox\n", encoding="utf-8")
     datas.append((str(marker_path), "."))
-if (FRONTEND_DIST_DIR / "index.html").is_file():
-    datas.append((str(FRONTEND_DIST_DIR), "frontend_dist"))
 
 # Bundle pre-synthesized demo WAV recordings (exclude user uploads!)
 if UPLOADS_DIR.is_dir():
@@ -180,14 +177,6 @@ hiddenimports = [
     "qfluentwidgets",
     "qframelesswindow",
     "darkdetect",
-    # Optional browser-tray fallback helpers
-    "pystray",
-    "pystray._win32",
-    "PIL",
-    "PIL.Image",
-    "PIL.ImageDraw",
-    "PIL.IcoImagePlugin",
-    "PIL.PngImagePlugin",
     "win32api",
     "win32con",
     "win32gui",

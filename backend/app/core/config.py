@@ -86,16 +86,6 @@ def get_data_root() -> Path:
     return BACKEND_DIR
 
 
-def get_frontend_dist_dir() -> Path:
-    """Return path to built React/Vite frontend static assets."""
-    env_dist = os.getenv("MEETINGMIND_FRONTEND_DIST", "").strip()
-    if env_dist:
-        return Path(env_dist).expanduser().resolve()
-    if is_frozen():
-        return get_bundle_dir() / "frontend_dist"
-    return PROJECT_ROOT / "frontend" / "dist"
-
-
 def get_bundled_demo_wavs_dir() -> Path:
     """Return path to pre-bundled read-only demo WAV assets (when packaged or present in repo)."""
     if is_frozen():
@@ -204,10 +194,8 @@ def _default_cors_origins() -> list[str]:
     if env_origins:
         return [o.strip() for o in env_origins.split(",") if o.strip()]
     return [
-        "http://127.0.0.1:15173",
-        "http://localhost:15173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
+        "http://127.0.0.1:18080",
+        "http://localhost:18080",
     ]
 
 
@@ -224,15 +212,11 @@ class Settings:
     desktop_mode: bool = field(
         default_factory=lambda: is_frozen() or _env_bool("MEETINGMIND_DESKTOP_MODE", False)
     )
-    serve_frontend: bool = field(
-        default_factory=lambda: is_frozen() or _env_bool("MEETINGMIND_SERVE_FRONTEND", False)
-    )
     max_audio_upload_mb: int = field(
         default_factory=lambda: max(1, _env_int("MEETINGMIND_MAX_AUDIO_UPLOAD_MB", 200))
     )
     backend_host: str = field(default_factory=lambda: os.getenv("MEETINGMIND_HOST") or "127.0.0.1")
     backend_port: int = field(default_factory=lambda: _env_int("MEETINGMIND_PORT", 18080))
-    frontend_port: int = field(default_factory=lambda: _env_int("MEETINGMIND_FRONTEND_PORT", 15173))
     database_url: URL | str = field(default_factory=_default_database_url)
     llm_api_key: str = field(
         default_factory=lambda: os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or ""

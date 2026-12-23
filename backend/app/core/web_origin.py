@@ -13,18 +13,18 @@ from urllib.parse import urlsplit
 
 SAFE_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
-DEFAULT_LOCAL_PORTS: frozenset[int] = frozenset({5173, 15173})
+DEFAULT_LOCAL_PORTS: frozenset[int] = frozenset({18080})
 
 
-def local_allowed_ports(backend_port: int, frontend_port: int) -> frozenset[int]:
-    ports = set(DEFAULT_LOCAL_PORTS)
-    for value in (backend_port, frontend_port):
+def local_allowed_ports(*ports: int) -> frozenset[int]:
+    allowed = set(DEFAULT_LOCAL_PORTS)
+    for value in ports:
         try:
             if value:
-                ports.add(int(value))
+                allowed.add(int(value))
         except (TypeError, ValueError):
             continue
-    return frozenset(ports)
+    return frozenset(allowed)
 
 
 def local_origin_regex(ports: Iterable[int]) -> str:

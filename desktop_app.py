@@ -1,32 +1,26 @@
 """MeetingMind Unified Single-Process Desktop Application Entrypoint.
 
-Embeds the FastAPI + SQLite backend inside a single native Windows 11 desktop process
-powered by PyQt6 + Fluent Design (`qt_frontend/`), with optional `--webview` (pywebview)
-and `--browser` (Edge/Chrome `--app=` + system tray) fallback modes.
+Embeds the FastAPI + SQLite/MySQL backend inside a single native Windows 11 desktop process
+powered by PyQt6 + Fluent Design (`qt_frontend/`).
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
-import inspect
 import json
 import logging
 import os
 import re
 import socket
-import sqlite3
-import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from collections.abc import Callable
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 APP_WINDOW_TITLE = "MeetingMind — 智能会议纪要与同传工作台"
 SINGLE_INSTANCE_MUTEX_GLOBAL = "Global\\MeetingMindDesktopSingleInstanceMutex"
@@ -354,220 +348,6 @@ def _configure_logging(logs_dir: Path, debug: bool = False) -> tuple[logging.Log
     return desktop_logger, uvicorn_log_config
 
 
-def _sanitize_filename(filename: str, fallback: str = "export.txt") -> str:
-    base = Path(str(filename or fallback)).name
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base).strip(" .")
-    return cleaned or fallback
-
-
-def _file_types_for(filename: str) -> tuple[str, ...]:
-    ext = Path(filename).suffix.lower()
-    mapping = {
-        ".md": "Markdown 文档 (*.md)",
-        ".html": "HTML 报告 (*.html)",
-        ".htm": "HTML 报告 (*.htm)",
-        ".srt": "SRT 字幕文件 (*.srt)",
-        ".txt": "纯文本文件 (*.txt)",
-        ".json": "JSON 数据 (*.json)",
-        ".wav": "WAV 音频 (*.wav)",
-        ".mp3": "MP3 音频 (*.mp3)",
-        ".db": "SQLite 数据库 (*.db)",
-        ".csv": "CSV 表格 (*.csv)",
-    }
-    label = mapping.get(ext)
-    if label:
-        return (label, "所有文件 (*.*)")
-    return ("所有文件 (*.*)",)
-
-
-def _extract_dialog_path(result: Any) -> str | None:
-    if not result:
-        return None
-    if isinstance(result, (list, tuple)):
-        if not result:
-            return None
-        first = result[0]
-        return str(first) if first else None
-    text = str(result).strip()
-    return text or None
-
-
-class DesktopBridge:
-    """JS-to-Python native bridge exposed to frontend as `window.pywebview.api`.
-
-    NOTE: Keep all internal state prefixed with `_` so pywebview does not attempt
-    to introspect or serialize internal Window/Path objects across the JS bridge.
-    """
-
-    def __init__(
-        self,
-        *,
-        port: int,
-        version: str,
-        data_dir: Path,
-        uploads_dir: Path,
-        logs_dir: Path,
-        db_path: Path,
-        logger: logging.Logger,
-    ) -> None:
-        self._port = port
-        self._version = version
-        self._data_dir = data_dir
-        self._uploads_dir = uploads_dir
-        self._logs_dir = logs_dir
-        self._db_path = db_path
-        self._logger = logger
-        self._window: Any = None
-
-    def _set_window(self, window: Any) -> None:
-        self._window = window
-
-    def _open_save_dialog(self, filename: str, directory: str = "") -> str | None:
-        if self._window is None:
-            raise RuntimeError("桌面窗口尚未就绪")
-        import webview
-
-        dialog_type = (
-            webview.FileDialog.SAVE
-            if hasattr(webview, "FileDialog") and hasattr(webview.FileDialog, "SAVE")
-            else getattr(webview, "SAVE_DIALOG", 30)
-        )
-        if not directory:
-            downloads = Path.home() / "Downloads"
-            directory = str(downloads if downloads.is_dir() else Path.home())
-        safe_name = _sanitize_filename(filename)
-        result = self._window.create_file_dialog(
-            dialog_type,
-            directory=directory,
-            save_filename=safe_name,
-            file_types=_file_types_for(safe_name),
-        )
-        return _extract_dialog_path(result)
-
-    def _resolve_safe_local_url(self, url: str) -> str:
-        raw = str(url or "").strip()
-        if not raw:
-            raise ValueError("下载链接不能为空")
-        if raw.startswith("/"):
-            return f"http://127.0.0.1:{self._port}{raw}"
-        parsed = urlparse(raw)
-        if parsed.scheme != "http":
-            raise ValueError("仅允许访问本地回环服务资源")
-        if parsed.hostname not in {"127.0.0.1", "localhost"}:
-            raise ValueError("安全策略阻止非本地回环地址下载")
-        if parsed.port != self._port:
-            raise ValueError("端口不匹配本地桌面服务")
-        return raw
-
-    def save_text_file(self, filename: str, content: str) -> dict[str, Any]:
-        """Prompt user with native Save As dialog and write UTF-8 text content."""
-        try:
-            target = self._open_save_dialog(filename or "export.txt")
-            if not target:
-                return {"ok": False, "cancelled": True}
-            target_path = Path(target)
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(str(content or ""), encoding="utf-8")
-            self._logger.info("Saved text file via native dialog: %s", target_path)
-            return {"ok": True, "path": str(target_path)}
-        except Exception as exc:
-            self._logger.exception("save_text_file failed")
-            return {"ok": False, "error": str(exc)}
-
-    def save_url_file(self, url: str, filename: str) -> dict[str, Any]:
-        """Download binary content from local FastAPI server and save via native Save As dialog."""
-        try:
-            safe_url = self._resolve_safe_local_url(url)
-            target = self._open_save_dialog(filename or "download.bin")
-            if not target:
-                return {"ok": False, "cancelled": True}
-
-            import httpx
-
-            with httpx.Client(timeout=60.0, trust_env=False, follow_redirects=True) as client:
-                with client.stream("GET", safe_url) as resp:
-                    resp.raise_for_status()
-                    target_path = Path(target)
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    with target_path.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=65536):
-                            if chunk:
-                                fh.write(chunk)
-
-            self._logger.info("Saved URL resource (%s) to %s", safe_url, target_path)
-            return {"ok": True, "path": str(target_path)}
-        except Exception as exc:
-            self._logger.exception("save_url_file failed")
-            return {"ok": False, "error": str(exc)}
-
-    def open_data_dir(self) -> dict[str, Any]:
-        """Open the active local data directory in Windows Explorer."""
-        try:
-            self._data_dir.mkdir(parents=True, exist_ok=True)
-            if sys.platform == "win32":
-                os.startfile(str(self._data_dir))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(self._data_dir)])
-            else:
-                subprocess.Popen(["xdg-open", str(self._data_dir)])
-            return {"ok": True, "path": str(self._data_dir)}
-        except Exception as exc:
-            self._logger.exception("open_data_dir failed")
-            return {"ok": False, "error": str(exc)}
-
-    def backup_database(self) -> dict[str, Any]:
-        """Safely back up the live SQLite WAL database via sqlite3.Connection.backup()."""
-        try:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            default_name = f"meetingmind_backup_{stamp}.db"
-            target = self._open_save_dialog(default_name)
-            if not target:
-                return {"ok": False, "cancelled": True}
-
-            if not self._db_path.is_file():
-                return {"ok": False, "error": f"数据库文件不存在: {self._db_path}"}
-
-            target_path = Path(target)
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            if target_path.resolve() == self._db_path.resolve():
-                return {"ok": False, "error": "备份路径不能与当前数据库文件相同"}
-
-            src_conn = sqlite3.connect(str(self._db_path), timeout=15.0)
-            try:
-                dst_conn = sqlite3.connect(str(target_path))
-                try:
-                    src_conn.backup(dst_conn)
-                    dst_conn.commit()
-                finally:
-                    dst_conn.close()
-            finally:
-                src_conn.close()
-
-            self._logger.info("Backed up SQLite database to %s", target_path)
-            return {"ok": True, "path": str(target_path)}
-        except Exception as exc:
-            self._logger.exception("backup_database failed")
-            return {"ok": False, "error": str(exc)}
-
-    def get_app_info(self) -> dict[str, Any]:
-        """Return runtime metadata for the desktop UI footer and diagnostics."""
-        db_size = 0
-        try:
-            if self._db_path.is_file():
-                db_size = self._db_path.stat().st_size
-        except OSError:
-            db_size = 0
-        return {
-            "version": self._version,
-            "frozen": is_frozen(),
-            "data_dir": str(self._data_dir),
-            "uploads_dir": str(self._uploads_dir),
-            "logs_dir": str(self._logs_dir),
-            "port": self._port,
-            "db_size_bytes": db_size,
-        }
-
-
 def _is_low_integrity_process() -> bool:
     """Return True when the current Windows process runs below Medium Mandatory Integrity."""
     if sys.platform != "win32":
@@ -747,7 +527,7 @@ def _check_offline_workflow(client: Any, base: str, audio: Path, language: str) 
 def _run_smoke_test(
     port: int, smoke_out: str | None, logger: logging.Logger,
     audio: Path | None = None, language: str = "zh",
-    *, expect_web_spa: bool = False, check_demo: bool = False,
+    *, check_demo: bool = False,
 ) -> int:
     import httpx
 
@@ -783,33 +563,14 @@ def _run_smoke_test(
             }
             assert summary["checks"]["qt_frontend"]["ok"], "PyQt6 BackendClient check failed"
 
-            # 3. Optional Web SPA HTML & static assets (when frontend/dist is bundled)
-            if expect_web_spa:
-                r_root = client.get(f"{base}/")
-                root_ct = r_root.headers.get("content-type", "")
-                root_text = r_root.text
-                summary["checks"]["root"] = {
-                    "status": r_root.status_code,
-                    "content_type": root_ct,
-                    "is_html": "text/html" in root_ct.lower() and "<div id=\"root\">" in root_text,
-                }
-                assert r_root.status_code == 200
-                assert summary["checks"]["root"]["is_html"], "Root '/' did not serve SPA index.html"
-
-                asset_urls = re.findall(r'(?:src|href)=["\'](/assets/[^"\']+)["\']', root_text)
-                asset_results: list[dict[str, Any]] = []
-                for asset_path in asset_urls:
-                    r_asset = client.get(f"{base}{asset_path}")
-                    asset_results.append(
-                        {
-                            "path": asset_path,
-                            "status": r_asset.status_code,
-                            "bytes": len(r_asset.content),
-                        }
-                    )
-                    assert r_asset.status_code == 200 and len(r_asset.content) > 0
-                summary["checks"]["assets"] = asset_results
-                assert len(asset_results) >= 1, "No /assets/* references verified from index.html"
+            # 3. Root JSON service metadata
+            r_root = client.get(f"{base}/")
+            root_json = r_root.json()
+            summary["checks"]["root"] = {
+                "status": r_root.status_code,
+                "version": root_json.get("version"),
+            }
+            assert r_root.status_code == 200 and root_json.get("version") == summary["checks"]["health"]["app_version"]
 
             # 4. /api/meetings
             r_meetings = client.get(f"{base}/api/meetings")
@@ -821,7 +582,7 @@ def _run_smoke_test(
             }
             assert r_meetings.status_code == 200 and len(items) >= 1
 
-            # 5. Unmatched /api/* returns JSON 404 (not SPA HTML)
+            # 5. Unmatched /api/* returns JSON 404
             r_missing_api = client.get(f"{base}/api/nonexistent-smoke-check")
             summary["checks"]["api_404"] = {
                 "status": r_missing_api.status_code,
@@ -844,137 +605,17 @@ def _run_smoke_test(
     output_json = json.dumps(summary, ensure_ascii=False, indent=2)
     logger.info("Smoke test result: %s", output_json)
     if smoke_out:
-        out_path = Path(smoke_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(output_json, encoding="utf-8")
+        try:
+            out_path = Path(smoke_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(output_json, encoding="utf-8")
+        except OSError:
+            pass
     try:
         print(output_json)
     except Exception:
         pass
     return exit_code
-
-
-def _find_chromium_app_browser() -> Path | None:
-    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-    candidates = [
-        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-        local_app / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-        local_app / "Google" / "Chrome" / "Application" / "chrome.exe",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
-def _launch_browser_app_window(url: str, data_root: Path, logger: logging.Logger) -> subprocess.Popen[Any] | None:
-    browser = _find_chromium_app_browser()
-    if browser is not None:
-        profile_dir = data_root / "browser_app_profile"
-        profile_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            str(browser),
-            f"--app={url}",
-            f"--user-data-dir={profile_dir}",
-            "--window-size=1380,860",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ]
-        logger.info("Launching Chromium app window: %s", cmd)
-        return subprocess.Popen(cmd)
-    logger.info("No Edge/Chrome found; opening default browser for %s", url)
-    webbrowser.open(url)
-    return None
-
-
-def _stop_owned_browser_process(
-    proc: subprocess.Popen[Any] | None,
-    logger: logging.Logger,
-    *,
-    wait_timeout: float = 3.0,
-) -> None:
-    """Close only the app-mode browser process launched for this desktop run."""
-    if proc is None or proc.poll() is not None:
-        return
-    try:
-        proc.terminate()
-        try:
-            proc.wait(timeout=wait_timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2.0)
-    except Exception:
-        logger.exception("Failed to stop owned app-mode browser process")
-
-
-def _run_browser_tray_mode(
-    url: str,
-    data_root: Path,
-    data_dir: Path,
-    logger: logging.Logger,
-) -> None:
-    """Fallback desktop shell: Edge/Chrome --app= window + pystray system tray controller."""
-    proc = _launch_browser_app_window(url, data_root, logger)
-    try:
-        import pystray
-        from PIL import Image, ImageDraw
-    except Exception as exc:
-        logger.warning("pystray/Pillow unavailable (%s); waiting on browser process", exc)
-        if proc is not None:
-            proc.wait()
-        return
-
-    icon_file = get_asset_path("app_icon.png") or get_asset_path("app_icon.ico")
-    if icon_file is not None:
-        tray_image = Image.open(icon_file).convert("RGBA")
-    else:
-        tray_image = Image.new("RGBA", (64, 64), (79, 70, 229, 255))
-        ImageDraw.Draw(tray_image).ellipse((16, 16, 48, 48), fill=(255, 255, 255, 255))
-
-    def _on_open(_icon: Any, _item: Any) -> None:
-        _launch_browser_app_window(url, data_root, logger)
-
-    def _on_open_data(_icon: Any, _item: Any) -> None:
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
-            if sys.platform == "win32":
-                os.startfile(str(data_dir))  # type: ignore[attr-defined]
-        except Exception:
-            logger.exception("Failed to open data directory from tray")
-
-    def _on_quit(icon: Any, _item: Any) -> None:
-        icon.stop()
-
-    menu = pystray.Menu(
-        pystray.MenuItem("打开 MeetingMind", _on_open, default=True),
-        pystray.MenuItem("打开数据目录", _on_open_data),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("退出", _on_quit),
-    )
-    tray = pystray.Icon("MeetingMind", tray_image, "MeetingMind 桌面端", menu)
-
-    # Auto-stop tray if the dedicated app-mode browser process exits cleanly
-    if proc is not None:
-        def _watch_browser() -> None:
-            try:
-                proc.wait()
-                # Brief grace window in case browser delegated to an existing profile window
-                time.sleep(1.0)
-                if proc.returncode == 0:
-                    logger.info("App-mode browser exited; tray remains active until user clicks 退出.")
-            except Exception:
-                pass
-
-        threading.Thread(target=_watch_browser, name="browser-watcher", daemon=True).start()
-
-    try:
-        tray.run()
-    finally:
-        # Tray exit must not leave a dead app-mode window pointing at a stopped backend.
-        _stop_owned_browser_process(proc, logger)
 
 
 def _run_pyqt_mode(backend_url: str, logger: logging.Logger) -> None:
@@ -984,46 +625,6 @@ def _run_pyqt_mode(backend_url: str, logger: logging.Logger) -> None:
     logger.info("Starting MeetingMind Native PyQt6 Fluent UI (backend=%s)", backend_url)
     exit_code = launch_pyqt_app(backend_url)
     logger.info("PyQt6 Fluent UI exited with code %s", exit_code)
-
-
-def _run_pywebview_mode(
-    url: str,
-    bridge: DesktopBridge,
-    data_root: Path,
-    debug: bool,
-    logger: logging.Logger,
-) -> None:
-    import webview
-
-    webview_cache_dir = data_root / "webview2_cache"
-    webview_cache_dir.mkdir(parents=True, exist_ok=True)
-    # System.Drawing.Icon in pywebview winforms requires an .ico file (not .png)
-    icon_path = get_asset_path("app_icon.ico")
-
-    window = webview.create_window(
-        APP_WINDOW_TITLE,
-        url=url,
-        js_api=bridge,
-        width=1380,
-        height=860,
-        min_size=(1024, 680),
-        text_select=True,
-        background_color="#F8FAFC",
-    )
-    bridge._set_window(window)
-
-    start_kwargs: dict[str, Any] = {
-        "gui": "edgechromium",
-        "storage_path": str(webview_cache_dir),
-        "private_mode": False,
-        "debug": debug,
-    }
-    start_sig = inspect.signature(webview.start)
-    if "icon" in start_sig.parameters and icon_path is not None:
-        start_kwargs["icon"] = str(icon_path)
-
-    logger.info("Starting pywebview EdgeChromium window (storage=%s)", webview_cache_dir)
-    webview.start(**start_kwargs)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1050,19 +651,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="首选本地回环端口（默认优先 18080，若占用自动分配空闲端口；0 表示自动分配）",
     )
     parser.add_argument(
-        "--webview",
-        action="store_true",
-        help="使用旧版 WebView2 (pywebview) 壳层运行 React 前端",
-    )
-    parser.add_argument(
-        "--browser",
-        action="store_true",
-        help="使用 Edge/Chrome 独立应用窗口 (--app=) + 系统托盘模式",
-    )
-    parser.add_argument(
         "--smoke-test",
         action="store_true",
-        help="无窗口自检模式：启动内置服务并验证核心接口与前端静态资源后退出",
+        help="无窗口自检模式：启动内置服务并验证核心接口与 PyQt6 桌面客户端后退出",
     )
     parser.add_argument(
         "--smoke-out",
@@ -1073,7 +664,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="启用调试日志与 WebView 开发者工具",
+        help="启用调试日志输出",
     )
     parser.add_argument("--smoke-audio", type=Path, help="在全新的自检目录中验证本地语音识别和纪要生成")
     parser.add_argument("--smoke-demo", action="store_true", help="在空目录中运行隐藏原生窗口端到端自检")
@@ -1168,13 +759,8 @@ def main(argv: list[str] | None = None) -> int:
             portable_dir = get_project_root() / "MeetingMindData"
             os.environ["MEETINGMIND_DATA_DIR"] = str(portable_dir)
 
-        has_web_dist = (
-            (get_bundle_dir() / "frontend_dist" / "index.html").is_file()
-            or (get_project_root() / "frontend" / "dist" / "index.html").is_file()
-        )
         port = choose_bind_port(args.port)
         os.environ["MEETINGMIND_DESKTOP_MODE"] = "1"
-        os.environ["MEETINGMIND_SERVE_FRONTEND"] = "1" if has_web_dist else "0"
         os.environ["MEETINGMIND_HOST"] = "127.0.0.1"
         os.environ["MEETINGMIND_PORT"] = str(port)
         # Ensure local loopback traffic (API / WebSocket / QtMultimedia audio streams)
@@ -1196,9 +782,7 @@ def main(argv: list[str] | None = None) -> int:
 
         db_module = app_database
         data_dir = Path(app_config.DATA_DIR)
-        uploads_dir = Path(app_config.UPLOADS_DIR)
         logs_dir = Path(getattr(app_config, "LOGS_DIR", data_dir / "logs"))
-        data_root = Path(app_config.get_data_root()) if hasattr(app_config, "get_data_root") else data_dir.parent
         db_path = Path(app_config.DATABASE_PATH)
 
         logger, uvicorn_log_config = _configure_logging(logs_dir, debug=args.debug)
@@ -1215,12 +799,8 @@ def main(argv: list[str] | None = None) -> int:
         app_config.settings.backend_host = "127.0.0.1"
         app_config.settings.backend_port = port
 
-        # 4. Build FastAPI app (serve_frontend when web bundle is present) and run uvicorn on managed thread
-        create_sig = inspect.signature(create_app)
-        if "serve_frontend" in create_sig.parameters:
-            fastapi_app = create_app(serve_frontend=has_web_dist)
-        else:
-            fastapi_app = create_app()
+        # 4. Build FastAPI app and run uvicorn on managed thread
+        fastapi_app = create_app()
 
         uv_config = uvicorn.Config(
             fastapi_app,
@@ -1274,40 +854,12 @@ def main(argv: list[str] | None = None) -> int:
                 logger,
                 args.smoke_audio,
                 args.smoke_language,
-                expect_web_spa=has_web_dist,
                 check_demo=args.smoke_demo,
             )
 
-        # 6. Launch desktop UI (primary: Native PyQt6 Fluent UI; optional --webview / --browser)
+        # 6. Launch Native PyQt6 Fluent UI
         backend_origin = f"http://127.0.0.1:{port}"
-        app_url = f"{backend_origin}/"
-        bridge = DesktopBridge(
-            port=port,
-            version=str(app_config.settings.app_version),
-            data_dir=data_dir,
-            uploads_dir=uploads_dir,
-            logs_dir=logs_dir,
-            db_path=db_path,
-            logger=logger,
-        )
-
-        if args.browser:
-            _run_browser_tray_mode(app_url, data_root, data_dir, logger)
-        elif args.webview:
-            try:
-                _run_pywebview_mode(app_url, bridge, data_root, args.debug, logger)
-            except Exception as exc:
-                logger.exception("pywebview failed (%s); falling back to browser app + tray mode", exc)
-                _run_browser_tray_mode(app_url, data_root, data_dir, logger)
-        else:
-            try:
-                _run_pyqt_mode(backend_origin, logger)
-            except Exception as exc:
-                logger.exception("PyQt6 Fluent UI failed (%s); attempting fallback desktop mode", exc)
-                if has_web_dist:
-                    _run_browser_tray_mode(app_url, data_root, data_dir, logger)
-                else:
-                    raise
+        _run_pyqt_mode(backend_origin, logger)
         return 0
 
     except Exception as exc:
@@ -1316,9 +868,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.smoke_test:
             err_json = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2)
             if args.smoke_out:
-                out_path = Path(args.smoke_out)
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(err_json, encoding="utf-8")
+                try:
+                    out_path = Path(args.smoke_out)
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text(err_json, encoding="utf-8")
+                except OSError:
+                    pass
             try:
                 print(err_json)
             except Exception:
@@ -1326,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _show_native_message(
                 "MeetingMind 启动失败",
-                f"应用启动时发生异常：\n{exc}\n\n请查看本地日志目录中的 desktop*.log 或尝试使用 --browser 模式启动。",
+                f"应用启动时发生异常：\n{exc}\n\n请查看本地日志目录中的 desktop*.log 获取详细信息。",
                 icon_flag=0x10,
             )
         return 1

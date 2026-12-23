@@ -797,7 +797,7 @@ async def websocket_meeting_transcript(
         origin,
         websocket.headers.get("host"),
         allowed_origins=settings.cors_origins,
-        local_ports=local_allowed_ports(settings.backend_port, settings.frontend_port),
+        local_ports=local_allowed_ports(settings.backend_port),
     ):
         await websocket.close(code=4403, reason="Origin not allowed")
         return

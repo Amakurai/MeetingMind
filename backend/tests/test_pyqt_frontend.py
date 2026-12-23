@@ -39,7 +39,7 @@ def live_pyqt_server(test_db_env: dict[str, Any]) -> Generator[str, None, None]:
     finally:
         s.close()
 
-    fastapi_app = app_main.create_app(serve_frontend=False)
+    fastapi_app = app_main.create_app()
 
     def _override_get_db():
         db = session_factory()
@@ -100,12 +100,18 @@ def test_audio_helper_pcm_wav_and_cli_flags() -> None:
     assert compute_pcm16_rms(b"\x00\x00" * 100) == 0.0
 
     args_default = desktop_app.parse_args([])
-    assert args_default.browser is False
-    assert args_default.webview is False
+    assert args_default.demo is False
+    assert args_default.portable is False
 
-    args_wv = desktop_app.parse_args(["--webview", "--port", "0"])
-    assert args_wv.webview is True
-    assert args_wv.port == 0
+    args_custom = desktop_app.parse_args(["--demo", "--portable", "--port", "0"])
+    assert args_custom.demo is True
+    assert args_custom.portable is True
+    assert args_custom.port == 0
+
+    with pytest.raises(SystemExit):
+        desktop_app.parse_args(["--browser"])
+    with pytest.raises(SystemExit):
+        desktop_app.parse_args(["--webview"])
 
     # Single-instance window matcher must ignore browsers/Explorer showing GitHub Release tabs
     assert desktop_app._is_meetingmind_window(

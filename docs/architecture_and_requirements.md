@@ -26,7 +26,7 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
    - 封装 9 大标准 OpenAI Function-Calling 工具 Schema（`GET /api/agent/tools`），落库全链路调用轨迹（`AgentRunLog`）；流式语音问答在配置 LLM 时采用最多两轮真实 Function-Calling 循环（`chat_with_tools`）自主编排 `search_meeting_transcripts`、`retrieve_knowledge`、`meeting_sql_agent`，离线自动切换规则路由。
    - 纪要生成通过 `POST /api/agent/meetings/{id}/generate-minutes/stream` 推送真实 5 阶段 SSE 进度；纪要支持可视化结构化卡片双向同步编辑、多版本快照（`MinutesVersion`）、任意两版本 Unified Diff 对比与一键回滚。
    - 跟进邮件草稿支持定制语气/补充说明、在线编辑保存（`PUT`）、删除（`DELETE`）、标准 RFC 5322 `.eml` 导出（含纯文本 + HTML 多部分体）与 `mailto:` 客户端唤起。
-4. **FR-4 现代会议工作台与独立 AI Agent 模块（Frontend Workbench & Standalone Agent Hub）**
+4. **FR-4 PyQt6 原生桌面会议工作台与独立 AI Agent 模块（Desktop Workbench & Standalone Agent Hub）**
    - 会议中心（`Ctrl+1`）提供跨场景会议检索与「快速体验 ▾」入口；会议工作台（`Ctrl+2`）内置 5 步可视化闭环条，分为「录音与转写」「纪要与版本」「双语对照」「确认待办」，并支持独立悬浮双语字幕、工作台内一键全流程/自主 Agent、语音问答与邮件草稿。
    - 独立顶层 **AI Agent 助手**（`Ctrl+3`）支持在工作台外以多轮对话沟通思路、跨会议 SQL/RAG 检索分析，或绑定目标会议直接调度全部 9 大执行工具（支持只读咨询开关与工作台双向跳转）。
 5. **FR-5 独立后台管理、数据洞察与模型设置（Admin Console, Insights & Settings）**
@@ -37,7 +37,7 @@ MeetingMind 面向**高频、多语种、知识密集型**口语交流场景，�
 ### 1.3 非功能需求（NFR）
 - **离线能力**。带模型构建可使用 Whisper small 和 OPUS-MT 中英互译。无模型构建保留文字稿导入、规则提取与本地检索。词表参考与模型译文在界面中区分，详见[离线工作流](offline-workflow.md)。
 - **数据持久化与安全**：同时支持 **MySQL 8.0**（PyMySQL 连接池 + `DATETIME(6)` 乐观锁 + `LONGTEXT` + `CREATE DATABASE IF NOT EXISTS` 自动建库 + `scripts/migrate_sqlite_to_mysql.py` 迁移脚本）与 SQLite 零配置模式；SQL Agent 支持双数据库方言（MySQL 只读事务 `SET SESSION TRANSACTION READ ONLY` + `CURDATE()` / SQLite `date('now')`）并强制只读 `SELECT` 白名单防注入。
-- **Web 前端与全链路增强**：专注视图模式切换（简化现场录音/上传/实时发言操作）、WebSocket 双工音频分片传输与 `meeting_{id}_live.wav` 持久化、神经人声 `edge-tts` 播报、长会议 Map-Reduce 摘要归并、纪要事实与时间戳回检、SMTP 邮件直发、独立「历史版本」页签、参会人/术语 CSV 批量导入、待办 CSV 导出、文档切片向量可视化与原文件下载。
+- **桌面端与全链路增强**：专注视图模式切换（简化现场录音/上传/实时发言操作）、WebSocket 双工音频分片传输与 `meeting_{id}_live.wav` 持久化、神经人声 `edge-tts` 播报、长会议 Map-Reduce 摘要归并、纪要事实与时间戳回检、SMTP 邮件直发、独立「历史版本」页签、参会人/术语 CSV 批量导入、待办 CSV 导出、文档切片向量可视化与原文件下载。
 
 ---
 
@@ -103,7 +103,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    subgraph FE["前端界面层 (PyQt6 Fluent 桌面端 + React 18 Web 端，7 大独立模块)"]
+    subgraph FE["客户端界面层 (PyQt6 + Win11 Fluent 原生桌面端，7 大独立模块)"]
         FE1["会议中心 & 会议工作台: 转写/双语/纪要版本/待办"]
         FE2["AI Agent 助手: 多轮对话协同 & 9工具自主调度"]
         FE3["知识库中心: 5源 Hybrid RAG 检索 & CRUD"]
@@ -207,7 +207,7 @@ erDiagram
 ### 5.1 系统与后台管理 (`routers/admin.py`)
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/health` | 健康检查，返回数据库连接状态、当前端口(`port`/`frontend_port`)、运行环境(`environment`)、`llm_mode`(`configured`/`offline_fallback`)、`asr_mode` 与已挂载路由列表 |
+| `GET /api/health` | 健康检查，返回数据库连接状态、当前端口(`port`)、运行环境(`environment`)、`llm_mode`(`configured`/`offline_fallback`)、`asr_mode` 与已挂载路由列表 |
 | `GET /api/admin/dashboard` | 后台仪表盘统计总览（各实体计数、状态分布、近期会议、待处理待办） |
 | `GET /api/admin/analytics` | 后台多维数据分析（场景/状态/优先级分布、会议室利用率、组织活跃度、Agent 调用类型统计、音频与双语覆盖统计） |
 | `POST /api/admin/demo/reset` | 安全清空数据库并重新灌入全套 6 场跨场景演示数据与预置 WAV 音频，同步重建 RAG 索引 |
@@ -274,7 +274,7 @@ erDiagram
 ## 6. 项目目录结构
 
 ```text
-├── start.ps1                              # Windows PowerShell 一键启动脚本（默认 18080 / 15173）
+├── start.ps1                              # Windows PowerShell 一键启动脚本（默认回环端口 18080）
 ├── README.md                              # 项目总览、端口配置、启动与测试指南
 ├── docs/
 │   └── architecture_and_requirements.md   # 需求分析、业务流程图、系统架构与API契约
@@ -285,9 +285,9 @@ erDiagram
 │   ├── data/meetingmind.db                # SQLite 本地数据库（自动创建与幂等升级）
 │   ├── uploads/                           # 会议音频持久化目录（3 份预置短音频及 2 份演示 WAV）
 │   ├── app/
-│   │   ├── main.py                        # FastAPI 入口、CORS(15173/5173)、lifespan、路由动态挂载
+│   │   ├── main.py                        # FastAPI 入口、同源安全中间件、lifespan、显式路由挂载
 │   │   ├── core/
-│   │   │   ├── config.py                  # 端口(18080/15173) + 环境变量 + SQLite 动态系统配置
+│   │   │   ├── config.py                  # 端口(18080) + 环境变量 + SQLite/MySQL 动态系统配置
 │   │   │   └── database.py                # SQLAlchemy 2.0 同步引擎与 Session 管理
 │   │   ├── models/entities.py             # 全部 16 张核心 ORM 数据表（148 字段）
 │   │   ├── schemas/api_schemas.py         # Pydantic v2 全套请求/响应契约（含 Analytics/DemoReset）
@@ -335,5 +335,4 @@ erDiagram
 │   ├── prepare_offline_model.py           # 本地 faster-whisper-small 权重准备脚本
 │   ├── prepare_translation_models.py      # 本地 OPUS-MT INT8 翻译权重准备脚本
 │   └── run_eval_benchmark.py              # 可复现离线评测基准脚本
-└── frontend/                              # Vite + React 18 + TypeScript + Tailwind Web 前端（默认端口 15173）
 ```

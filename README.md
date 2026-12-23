@@ -6,7 +6,7 @@ MeetingMind 是一套面向日常项目会议、技术培训课程与客户访�
 
 ## 核心功能
 
-- **原生桌面工作台与可选 Web 前端**：默认基于 PyQt6 与 PyQt6-Fluent-Widgets 构建 Windows 桌面界面，内置 FastAPI，同时支持 **MySQL 8.0**（通过 `.env` 一键切换，附带无损迁移脚本）与零配置 SQLite；支持浅色/深色主题、全局搜索（`Ctrl+K`）、新建会议（`Ctrl+N`）、页面切换（`Ctrl+1` ~ `Ctrl+7`）、模型设置快捷键（`Ctrl+,`）以及使用指南（`F1`）。同时提供信息架构完全对齐的 React + TypeScript 网页前端。
+- **PyQt6 原生 Windows 桌面工作台**：基于 PyQt6 与 PyQt6-Fluent-Widgets 构建 Windows 11 原生桌面界面，内置 FastAPI 单进程运行，同时支持 **MySQL 8.0**（通过 `.env` 一键切换，附带无损迁移脚本）与零配置 SQLite；支持浅色/深色主题、全局搜索（`Ctrl+K`）、新建会议（`Ctrl+N`）、页面切换（`Ctrl+1` ~ `Ctrl+7`）、模型设置快捷键（`Ctrl+,`）以及使用指南（`F1`）。
 - **语音转写、实时同传与神经语音播报**：支持 16 kHz 单声道 PCM 麦克风采集与静音跳过分片提交，实时录音自动持久化为 `meeting_{id}_live.wav`，经 WebSocket 双工音视频帧同步至悬浮字幕/同传大屏；支持豆包 ASR 说话人分离、WAV/MP3/M4A/OGG/WEBM/FLAC 上传、SRT/TXT/JSON 导出，以及基于 `edge-tts` 的自然人声问答播报（`POST /api/asr/tts`）。
 - **统一知识库与 Google Gemini 向量混合 RAG**：索引项目资料、历史纪要、专业术语表、参会人档案和会议模板五类来源；支持 `.pdf`、`.docx`、`.xlsx`、`.pptx`、`.md`/`.txt`/`.csv` 文件解析、原文件持久化下载、切片与向量化预览及术语 CSV 批量导入；采用 **Google Gemini 原生向量模型（`gemini-embedding-001` / `:batchEmbedContents`）** 持久化全库向量 + **BM25 + TF-IDF + 全库稠密向量 RRF 混合召回**，并支持外部 Rerank 精排 API。
 - **纪要流水线、长会议 Map-Reduce 与邮件直发**：按“转写整理 → 术语纠偏 → 知识检索 → 纪要生成（含长会议 Map-Reduce 归并 & 事实时间戳核验） → 待办抽取”五阶段通过 SSE 推送进度，并封装 9 工具自主编排 Agent；支持通过后台配置的 SMTP 直接发送跟进邮件或导出标准 `.eml`。
@@ -33,7 +33,6 @@ MeetingMind 是一套面向日常项目会议、技术培训课程与客户访�
 | --- | --- | --- |
 | 操作系统 | Windows 10 (1903+) / Windows 11 (x64) | 桌面端与独立 EXE 运行环境 |
 | Python | 3.12+（推荐 3.12 / 3.14） | 后端服务与 PyQt6 桌面端（打包构建使用 Python 3.12） |
-| Node.js | 20+（可选） | 仅在 Web 前端开发、测试或构建时使用 |
 | MySQL | 8.0+（可选） | 未配置时自动回退零配置 SQLite 3 |
 
 ## 项目目录结构
@@ -57,9 +56,8 @@ MeetingMind/
 │   ├── requirements.txt         # 后端运行依赖清单
 │   ├── requirements-dev.txt     # 后端开发与测试依赖清单
 │   ├── uploads/                 # 预置 demo_*.wav 与运行时上传目录
-│   └── tests/                   # Pytest 后端与桌面端自动化测试套件
-├── qt_frontend/                 # PyQt6 + Win11 Fluent 原生桌面端（26 个业务模块，7 视图）
-├── frontend/                    # React 18 + TypeScript + Vite Web 前端（31 个源码文件）
+│   └── tests/                   # 22 组 217 项 Pytest 后端与桌面端自动化测试套件
+├── qt_frontend/                 # PyQt6 + Win11 Fluent 原生桌面端（26 个核心业务模块，7 视图）
 ├── scripts/
 │   ├── generate_demo_speech.py       # 重新生成预置中文/英文示例音频
 │   ├── migrate_sqlite_to_mysql.py    # SQLite 3 至 MySQL 8.0 16 表无损迁移脚本
@@ -75,12 +73,7 @@ MeetingMind/
 # 1. 安装后端与 PyQt6 桌面端运行依赖（建议在虚拟环境中执行）
 python -m pip install -r backend/requirements.txt
 
-# 2. （可选）安装 Web 前端依赖（仅 Web 开发/测试/构建模式需要）
-Set-Location -LiteralPath frontend
-npm ci
-Set-Location -LiteralPath ..
-
-# 3. （可选）准备纯离线语音识别与双向翻译模型权重
+# 2. （可选）准备纯离线语音识别与双向翻译模型权重
 python scripts/prepare_offline_model.py
 python scripts/prepare_translation_models.py
 ```
@@ -90,14 +83,14 @@ python scripts/prepare_translation_models.py
 ### 源码运行（推荐开发方式）
 
 ```powershell
-# 启动原生 PyQt6 桌面工作台（无需 Node.js）
+# 启动原生 PyQt6 桌面工作台
 .\start.ps1
 
-# 启动 Web 开发模式（FastAPI + Vite HMR）
-.\start.ps1 -Dev -BackendPort 18080 -FrontendPort 15173 -Reload
+# 便携数据目录模式启动
+.\start.ps1 -Portable
 
-# 浏览器应用模式
-.\start.ps1 -Browser
+# 隔离沙箱演示模式启动
+.\start.ps1 -Demo
 ```
 
 ### 构建 Windows 独立桌面版
@@ -121,7 +114,6 @@ python scripts/prepare_translation_models.py
 .\dist\MeetingMind.exe --data-dir "D:\MM"  # 自定义数据目录（支持中文路径）
 .\dist\MeetingMind.exe --demo              # 隔离沙箱目录模式
 .\dist\MeetingMind.exe --port 18080        # 指定首选监听端口
-.\dist\MeetingMind.exe --browser           # Edge/Chrome 独立应用窗口 + 托盘
 .\dist\MeetingMind.exe --smoke-test --port 0 --smoke-out "$env:TEMP\mm_smoke.json"
 ```
 
@@ -193,14 +185,8 @@ python scripts/prepare_translation_models.py
 # 可复现离线评测（隔离临时 SQLite：延迟 / 20 查询混合 RAG / 术语纠偏 / 离线待办 F1 / SQL 沙箱）
 python scripts/run_eval_benchmark.py
 
-# 后端与 PyQt 测试
+# 后端与 PyQt6 桌面端自动化测试（22 组 217 项 Pytest）
 Set-Location -LiteralPath backend
 python -m pip install -r requirements-dev.txt
 python -m pytest -v
-
-# Web 前端测试与生产构建
-Set-Location -LiteralPath frontend
-npm ci
-npm test -- --run
-npm run build
 ```

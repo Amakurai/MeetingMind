@@ -2,17 +2,15 @@
 .SYNOPSIS
     MeetingMind 独立 Windows 桌面应用 (.exe) 一键洁净构建脚本。
 .DESCRIPTION
-    1. 构建前端生产包 (frontend/dist)
-    2. 在纯 ASCII 路径 (%LOCALAPPDATA%\MeetingMindBuildVenv) 创建/复用基于官方 CPython 的洁净虚拟环境
+    1. 在纯 ASCII 路径 (%LOCALAPPDATA%\MeetingMindBuildVenv) 创建/复用基于官方 CPython 的洁净虚拟环境
        （避免 Anaconda 全局环境膨胀与中文目录 venv DLL 初始化限制）
-    3. 调用 PyInstaller + MeetingMind.spec 输出独立桌面程序 dist\MeetingMind.exe（或 onedir）
-    4. 自动运行 --smoke-test 校验打包产物
+    2. 调用 PyInstaller + MeetingMind.spec 输出原生 PyQt6 独立桌面程序 dist\MeetingMind.exe（或 onedir）
+    3. 自动运行 --smoke-test 校验打包产物
 .EXAMPLE
     .\build_exe.ps1
     .\build_exe.ps1 -Mode onedir
     .\build_exe.ps1 -Mode onedir -OfflineASR
     .\build_exe.ps1 -Mode onedir -OfflineASR -OfflineTranslation
-    .\build_exe.ps1 -SkipFrontendBuild
 #>
 
 [CmdletBinding()]
@@ -22,7 +20,6 @@ param(
     [switch]$OfflineASR,
     [switch]$OfflineTranslation,
     [switch]$Demo,
-    [switch]$SkipFrontendBuild,
     [switch]$RecreateVenv,
     [switch]$SkipSmokeTest
 )
@@ -30,8 +27,6 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$FrontendDir = Join-Path $ProjectRoot "frontend"
-$FrontendDistIndex = Join-Path $FrontendDir "dist\index.html"
 $DistDir = Join-Path $ProjectRoot "dist"
 $SpecFile = Join-Path $ProjectRoot "MeetingMind.spec"
 $VenvDir = Join-Path $env:LOCALAPPDATA "MeetingMindBuildVenv"
@@ -67,27 +62,8 @@ Write-Host "============================================================" -Foreg
 Write-Host "  MeetingMind 独立桌面应用 (.exe) 一键构建  [Mode: $Mode]" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-# Step 1: Optional Frontend SPA build (PyQt6 Fluent desktop does not require Node/npm)
-if (-not $SkipFrontendBuild -and (Test-Path (Join-Path $FrontendDir "package.json")) -and (-not (Test-Path $FrontendDistIndex))) {
-    Write-Host "[1/4] 构建可选 Web 备用静态资源 (frontend/dist) ..." -ForegroundColor Green
-    Push-Location $FrontendDir
-    try {
-        if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
-            Write-Host "      检测到缺少 node_modules，正在执行 npm ci ..." -ForegroundColor Yellow
-            npm.cmd ci --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { throw "npm ci 失败 (exit $LASTEXITCODE)" }
-        }
-        npm.cmd run build
-        if ($LASTEXITCODE -ne 0) { throw "npm run build 失败 (exit $LASTEXITCODE)" }
-    } finally {
-        Pop-Location
-    }
-} else {
-    Write-Host "[1/4] 使用原生 PyQt6 Windows 11 Fluent 前端（跳过 Node/Vite 重构）" -ForegroundColor DarkGray
-}
-
-# Step 2: Prepare clean ASCII build venv
-Write-Host "[2/4] 准备洁净 ASCII 构建虚拟环境: $VenvDir" -ForegroundColor Green
+# Step 1: Prepare clean ASCII build venv
+Write-Host "[1/3] 准备洁净 ASCII 构建虚拟环境: $VenvDir" -ForegroundColor Green
 if ($RecreateVenv -and (Test-Path $VenvDir)) {
     Remove-Item -Recurse -Force $VenvDir
 }
@@ -117,8 +93,6 @@ if (-not (Test-Path $VenvPython)) {
         "PyQt6>=6.7.0" `
         "PyQt6-Fluent-Widgets>=1.7.0" `
         "pyinstaller>=6.15.0" `
-        "pillow>=10.0.0" `
-        "pystray>=0.19.5" `
         "pywin32>=308"
     if ($LASTEXITCODE -ne 0) { throw "构建依赖安装失败" }
 } else {
@@ -153,8 +127,8 @@ if (-not (Test-Path $IconIco)) {
     Write-Host "[WARN] 未检测到 assets\app_icon.ico，将使用默认 EXE 图标。" -ForegroundColor Yellow
 }
 
-# Step 3: Run PyInstaller
-Write-Host "[3/4] 执行 PyInstaller 打包 (workpath: $WorkDir) ..." -ForegroundColor Green
+# Step 2: Run PyInstaller
+Write-Host "[2/3] 执行 PyInstaller 打包 (workpath: $WorkDir) ..." -ForegroundColor Green
 if (Test-Path $WorkDir) {
     Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
 }
@@ -213,9 +187,9 @@ if ($aclText -match "Low Mandatory Level") {
     }
 }
 
-# Step 4: Automated headless smoke test on the built EXE
+# Step 3: Automated headless smoke test on the built EXE
 if (-not $SkipSmokeTest) {
-    Write-Host "[4/4] 对打包产物执行无窗口自检 (--smoke-test) ..." -ForegroundColor Green
+    Write-Host "[3/3] 对打包产物执行无窗口自检 (--smoke-test) ..." -ForegroundColor Green
     $SmokeOut = Join-Path $env:TEMP "mm_exe_smoke_report.json"
     $SmokeDataDir = Join-Path $env:TEMP "mm_exe_smoke_data"
     $SmokeStageDir = Join-Path $env:TEMP "mm_exe_smoke_stage"
@@ -272,7 +246,7 @@ if (-not $SkipSmokeTest) {
     Remove-Item -Recurse -Force $SmokeDataDir -ErrorAction SilentlyContinue
     Remove-Item -Force $SmokeOut -ErrorAction SilentlyContinue
 } else {
-    Write-Host "[4/4] 跳过 EXE 自检 (-SkipSmokeTest)" -ForegroundColor DarkGray
+    Write-Host "[3/3] 跳过 EXE 自检 (-SkipSmokeTest)" -ForegroundColor DarkGray
 }
 
 Write-Host ""
@@ -282,6 +256,5 @@ Write-Host "  产物路径 : $ExePath" -ForegroundColor Cyan
 Write-Host "  文件大小 : $SizeMB MB ($Mode)" -ForegroundColor Cyan
 Write-Host "  直接启动 : & `"$ExePath`"" -ForegroundColor White
 Write-Host "  便携模式 : & `"$ExePath`" --portable" -ForegroundColor DarkGray
-Write-Host "  托盘模式 : & `"$ExePath`" --browser" -ForegroundColor DarkGray
 Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
 Write-Host ""

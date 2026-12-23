@@ -22,7 +22,6 @@ def test_root_and_health(client: TestClient) -> None:
     assert health["database"] == "connected"
     assert "admin" in health["loaded_routers"]
     assert health["port"] == 18080
-    assert health["frontend_port"] == 15173
     assert health["llm_mode"] in ("offline_fallback", "configured")
     assert health["environment"]
 

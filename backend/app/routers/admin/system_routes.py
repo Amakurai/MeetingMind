@@ -122,7 +122,6 @@ def health_check(request: Request, db: Session = Depends(get_db)) -> ExtendedHea
         db_size_bytes=_get_active_db_size_bytes(db),
         db_dialect=db_dialect,
         port=settings.backend_port,
-        frontend_port=settings.frontend_port,
         environment=settings.environment,
         llm_mode=llm_mode,
         llm_model=llm_model,

@@ -46,10 +46,10 @@ def test_cross_site_writes_and_websocket_are_rejected_but_local_clients_work(
         "/api/meetings", json={"title": "x"}, headers={"Sec-Fetch-Site": "cross-site"}
     ).status_code == 403
 
-    # Trusted dev-server, same-origin browser and non-browser clients stay usable.
+    # Trusted loopback, same-origin and native non-browser clients stay usable.
     assert client.post(
-        "/api/meetings", json={"title": "本地开发界面"},
-        headers={"Origin": "http://127.0.0.1:15173"},
+        "/api/meetings", json={"title": "本地回环请求"},
+        headers={"Origin": "http://127.0.0.1:18080"},
     ).status_code == 201
     assert client.post(
         "/api/meetings", json={"title": "同源页面"},
@@ -66,7 +66,7 @@ def test_cross_site_writes_and_websocket_are_rejected_but_local_clients_work(
 
     with client.websocket_connect(
         f"/ws/meetings/{meeting_id}/transcript",
-        headers={"origin": "http://localhost:15173"},
+        headers={"origin": "http://localhost:18080"},
     ) as ws:
         ws.send_json({"type": "ping"})
         assert ws.receive_json()["type"] == "pong"

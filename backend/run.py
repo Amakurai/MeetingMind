@@ -78,12 +78,6 @@ def main() -> None:
         default=os.getenv("MEETINGMIND_RELOAD", "0").strip().lower() in {"1", "true", "yes"},
         help="Enable auto-reload for development (ignored in frozen builds)",
     )
-    parser.add_argument(
-        "--serve-frontend",
-        action="store_true",
-        default=settings.serve_frontend,
-        help="Serve built frontend SPA static files from the same FastAPI server",
-    )
     args = parser.parse_args()
 
     # Reflect active runtime config so /api/health reports accurate values.
@@ -91,7 +85,6 @@ def main() -> None:
     os.environ["MEETINGMIND_PORT"] = str(args.port)
     settings.backend_host = args.host
     settings.backend_port = args.port
-    settings.serve_frontend = bool(args.serve_frontend)
 
     use_reload = bool(args.reload) and not is_frozen()
     run_kwargs: dict[str, Any] = {
@@ -105,13 +98,13 @@ def main() -> None:
     if had_console:
         print(
             f"[MeetingMind v{settings.app_version}] Starting backend on "
-            f"http://{args.host}:{args.port} (docs: /docs, serve_frontend: {settings.serve_frontend})"
+            f"http://{args.host}:{args.port} (docs: /docs)"
         )
 
     if use_reload:
         uvicorn.run("app.main:app", **run_kwargs)
     else:
-        app_instance = create_app(serve_frontend=settings.serve_frontend)
+        app_instance = create_app()
         uvicorn.run(app_instance, **run_kwargs)
 
 

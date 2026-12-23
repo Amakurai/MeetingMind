@@ -857,7 +857,6 @@ class HealthResponse(BaseModel):
     app_name: str
     version: str
     port: int = 18080
-    frontend_port: int = 15173
     environment: str = "development"
     llm_mode: str = "offline_fallback"
     llm_model: str = "MeetingMind Local NLP Engine"
